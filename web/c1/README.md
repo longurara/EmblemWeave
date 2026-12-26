@@ -6,12 +6,15 @@ Status: **first C1 slice implemented and verified in Chrome 159 (2026-12-26)**.
 
 | Piece | Path |
 |---|---|
-| Emscripten platform backend for `nxrt/platform.h` host services | `engine/fefw-recomp/runtime/src/platform/web/platform_web.cpp` |
+| Emscripten platform backend for `nxrt/platform.h` host services + paged guest address space | `engine/fefw-recomp/runtime/src/platform/web/platform_web.cpp` |
+| Inert write-watch/read-guard backend (wasm has no page faults) | `engine/fefw-recomp/runtime/src/platform/web/write_watch_web.cpp` |
 | CMake selection: `EMSCRIPTEN` picks `src/platform/web`; Emscripten pthread flags added; Linux probe disabled | `engine/fefw-recomp/runtime/CMakeLists.txt` |
 | Reproducible build + headless Chrome run for wasm32 and wasm64 | `web/c1/run_platform_selftest.ps1` |
 | Guest-image `.data` mapping test (relocated rtld image in the translated arena, original base) | `web/c1/guest_data_test.cpp`, `web/c1/make_rtld_image.py`, `web/c1/run_guest_data_test.ps1` |
 | Runtime guest-pointer cast audit (rough triage list) | `web/c1/audit_guest_ptr_casts.py`, `web/c1/RUNTIME_ACCESSOR_AUDIT.md` |
 | `nxrt` core wasm64 compile script (gfx off, tests off, no external video decoders) | `web/c1/build_nxrt_wasm64.ps1` |
+| Paged guest-memory test (fixed mappings, lifted rtld code, Section primary/alias views) | `web/c1/paged_memory_test.cpp`, `web/c1/run_paged_memory_test.ps1` |
+| Executable `nxrt` memory boot smoke in Chrome (links `libnxrt.a`) | `web/c1/nxrt_boot_smoke.cpp`, `web/c1/run_nxrt_boot_smoke.ps1` |
 | Upstream platform contract test | `engine/fefw-recomp/runtime/tests/platform_selftest.cpp` |
 
 The backend implements the host-service half of `platform.h` with Emscripten pthreads,
@@ -60,30 +63,91 @@ browser `hardwareConcurrency`/`deviceMemory` queries. The graphics-shell part of
 - wasm32 compile is not the target: 32-bit pointers change native guest-facing struct layouts and trip
   `static_assert`s in audren/mod_nxp (`SplitterDestinationVersion1`, `nxp.*` ABI sizes) — wasm64
   matches the 64-bit pointer/ABI assumptions and builds cleanly.
-- This is a **compile-level** milestone: the library is not linked into a running runtime yet, and
-  the memory subsystem/sections and GPU/audio/video backends are still the next work items below.
+- This was the first **compile-level** milestone for `libnxrt.a`; the executable boot smoke and paged
+  guest-memory backend below now link and run it in Chrome (memory subsystem only; GPU, audio, video
+  and guest code execution are still later phases).
 
 Logs: `work/web-c1/selftest.out`, `work/web-c1/selftest64.out`, `work/web-c1/guest_data.out`,
 `work/web-c1/guest_data64.out`, `work/web-c1/build_nxrt64.log`.
 
+## Paged wasm64 guest-memory backend + executable boot smoke
+
+`platform_web.cpp` now implements the guest address space as a **64 KiB chunk page table** covering
+`[0x6000000000, 0x8000000000)` (2,097,152 entries, allocated lazily = 16 MiB) with 64 KiB-aligned
+host chunks allocated on commit:
+
+- `reserve_fixed(addr, size)` registers guest fixed ranges (stack/kernel/module regions) without
+  committing host memory; `commit/decommit/protect` allocate/zero/track chunks; `page_query` and
+  `page_protect` report state.
+- `Section` (`section_create`/`section_map_view`/`unmap`/`protect`/`destroy`) stores chunks by
+  section offset; every view (the heap primary view at `0x7800000000`, alias views from
+  `heap_alias`/`MapMemory`) maps the **same host chunk pointers** into the page table, so aliases
+  share physical pages as native section views do. `commit`/`decommit` through any view updates
+  all views of that section chunk.
+- Generated code compiled with `-DNX_GUEST_PAGED` uses `ctx.h`'s `nx_guest_host()` which indexes
+  `nx_guest_page_table` (host-chunk pointer + 16-bit offset). `NX_GUEST_TRANSLATED` (single arena)
+  remains for the C0 spikes.
+- `write_watch_web.cpp` is an inert `nxrt::mem::ww` backend: WebAssembly cannot arm pages read-only or
+  deliver guest page faults, so `arm`/`guard`/`all_valid` answer false and statistics/retired-page
+  queries answer 0/false. Callers fall back to copy/upload paths; no stale write-tracking cache is
+  ever claimed. `heap_decommit` on a section heap therefore only updates bookkeeping/protection state
+  (wasm cannot enforce NOACCESS); contents persist as on native section heaps.
+- `release()` on a guest address now routes to `release_fixed` (native release unmaps any reservation);
+  this was needed for `mem::shutdown()`.
+
+Evidence (Chrome 159 headless, wasm64; logs in `work/web-c1/`):
+
+1. `powershell -NoProfile -ExecutionPolicy Bypass -File web\c1\run_paged_memory_test.ps1`
+   (`paged_memory_test.out`):
+   ```text
+   paged fixed mapping: rtld+0x1c64 data[0x10000] before=0 after=1 traps=0
+   section alias: primary[0x10010]=0xA1B2C3D4 alias[0x10]=0xA1B2C3D4
+   section alias: alias[0x100]=0x1122334455667788 primary[0x10100]=0x1122334455667788
+   section decommit/recommit through alias: primary=0x00000000 alias=0x00000000
+   PAGED MEMORY TEST: PASS
+   ```
+   This covers fixed reservation/commit, relocated rtld image copied into paged guest memory and
+   executed with `NX_GUEST_PAGED`, shared primary/alias section views, decommit + re-commit through
+   the alias (zeroed pages, shared visibility), unmap and destroy.
+
+2. `powershell -NoProfile -ExecutionPolicy Bypass -File web\c1\run_nxrt_boot_smoke.ps1`
+   (`nxrt_boot_smoke.out`) links `web/c1/nxrt_boot_smoke.cpp` against the real `libnxrt.a` and runs:
+   ```text
+   mem::init=1 initialised=1
+   heap_create=1 reserved=67108864
+   heap_commit=1 committed=131072
+   guest heap writes: [0]=0x5A [0x1FFF0]=0xA5
+   is_mapped(committed)=1 is_mapped(above)=0 vm_query state=0x0
+   decommit=1 recommit=1 after[0..4]=0x0000005A vm_state_after_decommit=0x0
+   NXRT BOOT SMOKE: PASS
+   ```
+   The real `nxrt::mem` subsystem reserves stack/kernel regions, creates a Section-backed heap,
+   commits 128 KiB, maps it through the page table, validates `is_mapped`, performs
+   decommit/re-commit, and shuts down cleanly. Build/link notes: the Emscripten runtime build uses
+   `-pthread` (atomics/shared memory) and `-sMEMORY64=1`; the smoke link needs C++ exceptions enabled
+   (`-fexceptions`) because `libnxrt.a` is compiled with the CMake defaults; wasm32 is not supported
+   for the runtime (native 64-bit ABI `static_assert`s).
+
 ## Deliberate limits / next C1 work
 
-1. **Guest memory**: `reserve_fixed`, `Section` views (`heap_create`/`heap_alias`/`MapMemory`) are
-   stubs returning failure; the runtime's `src/mem/memory.cpp` + `kernel/svc_memory.cpp` +
-   `loader/module.cpp` must be ported to the chosen guest memory model (translated arena
-   `NX_GUEST_TRANSLATED` is the leading candidate; see `docs/WEB_CHROME_PLAN.md`) and to copy/page-table
-   semantics for aliases. The platform selftest exercises only the generic reserve/commit/protect path.
+1. **Chunk-boundary safety**: 64 KiB host chunks are separate allocations, so a host pointer returned
+   by `nx_guest_host()` is contiguous only inside one chunk. Individual generated accesses up to 16
+   bytes must split if they cross a 64 KiB boundary (naturally aligned atomics ≤16 bytes never cross a
+   64 KiB boundary), and HLE `memcpy`/`memmove`/`memset`/`memcmp`/`strcmp`/`strlen` (currently
+   `std::mem*` on `nx_guest_host()` pointers in `cxx.h`) must become chunk-aware loops. This is the
+   next code change before running multi-byte guest string/copy routines.
 2. **Runtime-wide direct guest-pointer casts**: convert runtime HLE/services to guest accessors; the
-   generated-code helpers (`ctx.h`, `cxx.h`, `cxx_ldst.h`) already translate under
-   `NX_GUEST_TRANSLATED`. Snapshot of candidate files: `mem/memory.cpp`, `gfx/nvn/nvn_gpu_pool.cpp`,
+   generated-code helpers (`ctx.h`, `cxx.h`, `cxx_ldst.h`) translate under `NX_GUEST_PAGED` /
+   `NX_GUEST_TRANSLATED`. Candidate files (106 files / 514 lines) are listed in
+   `web/c1/RUNTIME_ACCESSOR_AUDIT.md`: `gfx/nvn/nvn_gpu_pool.cpp`, `mem/memory.cpp`,
    `games/fefw/fefw_twprobe.cpp`, `core/switch2.cpp`, `kernel/svc_memory.cpp`, `services/hid.cpp`,
    `services/fs.cpp`, `services/misc.cpp`, media files.
-3. **Full `nxrt` wasm build (compile milestone reached)**: `web/c1/build_nxrt_wasm64.ps1` builds
-   `libnxrt.a` for wasm64 with the web platform (332/332 steps, 0 failures, 7.44 MB). With native
-   guest ABI/pointer layout (mod_nxp/audren structs), wasm64 is the runtime target; wasm32 trips
-   their 64-bit `static_assert`s. Still missing: runtime startup/linking with a guest memory backend,
-   the web platform's `reserve_fixed`/`Section` implementation, and runtime-wide guest accessor
-   conversion. SDL3/zstd are built by CMake; graphics/audio/video are off in this target.
+3. **Full `nxrt` wasm build**: `libnxrt.a` builds for wasm64 with the web platform (333 build steps, 0
+   failures, 7.46 MB) and the memory subsystem now links into an executable boot smoke that passes in
+   Chrome. Still missing to boot the runtime: convert guest accessors, implement `platform_web`'s
+   remaining pieces for loader/HLE/files (VFS bridge), provide GPU/audio/video/web stubs, and link an
+   actual `nxrt` init path. wasm32 trips the native 64-bit pointer `static_assert`s in audren/mod_nxp;
+   wasm64 is the runtime target.
 4. **File system bridge**: current files are Emscripten VFS (MEMFS) only; the real runtime needs an
    OPFS/agent-backed virtual FS for the 27 GiB RomFS, saves and mods.
 5. **Named mutex** is per page instance; cross-tab coordination needs a `BroadcastChannel`/Web Locks
