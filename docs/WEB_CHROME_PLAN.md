@@ -107,9 +107,10 @@ ceiling.
   (65,544 bytes, base `0x7700000000`, 8 relocations applied) into the translated arena and runs lifted
   `rtld+0x1c64` in Chrome wasm32 and wasm64; guest data word at `0x7700010000` changes `0 → 1` with no
   traps (`GUEST DATA TEST: PASS`).
-- Runtime cast audit: `web/c1/audit_guest_ptr_casts.py` reports 106 candidate files / 514 candidate
-  direct-cast lines (rough, includes host-pointer false positives) in
-  `web/c1/RUNTIME_ACCESSOR_AUDIT.md` for the accessor conversion.
+- Runtime cast audit: `web/c1/audit_guest_ptr_casts.py` now reports **86 candidate files / 391 candidate
+  lines** (down from 106 / 514; rough, includes host-pointer false positives) in
+  `web/c1/RUNTIME_ACCESSOR_AUDIT.md`; remaining real hits are mostly the gfx/NVN library, audren
+  command spans and fefw play hooks.
 - `nxrt` core compiles for wasm64: `web/c1/build_nxrt_wasm64.ps1` builds `libnxrt.a` (106 objects,
   7.44 MB) in 332/332 Ninja steps, 0 failures, with `NXRT_BUILD_GFX=OFF`, tests off, dav1d/libvpx
   off. Wasm32 is not viable as-is because guest-facing audren/mod_nxp struct layouts assume 64-bit
@@ -120,7 +121,8 @@ ceiling.
   (`[0x6000000000, 0x8000000000)`, 16 MiB lazily allocated) with `reserve_fixed`, chunked
   commit/decommit/protect, page queries, and `Section` primary/alias views sharing host chunks
   (`heap_alias`/`MapMemory` semantics). Generated code compiled with `-DNX_GUEST_PAGED` uses
-  `nx_guest_page_table` through `ctx.h`. `write_watch_web.cpp` is an inert write-watch backend (wasm
+  `nx_guest_page_table` through **outlined** `nx_guest_ld*/st*`/`nx_guest_read/write` helpers in
+  `platform_web.cpp` (one call per access; inline page-table walks bloated objects ~6x). `write_watch_web.cpp` is an inert write-watch backend (wasm
   has no page protections/faults): `arm`/`guard` report false so callers fall back, never trusting a
   stale cache. Evidence: `web/c1/run_paged_memory_test.ps1` (fixed mapping + lifted rtld code under
   the page table, primary/alias section sharing, decommit/recommit through alias, unmap/destroy →
@@ -140,20 +142,36 @@ ceiling.
   accessors, runs `module_link_all` (10 relocs, 8 relative, 0 unhandled), verifies the rtld DT_RELR restore path
   (`slot[0x4198]=0x10048`) and the host relocation write path (`slot[0x4198]=0x7700010048` with `rtld-probe`), unloads
   and shuts down → `NXRT LOADER SMOKE: PASS`.
-- Runtime init smoke: `web/c1/run_nxrt_runtime_smoke.ps1` links `libnxrt.a` + zstd + SDL3 static libs. It registers a
-  Switch 2 game Info, runs `nxrt::init` with `services=true` (service registration + **30 HLE thunks**), invokes
-  **SVC QueryMemory (0x06)** via `svc_dispatch` on a committed guest stack page (`rc=0`, guest `MemoryInfo` written
-  through the converted `svc_memory.cpp` accessor path), calls three real `core/switch2.cpp` HLE handlers with guest
-  buffers (`nv::GetGraphicsMemoryInfo` → zeroed=1, `vi::QueryDisplayBufferMaxResolution` → value=3 rc=0,
-  `vi::OpenDefaultDisplay` → non-null ptr rc=0), loads/links `rtld` NSO on the paged backend, prints the runtime summary
-  and calls `nxrt::shutdown()` → `NXRT RUNTIME SMOKE: PASS`. `platform_web` supplies a no-op `pthread_setname_np` for
-  the log thread.
-- Service buffer conversion: `services.h` `buf_write`/`buf_read` use `nxrt::guest::write/read` and
-  `buf_ptr`/`buf_mut` use `nxrt::guest::host`; `services/misc.cpp`, `services/fs.cpp`, `core/switch2.cpp` guest
-  buffer operations were converted (audit snapshot now 103 candidate files / 469 lines).
-- Still missing/next: load/run main/sdk/subsdk* guest code and call more HLE/service handlers; convert remaining
-  runtime HLE/services from direct casts to `nxrt::guest::*` (103 files / 469 candidate lines in
-  `RUNTIME_ACCESSOR_AUDIT.md`); integrate GPU/audio/video/FS backends. WebAssembly page protections/write-watch are
+- Runtime init / boot smoke (2026-12-26): `web/c1/run_nxrt_runtime_smoke.ps1` links `libnxrt.a` + zstd + SDL3
+  static libs + `fefw_hle.cpp` + the **154 wasm64 `NX_GUEST_PAGED` objects of lifted `main`** (90,551 functions,
+  150.2 MB objects, 295 s built by `web/c1/compile_lifted.py`). With the uncompressed ExeFS preloaded in MEMFS it
+  registers a Switch 2 game Info, runs `nxrt::init(services=true)` (**30 HLE thunks**), invokes **SVC QueryMemory
+  (0x06)**, calls three real `core/switch2.cpp` HLE handlers with guest buffers (`nv::GetGraphicsMemoryInfo`
+  → zeroed=1, `vi::QueryDisplayBufferMaxResolution` → value=3 rc=0, `vi::OpenDefaultDisplay` → non-null ptr rc=0),
+  then real IPC over guest memory: **ConnectToNamedPort (0x1F)** + **SendSyncRequest (0x21)** with CMIF messages
+  built by `hipc::build` in a guest TLS page for `hid` (`Set/GetNpadCommunicationMode` → 2) and `pl:u`
+  (`GetSize(0)` → 0, `GetSharedMemoryAddressOffset(0)` → 8, building the font `ServiceSharedMemory` through guest
+  accessors). It loads **all six NSOs** from `/exefs` at their console bases, registers lifted `main` with
+  `nxmodule_register` (90,551/90,551 functions), links **287,544 relocations** (16,891 module-to-module, 30 HLE,
+  54 weak null, 0 logging stubs, 1 unhandled in subsdk0; `rtld.slot[0x4198]=0x10048`,
+  `nvnBootstrapLoader=0x75006af7c0`), calls three lifted `main` functions in Chrome (`f_7100000020`,
+  `f_710000eaa0` reading 0x1122334455667788, `f_7100017f60` incrementing a guest u32 41→42), prints the summary
+  (`svc: 7 calls, 3 distinct`, `nn::hid::IHidServer: 2 requests`, `pl:u: 2 requests`) and shuts down →
+  `NXRT RUNTIME SMOKE: PASS` (264 s end-to-end; wasm 122.5 MB, preloaded data 88.1 MB).
+- Outlined paged accessors: `ctx.h` `NX_GUEST_PAGED` `rd*/wr*` call `extern "C"` `nx_guest_ld*/st*` helpers in
+  `platform_web.cpp` (chunk fast path + split fallback) and `nx_guest_read/write` are out-of-line; shard objects
+  went from ~6 MB (inline walk) to ~1.07 MB, compile 295 s for 154 TUs. Chunk-boundary and paged-memory tests still
+  pass (`CHUNK BOUNDARY TEST: PASS`, `PAGED MEMORY TEST: PASS`).
+- Accessor conversion batch (audit 86 files / 391 lines): `services.h` buffer helpers, `misc.cpp`, `fs.cpp`,
+  `core/switch2.cpp`, `services/{time,pl,hid,audio,audio_out,am,vi_nv}.cpp`, `kernel/{kernel_sync,thread,
+  busy_mutex,svc_thread,svc,svc_ipc,svc_memory}.cpp`, `ipc/ipc.cpp`, `timestep.cpp`, `eh/{typeinfo,unwind}.cpp`,
+  `units.cpp`, `cheats.cpp`, `games/fefw/fefw_hle.cpp`, media `video_codec.cpp` / `movie_vdec.cpp` (decoders off
+  in the web build). Shared-memory rings/LIFOs, TLS init, IPC message buffers and `GuestPtr`-free HLE code now go
+  through `nxrt::guest::*`.
+- Still missing/next: compile + register lifted `rtld`/`sdk`/`subsdk0`/`subsdk1`/`subsdk2` (only `main` has a
+  wasm64 paged build; `rtld` and `subsdk2` lifts exist at their real bases), enter `rtld`, run module init and HLE
+  services; convert `src/gfx/nvn/*`, `audren` `GuestPtr/GuestSpan` and `games/fefw` hooks; build `nxrt_gfx` + WebGPU
+  renderer/NVN backend, audio/video/input and RomFS/save VFS. WebAssembly page protections/write-watch are
   unavailable: `write_watch_web` is inert and `heap_decommit` protection is bookkeeping only.
 
 ## 3. Workstreams
@@ -208,7 +226,7 @@ ceiling.
 | Phase | Deliverable | Exit gate |
 |---|---|---|
 | **C0** (in progress) | Spike scripts, capability matrix, adapter/memory probes, memory-model decision | G1 memory model proved on real module data + allocator; G2 shader corpus mostly translates; G3 wasm size/load acceptable; G4 Chrome adapter supports the required subset |
-| **C1** (in progress) | `platform/web`, wasm nxrt, loader reaching runtime logs in Chrome | Platform selftest; paged memory; `nxrt::mem` smoke; rtld NSO loader/link smoke; `nxrt::init(services=true)` (30 HLE thunks) + QueryMemory SVC + 3 real Switch 2 HLE handlers + rtld load/link runtime smoke all pass in Chrome. Remaining: main/sdk/subsdk modules + more guest HLE/service calls, remaining direct-cast conversion, GPU/audio/video/FS backends |
+| **C1** (in progress) | `platform/web`, wasm nxrt, loader reaching runtime logs in Chrome | Platform selftest; paged memory; `nxrt::mem` smoke; rtld loader smoke; runtime smoke: `nxrt::init` (30 HLE thunks), QueryMemory, 3 HLE handlers, IPC SVCs for `hid`/`pl:u`, all six NSO load/link (287,544 relocs), lifted `main` registered (90,551 funcs) and three lifted memory-touching functions executing in Chrome. Remaining: lifted rtld/sdk/subsdk execution + module init, gfx/nvn/audren accessors, WebGPU/audio/video/FS backends |
 | **C2** | WebGPU renderer + shader path + audio/video/input | Title screen rendered with audio in Chrome on reference PC |
 | **C3** | Gameplay fixes + optimization + FS/save round-trip | Opening cutscenes, character creator, tutorial battle playable at ≥30 fps 1080p; saves load/write |
 | **C4** | One-click Build-for-Web, PWA shell, CI, diagnostics, docs/GPL/legal | Clean PC builds from dump and plays in Chrome; documented feature limits |
