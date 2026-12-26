@@ -170,7 +170,7 @@ typedef struct NxModule {
 /* On a target that cannot map guest addresses directly (WebAssembly), two opt-in modes exist:               */
 /*  - NX_GUEST_TRANSLATED: one contiguous guest arena at nx_guest_ram whose byte 0 is nx_guest_ram_bias.      */
 /*  - NX_GUEST_PAGED: a 64 KiB chunk page table (nx_guest_page_table) for the guest window                    */
-/*    [0x6000000000, 0x8000000000); used by the runtime's web guest-memory backend.                           */
+/*    [0x100000000, 0x8000000000); used by the runtime's web guest-memory backend.                           */
 /* The native default keeps the original identity mapping.                                                   */
 /* ======================================================================================================== */
 #if defined(NX_GUEST_PAGED)
@@ -191,16 +191,19 @@ void nx_guest_st16(uint64_t a, uint16_t v);
 void nx_guest_st8(uint64_t a, uint8_t v);
 void nx_guest_read(uint64_t a, void *dst, size_t n);
 void nx_guest_write(uint64_t a, const void *src, size_t n);
+/* Slow path for nx_guest_host: materializes a lazily committed section chunk on first touch, or reports an unmapped
+ * guest address. Returns the chunk's host base pointer. */
+uint8_t *nx_guest_resolve(uint64_t a);
 #ifdef __cplusplus
 }
 #endif
-#define NX_GUEST_PAGE_BASE 0x6000000000ull
+#define NX_GUEST_PAGE_BASE 0x100000000ull
 #define NX_GUEST_PAGE_LIMIT 0x8000000000ull
 static inline void *nx_guest_host(uint64_t a) {
     if (a < NX_GUEST_PAGE_BASE || a >= NX_GUEST_PAGE_LIMIT) nx_guest_unmapped(a);
     const uint64_t off = a - NX_GUEST_PAGE_BASE;
     uint8_t *p = nx_guest_page_table[off >> 16];
-    if (!p) nx_guest_unmapped(a);
+    if (!p) p = nx_guest_resolve(a);
     return (void *)(p + (uintptr_t)(off & 0xFFFFu));
 }
 #elif defined(NX_GUEST_TRANSLATED)

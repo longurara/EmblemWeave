@@ -762,8 +762,16 @@ std::shared_ptr<Service> make_fsp() {
     auto s = std::make_shared<Service>("fsp-srv");
     s->add_cmd(1, "SetCurrentProcess", [](Request&, Response&) -> uint32_t { return 0; });
     s->add_cmd(2, "OpenDataFileSystemByCurrentProcess", [](Request&, Response& rsp) -> uint32_t {
+#if defined(__EMSCRIPTEN__)
+        // Web build: the RomFS lives outside Emscripten's VFS; serve the ReadOnly IFileSystem from the RomFS image tables
+        // (the same manifest/storage OpenDataStorageByCurrentProcess uses), fetching file bytes from the local agent.
+        auto img = rom_image();
+        if (!img) return fs::rc::kTargetNotFound;
+        auto v = std::make_shared<Volume>(img);
+#else
         if (nup::is_nup(romfs_dir())) return fs::rc::kTargetNotFound;    // a .nup is served as the RomFS image (OpenDataStorage) only
         auto v = std::make_shared<Volume>(romfs_dir(), false, true, 0);
+#endif
         if (!v->ok()) return fs::rc::kTargetNotFound;
         rsp.push_object(make_filesystem(v, "rom:"));
         return 0;

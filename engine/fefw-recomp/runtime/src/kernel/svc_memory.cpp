@@ -2,6 +2,7 @@
 // Semantics adapted from SuperMarioWonderRecomp runtime/src/kernel.cpp and svc_process.cpp (MIT, Copyright (c) 2026 BelmanteGu); see THIRD_PARTY_NOTICES.md.
 // Memory SVC group (include/nxrt/svc.h): heap, MapMemory/UnmapMemory, QueryMemory, permission and attribute calls, shared,
 // transfer and physical memory views in the alias region. The address space and the Horizon vm map are in include/nxrt/memory.h.
+#include <algorithm>
 #include <bit>
 
 #include <cstddef>
@@ -420,7 +421,29 @@ void query_memory(::Ctx* c) {
         fail(c, "QueryMemory", kernel::kInvalidAddress, out, addr, 0);
         return;
     }
-    const mem::VmInfo vi = mem::vm_query(addr);
+    mem::VmInfo vi = mem::vm_query(addr);
+#if defined(NX_GUEST_PAGED)
+    // The web page table backs [NX_GUEST_PAGE_BASE, 0x8000000000) lazily, including the SDK's stack/kernel window
+    // (GetInfo 14/29/30) above kMainBase. Do not report free gaps below the page-table window as usable, or the SDK's
+    // address allocator picks random 39-bit addresses that the web backend cannot back.
+    if (vi.state == mem::kMemFree) {
+        constexpr uint64_t kLo = NX_GUEST_PAGE_BASE;
+        constexpr uint64_t kHi = 0x8000000000ull;
+        const uint64_t gs = vi.addr, ge = vi.addr + vi.size;
+        if (addr < kLo) {
+            vi.size = std::min(ge, kLo) - gs;
+            vi.state = mem::kMemInaccessible;
+            vi.perm = 0;
+        } else if (addr >= kHi) {
+            vi.state = mem::kMemInaccessible;
+            vi.perm = 0;
+        } else {
+            const uint64_t nb = std::max(gs, kLo);
+            vi.addr = nb;
+            vi.size = std::min(ge, kHi) - nb;
+        }
+    }
+#endif
     MemoryInfo info{};
     info.base_address = vi.addr;
     info.size = vi.size;
