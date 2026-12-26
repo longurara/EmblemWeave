@@ -140,10 +140,15 @@ ceiling.
   accessors, runs `module_link_all` (10 relocs, 8 relative, 0 unhandled), verifies the rtld DT_RELR restore path
   (`slot[0x4198]=0x10048`) and the host relocation write path (`slot[0x4198]=0x7700010048` with `rtld-probe`), unloads
   and shuts down → `NXRT LOADER SMOKE: PASS`.
-- Still missing/next: convert remaining runtime HLE/services from direct casts to `nxrt::guest::*` (106 files / 498
-  candidate lines in `RUNTIME_ACCESSOR_AUDIT.md`), integrate the runtime init path (service registration, dispatch
-  table, module loading order) and GUI/audio/video/FS backends. WebAssembly page protections/write-watch are
-  unavailable: `write_watch_web` is inert and `heap_decommit` protection is bookkeeping only.
+- Runtime init smoke: `web/c1/run_nxrt_runtime_smoke.ps1` links `libnxrt.a` + zstd + SDL3 static libs and runs
+  `nxrt::init` with `services=true` (service registration + 5 HLE thunks), loads/links `rtld` NSO on the paged backend,
+  prints the runtime summary and calls `nxrt::shutdown()` → `runtime::init=1`, `rtld load ... link=1 linked=1 relocs=10`,
+  `NXRT RUNTIME SMOKE: PASS`. `platform_web` supplies a no-op `pthread_setname_np` for the log thread.
+- Still missing/next: call guest service/HLE handlers and load main/sdk/subsdk modules; convert remaining runtime
+  HLE/services from direct casts to `nxrt::guest::*` (106 files / 498 candidate lines in `RUNTIME_ACCESSOR_AUDIT.md`
+  snapshot; `loader/module.cpp` and `kernel/svc_memory.cpp` copies already converted), integrate GPU/audio/video/FS
+  backends. WebAssembly page protections/write-watch are unavailable: `write_watch_web` is inert and `heap_decommit`
+  protection is bookkeeping only.
 
 ## 3. Workstreams
 
@@ -197,7 +202,7 @@ ceiling.
 | Phase | Deliverable | Exit gate |
 |---|---|---|
 | **C0** (in progress) | Spike scripts, capability matrix, adapter/memory probes, memory-model decision | G1 memory model proved on real module data + allocator; G2 shader corpus mostly translates; G3 wasm size/load acceptable; G4 Chrome adapter supports the required subset |
-| **C1** (in progress) | `platform/web`, wasm nxrt, loader reaching runtime logs in Chrome | Platform selftest passes Chrome wasm32/wasm64; `libnxrt.a` wasm64 builds; paged guest-memory backend + `nxrt::mem` boot smoke + real `rtld` NSO loader/link smoke pass in Chrome; chunk-boundary-safe accessors pass 20/20. Remaining: HLE/services accessor conversion, runtime init/dispatch/HLE integration to first GPU call |
+| **C1** (in progress) | `platform/web`, wasm nxrt, loader reaching runtime logs in Chrome | Platform selftest; paged memory; `nxrt::mem` smoke; rtld NSO loader/link smoke; `nxrt::init(services=true)` + rtld load/link runtime smoke all pass in Chrome. Remaining: other NSO modules + guest HLE/service invocation, remaining direct-cast conversion, GPU/audio/video/FS backends |
 | **C2** | WebGPU renderer + shader path + audio/video/input | Title screen rendered with audio in Chrome on reference PC |
 | **C3** | Gameplay fixes + optimization + FS/save round-trip | Opening cutscenes, character creator, tutorial battle playable at ≥30 fps 1080p; saves load/write |
 | **C4** | One-click Build-for-Web, PWA shell, CI, diagnostics, docs/GPL/legal | Clean PC builds from dump and plays in Chrome; documented feature limits |
