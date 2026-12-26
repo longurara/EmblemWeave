@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+﻿// SPDX-License-Identifier: GPL-3.0-or-later
 // C++ helpers for the code the lifter's tier 2 emits (nxrecomp/lift/tier2). Ported from SuperMarioWonderRecomp
 // runtime/include/nx/cpu.h (MIT License, Copyright (c) 2026 BelmanteGu; see recomp/THIRD_PARTY.md): the CPU context is
 // nxrecomp's Ctx (ctx.h) and V128 is ctx.h's. Generated C++ includes this header; the runtime and C code need only ctx.h.
@@ -141,31 +141,31 @@ using ::adds64; using ::adds32; using ::logic64; using ::logic32; using ::set_nz
 template <typename T>
 NX_INLINE T ld(uint64_t a) {
     T v;
-    std::memcpy(&v, reinterpret_cast<const void*>(a), sizeof(T));
+    std::memcpy(&v, nx_guest_host(a), sizeof(T));
     return v;
 }
 
 template <typename T>
 NX_INLINE void st(uint64_t a, T v) {
-    std::memcpy(reinterpret_cast<void*>(a), &v, sizeof(T));
+    std::memcpy(nx_guest_host(a), &v, sizeof(T));
 }
 
 template <typename T>
 NX_INLINE T ld_acq(uint64_t a) {
-    return __atomic_load_n(reinterpret_cast<T*>(a), __ATOMIC_ACQUIRE);
+    return __atomic_load_n(reinterpret_cast<T*>(nx_guest_host(a)), __ATOMIC_ACQUIRE);
 }
 
 // STLR: sequentially consistent, not just release. AArch64 keeps an STLR ahead of a later LDAR (RCsc); on x86 only a seq_cst store
 // (xchg) stops the later load from passing it.
 template <typename T>
 NX_INLINE void st_rel(uint64_t a, T v) {
-    __atomic_store_n(reinterpret_cast<T*>(a), v, __ATOMIC_SEQ_CST);
+    __atomic_store_n(reinterpret_cast<T*>(nx_guest_host(a)), v, __ATOMIC_SEQ_CST);
 }
 
 // Exclusive monitor: LDXR remembers (address, value); STXR succeeds if memory still holds that value.
 template <typename T>
 NX_INLINE T ldxr(Ctx *c, uint64_t a) {
-    T v = __atomic_load_n(reinterpret_cast<T*>(a), __ATOMIC_ACQUIRE);
+    T v = __atomic_load_n(reinterpret_cast<T*>(nx_guest_host(a)), __ATOMIC_ACQUIRE);
     c->ex_addr = a;
     c->ex_val = v;
     return v;
@@ -176,7 +176,7 @@ NX_INLINE uint32_t stxr(Ctx *c, uint64_t a, T v) {
     if (c->ex_addr != a) return 1;
     c->ex_addr = ~0ull;
     T expected = static_cast<T>(c->ex_val);
-    return __atomic_compare_exchange_n(reinterpret_cast<T*>(a), &expected, v, false, __ATOMIC_SEQ_CST,
+    return __atomic_compare_exchange_n(reinterpret_cast<T*>(nx_guest_host(a)), &expected, v, false, __ATOMIC_SEQ_CST,
                                        __ATOMIC_SEQ_CST)
                ? 0
                : 1;
@@ -192,7 +192,7 @@ NX_INLINE void ldxp(Ctx *c, uint64_t a, T& lo, T& hi) {
         uint64_t v = ldxr<uint64_t>(c, a);
         lo = T(v), hi = T(v >> 32);
     } else {
-        unsigned __int128 v = __atomic_load_n(reinterpret_cast<unsigned __int128*>(a), __ATOMIC_ACQUIRE);
+        unsigned __int128 v = __atomic_load_n(reinterpret_cast<unsigned __int128*>(nx_guest_host(a)), __ATOMIC_ACQUIRE);
         c->ex_addr = a;
         c->ex_val = uint64_t(v), c->ex_val_hi = uint64_t(v >> 64);
         lo = T(v), hi = T(v >> 64);
@@ -208,7 +208,7 @@ NX_INLINE uint32_t stxp(Ctx *c, uint64_t a, T lo, T hi) {
         c->ex_addr = ~0ull;
         unsigned __int128 expected = (unsigned __int128)c->ex_val_hi << 64 | c->ex_val;
         unsigned __int128 v = (unsigned __int128)hi << 64 | lo;
-        return __atomic_compare_exchange_n(reinterpret_cast<unsigned __int128*>(a), &expected, v, false,
+        return __atomic_compare_exchange_n(reinterpret_cast<unsigned __int128*>(nx_guest_host(a)), &expected, v, false,
                                            __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)
                    ? 0
                    : 1;
@@ -686,16 +686,17 @@ NX_INLINE V128 v_dd(uint64_t lo, uint64_t hi) { V128 v; v.d[0] = lo; v.d[1] = hi
 constexpr uint64_t kMaxGuestCopyBytes = 1ull << 30;
 NX_INLINE void hle_memmove(Ctx *c) {
     if (c->x[2] > kMaxGuestCopyBytes) guest_trap("memcpy/memmove size is absurd or negative", c->x[2]);
-    std::memmove(reinterpret_cast<void *>(c->x[0]), reinterpret_cast<const void *>(c->x[1]), c->x[2]);
+    std::memmove(nx_guest_host(c->x[0]), nx_guest_host(c->x[1]), c->x[2]);
 }
-NX_INLINE void hle_memset(Ctx *c) { std::memset(reinterpret_cast<void *>(c->x[0]), static_cast<int>(static_cast<uint8_t>(c->x[1])), c->x[2]); }
-NX_INLINE void hle_strlen(Ctx *c) { c->x[0] = std::strlen(reinterpret_cast<const char *>(c->x[0])); }
+NX_INLINE void hle_memset(Ctx *c) { std::memset(nx_guest_host(c->x[0]), static_cast<int>(static_cast<uint8_t>(c->x[1])), c->x[2]); }
+NX_INLINE void hle_strlen(Ctx *c) { c->x[0] = std::strlen(static_cast<const char *>(nx_guest_host(c->x[0]))); }
 NX_INLINE uint32_t hle_bytediff(uint64_t x, uint64_t y) {   // first differing byte (lowest address = lowest byte) of two unequal words
     const unsigned s = static_cast<unsigned>(__builtin_ctzll(x ^ y)) & ~7u;
     return static_cast<uint32_t>((x >> s) & 0xff) - static_cast<uint32_t>((y >> s) & 0xff);
 }
 NX_INLINE void hle_memcmp(Ctx *c) {
-    const uint8_t *a = reinterpret_cast<const uint8_t *>(c->x[0]), *b = reinterpret_cast<const uint8_t *>(c->x[1]);
+    const uint8_t *a = static_cast<const uint8_t *>(nx_guest_host(c->x[0])),
+                  *b = static_cast<const uint8_t *>(nx_guest_host(c->x[1]));
     uint64_t n = c->x[2], i = 0;
     uint32_t r = 0;
     for (; i + 8 <= n; i += 8) {
@@ -709,7 +710,8 @@ NX_INLINE void hle_memcmp(Ctx *c) {
     c->x[0] = r;
 }
 NX_INLINE void hle_strcmp(Ctx *c) {
-    const uint8_t *a = reinterpret_cast<const uint8_t *>(c->x[0]), *b = reinterpret_cast<const uint8_t *>(c->x[1]);
+    const uint8_t *a = static_cast<const uint8_t *>(nx_guest_host(c->x[0])),
+                  *b = static_cast<const uint8_t *>(nx_guest_host(c->x[1]));
     for (;; a++, b++)
         if (*a != *b || !*a) { c->x[0] = static_cast<uint32_t>(*a) - static_cast<uint32_t>(*b); return; }
 }
