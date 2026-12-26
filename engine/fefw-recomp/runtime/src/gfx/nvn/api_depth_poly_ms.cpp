@@ -203,6 +203,7 @@ void nvnMultisampleStateSetSampleLocations(NVNmultisampleState* s, int start, in
 }  // namespace
 
 DepthStencilInfo decode(const NVNdepthStencilState* s) {
+    s = static_cast<const NVNdepthStencilState*>(nvn_host_ptr(s));
     const uint64_t w = rd64(s);
     DepthStencilInfo i;
     i.depth_test = get_bits(w, 0, 1) != 0;
@@ -220,6 +221,7 @@ DepthStencilInfo decode(const NVNdepthStencilState* s) {
 }
 
 PolygonInfo decode(const NVNpolygonState* s) {
+    s = static_cast<const NVNpolygonState*>(nvn_host_ptr(s));
     PolygonInfo i;
     i.cull_face = rdb(s, kPolyCull);
     i.front_face = rdb(s, kPolyFront);
@@ -229,6 +231,7 @@ PolygonInfo decode(const NVNpolygonState* s) {
 }
 
 MultisampleInfo decode(const NVNmultisampleState* s) {
+    s = static_cast<const NVNmultisampleState*>(nvn_host_ptr(s));
     MultisampleInfo i;
     i.enable = rdb(s, kMsEnable) != 0;
     i.samples = static_cast<int>(rdb(s, kMsSamples));

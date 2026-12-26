@@ -139,8 +139,8 @@ NVNboolean nvnProgramSetShaders(NVNprogram* program, int count, const NVNshaderD
     bool all_found = true;
     bool addresses_ok = true;     // every stage had a code and a control address (the block is just not in the cache)
     for (int k = 0; k < count; ++k) {
-        const uint8_t* code = host_ptr(shaders[k].data);
-        const uint8_t* control = static_cast<const uint8_t*>(shaders[k].control);
+        const uint8_t* code = nvn_host_ptr(shaders[k].data);
+        const uint8_t* control = static_cast<const uint8_t*>(nvn_host_ptr(shaders[k].control));
         const ShaderInfo* si = (code && control) ? shader_cache().find(code, control) : nullptr;
         if (!si) {
             report_missing(code, control);

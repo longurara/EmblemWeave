@@ -223,7 +223,11 @@ bool get_path(const Request& req, size_t n, std::string* out, uint32_t* err) {
         return false;
     }
     const std::string path = nxrt::guest::cstr(b.addr, static_cast<size_t>(std::min<uint64_t>(b.size, kPathBuf)));
-    return fs::normalize_path(path.c_str(), path.size(), out, err);
+    const bool ok = fs::normalize_path(path.c_str(), path.size() + 1, out, err);   // max_len includes the terminator (c_str())
+    if (!ok)
+        NXLOG_W("fs", "bad path buffer (cmd buffer %zu: addr=0x%llx size=0x%llx, read %zu bytes '%s'): err 0x%x", n,
+                static_cast<unsigned long long>(b.addr), static_cast<unsigned long long>(b.size), path.size(), path.c_str(), *err);
+    return ok;
 }
 
 #define PATH_OR_FAIL(var, n)                       \

@@ -191,9 +191,11 @@ inline bool same_bits(float a, float b) {
 
 // ---- decode ----------------------------------------------------------------------------------------------------------------
 SamplerInfo decode(const NVNsamplerBuilder* b) {
+    b = static_cast<const NVNsamplerBuilder*>(nvn_host_ptr(b));
     return to_info(b ? read_params(b) : SamplerData{});
 }
 SamplerInfo decode(const NVNsampler* s) {
+    s = static_cast<const NVNsampler*>(nvn_host_ptr(s));
     return to_info(s ? read_params(s) : SamplerData{});
 }
 

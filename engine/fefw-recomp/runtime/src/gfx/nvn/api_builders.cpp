@@ -112,8 +112,8 @@ size_t nvnQueueBuilderGetQueueMemorySize(const NVNqueueBuilder* b) {
            round_up_4k(rd<uint64_t>(b, kQControl));
 }
 
-void nvnQueueBuilderSetQueueMemory(NVNqueueBuilder* b, void* memory, size_t size) {
-    wr<uint64_t>(b, kQMemory, bits_of(memory));
+void nvnQueueBuilderSetQueueMemory(NVNqueueBuilder* b, uint64_t guest_memory, size_t size) {
+    wr<uint64_t>(b, kQMemory, guest_memory);
     wr<uint64_t>(b, kQMemorySize, size);
 }
 void* nvnQueueBuilderGetMemory(const NVNqueueBuilder* b) { return ptr_of<void>(rd<uint64_t>(b, kQMemory)); }
@@ -228,8 +228,8 @@ NVNdevice* nvnMemoryPoolBuilderGetDevice(const NVNmemoryPoolBuilder* b) {
     return ptr_of<NVNdevice>(rd<uint64_t>(b, kPDevice));
 }
 void nvnMemoryPoolBuilderSetDefaults(NVNmemoryPoolBuilder* b) { zero_object(b); }
-void nvnMemoryPoolBuilderSetStorage(NVNmemoryPoolBuilder* b, void* memory, size_t size) {
-    wr<uint64_t>(b, kPStorage, bits_of(memory));
+void nvnMemoryPoolBuilderSetStorage(NVNmemoryPoolBuilder* b, uint64_t guest_storage, size_t size) {
+    wr<uint64_t>(b, kPStorage, guest_storage);
     wr<uint64_t>(b, kPSize, size);
 }
 // Returns the storage pointer given to SetStorage (the original header typedef said void; the driver returns void*).
@@ -279,12 +279,14 @@ const NVNmemoryPool* nvnEventBuilderGetStorage(const NVNeventBuilder* b, int64_t
 
 // ---- decode(): what the back end reads ------------------------------------------------------------------------------------
 DeviceBuilderInfo decode(const NVNdeviceBuilder* b) {
+    b = static_cast<const NVNdeviceBuilder*>(nvn_host_ptr(b));
     DeviceBuilderInfo i;
     i.flags = rd<int32_t>(b, kDevFlags);
     return i;
 }
 
 QueueBuilderInfo decode(const NVNqueueBuilder* b) {
+    b = static_cast<const NVNqueueBuilder*>(nvn_host_ptr(b));
     QueueBuilderInfo i;
     i.device = ptr_of<NVNdevice>(rd<uint64_t>(b, kQDevice));
     i.flags = rd<int32_t>(b, kQFlags);
@@ -298,6 +300,7 @@ QueueBuilderInfo decode(const NVNqueueBuilder* b) {
 }
 
 MemoryPoolBuilderInfo decode(const NVNmemoryPoolBuilder* b) {
+    b = static_cast<const NVNmemoryPoolBuilder*>(nvn_host_ptr(b));
     MemoryPoolBuilderInfo i;
     i.device = ptr_of<NVNdevice>(rd<uint64_t>(b, kPDevice));
     i.storage = ptr_of<void>(rd<uint64_t>(b, kPStorage));
@@ -307,6 +310,7 @@ MemoryPoolBuilderInfo decode(const NVNmemoryPoolBuilder* b) {
 }
 
 BufferBuilderInfo decode(const NVNbufferBuilder* b) {
+    b = static_cast<const NVNbufferBuilder*>(nvn_host_ptr(b));
     BufferBuilderInfo i;
     i.device = ptr_of<NVNdevice>(rd<uint64_t>(b, kBDevice));
     i.pool = ptr_of<NVNmemoryPool>(rd<uint64_t>(b, kBPool));
@@ -316,6 +320,7 @@ BufferBuilderInfo decode(const NVNbufferBuilder* b) {
 }
 
 WindowBuilderInfo decode(const NVNwindowBuilder* b) {
+    b = static_cast<const NVNwindowBuilder*>(nvn_host_ptr(b));
     WindowBuilderInfo i;
     i.hdr = builder_hdr(b);
     i.device = ptr_of<NVNdevice>(rd<uint64_t>(b, kWDevice));
@@ -330,6 +335,7 @@ WindowBuilderInfo decode(const NVNwindowBuilder* b) {
 }
 
 EventBuilderInfo decode(const NVNeventBuilder* b) {
+    b = static_cast<const NVNeventBuilder*>(nvn_host_ptr(b));
     EventBuilderInfo i;
     i.device = nullptr;   // an event builder has no device
     i.pool = ptr_of<NVNmemoryPool>(rd<uint64_t>(b, kEPool));

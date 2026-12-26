@@ -73,7 +73,14 @@ try {
       const d = msg.params.exceptionDetails;
       const ex = d.exception;
       const desc = ex?.description ?? ex?.value ?? '';
-      events.push(`[exception${msg.sessionId ? ' worker' : ''}] ${d.text || ''} ${String(desc).slice(0, 1200)}\n    stack: ${fmtStack(d.stackTrace)}`);
+      events.push(`[exception${msg.sessionId ? ' worker' : ''}] ${d.text || ''} ${String(desc).slice(0, 1200)}\n    stack: ${fmtStack(d.stackTrace)}\n    detail: ${JSON.stringify({description: ex?.description, value: ex?.value, className: ex?.className, preview: ex?.preview}).slice(0, 1200)}`);
+      if (ex?.className === 'CppException' && ex?.preview?.properties) {
+        const ep = ex.preview.properties.find((q) => q.name === 'excPtr');
+        if (ep) {
+          const expr = `(() => { try { const e = ${Number(ep.value)}; const tp = Number(HEAPU64[(e - 40) / 8]); const np = Number(HEAPU64[tp / 8 + 1]); let name = ''; try { name = UTF8ToString(np); } catch (_) {} return JSON.stringify({e, tp, np, name}); } catch (err) { return 'ERR ' + err; } })()`;
+          sendOn(msg.sessionId, 'Runtime.evaluate', { expression: expr, returnByValue: true }).then((r) => events.push('[exc-type] ' + JSON.stringify(r).slice(0, 600)));
+        }
+      }
     } else if (msg.method === 'Runtime.consoleAPICalled') {
       const p = msg.params;
       const text = (p.args || []).map((a) => (a.value !== undefined ? String(a.value) : (a.description ?? a.type))).join(' ');

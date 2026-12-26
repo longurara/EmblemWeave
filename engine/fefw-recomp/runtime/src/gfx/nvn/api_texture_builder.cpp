@@ -295,6 +295,7 @@ ptrdiff_t nvnTextureBuilderGetViewOffset(const NVNtextureBuilder*, const NVNtext
 // ---- decode ----------------------------------------------------------------------------------------------------------------
 // Copies what the object holds. A zero-filled object decodes to all zero (no defaults are applied here).
 TextureBuilderInfo decode(const NVNtextureBuilder* b) {
+    b = static_cast<const NVNtextureBuilder*>(nvn_host_ptr(b));
     const TexBuilderData d = load_b(b);
     TextureBuilderInfo i;
     i.device = d.device;
@@ -319,6 +320,7 @@ TextureBuilderInfo decode(const NVNtextureBuilder* b) {
 }
 
 TextureViewInfo decode(const NVNtextureView* v) {
+    v = static_cast<const NVNtextureView*>(nvn_host_ptr(v));
     const ViewData d = load_v(v);
     TextureViewInfo i;
     i.has_levels = (d.set & kSetLevels) != 0;

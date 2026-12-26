@@ -1,6 +1,6 @@
 # Chrome-native port plan (WebAssembly + WebGPU)
 
-Status: **C0 spike complete; C1 platform backend slice in progress** (branch `web/chrome-wasm`). This page records the
+Status: **C0 spike complete; C1 platform/runtime slice runs the lifted six-module game boot to its main loop in Chrome with audio; WebGPU rendering (C2) is next** (branch `web/chrome-wasm`). This page records the
 agreed architecture for running *Fire Emblem: Fortune's Weave* inside desktop Chrome, with the game's own
 lifted code executing in the page rather than a video stream from a native process. See
 [`web/c0/README.md`](../web/c0/README.md) and [`web/c1/README.md`](../web/c1/README.md) for evidence.
@@ -173,6 +173,28 @@ ceiling.
   services; convert `src/gfx/nvn/*`, `audren` `GuestPtr/GuestSpan` and `games/fefw` hooks; build `nxrt_gfx` + WebGPU
   renderer/NVN backend, audio/video/input and RomFS/save VFS. WebAssembly page protections/write-watch are
   unavailable: `write_watch_web` is inert and `heap_decommit` protection is bookkeeping only.
+
+### 2c. Lifted six-module boot + RomFS/audio/NVN-front-end milestone (2026-12-26)
+
+- `web/c1/run_nxrt_lifted_boot.ps1` + `nxrt_lifted_boot.cpp` load/register/link all six wasm64 lifted
+  NSOs (149,636 functions) and enter lifted `rtld`; modules init (`nn::oe`, `nn::fs`, `nn::vi`, `am`,
+  `hid`, `audren`) run and the game reaches its main loop (verified 180 s in headless Chrome 159: no
+  traps, 31+ guest threads, audio sink at 48 kHz stereo).
+- **RomFS**: `web/c1/make_romfs_manifest.py` lists the user's local dump into a compact manifest;
+  `fs_romfs.cpp` builds the same RomFS tables in browser memory, `fs_volume.cpp` serves the read-only
+  IFileSystem from the image, and `platform_web.cpp` fetches file bytes on demand from the local agent
+  `/__romfs/<path>` with synchronous HTTP Range requests (`web/c0/serve.py`). Nothing from the dump is
+  embedded in the build.
+- **NVN front end (stub GPU)**: `web/c1/compile_nvn_web.py` compiles the NVN HLE/builder/device/memory/
+  texture/program/command-recording front end + `nvn_gpu_stub.cpp` for wasm64 (no Vulkan); paged memory
+  adaptation in `nvn_web_mem.h`, `nvn_abi.h`, `api_*.cpp`, `api_texture.cpp` and `nvn_objects.cpp`.
+  `nvnBootstrapLoader`/`nvnDeviceGetProcAddress` resolve every entry point.
+- Paged-runtime fixes: NEON `v_ldn/v_stn`, audren guest-stream accesses, thread-name cstr, `fs.cpp`
+  path-length bug, wasm EH for thread exit, 2 MiB pthread stacks. Full details and caveats in
+  `web/c1/README.md`.
+- Next (C2): implement the real `be::gpu` WebGPU backend over the recorded `CmdList` commands, shader
+  translation path (Maxwell -> SPIR-V cache -> WGSL), texture upload/de-tiling (BC/ASTC), canvas
+  present/input; then video decode and save persistence.
 
 ## 3. Workstreams
 

@@ -1,6 +1,6 @@
 # C1 — WebAssembly platform backend (`nxrt::platform`)
 
-Status: **first C1 slice implemented and verified in Chrome 159 (2026-12-26)**.
+Status: **lifted six-module boot runs the game's init and main loop in Chrome (audio active, NVN front end + stub GPU)** (2026-12-26). WebGPU rendering is the remaining major slice.
 
 ## What exists
 
@@ -243,6 +243,47 @@ multi-frame with host staging), and the media decoders `video_codec.cpp` / `movi
 when libvpx/dav1d are enabled). `RUNTIME_ACCESSOR_AUDIT.md` is now **86 files / 391 candidate lines**,
 mostly host-buffer/file/platform address-token hits in compiled code; real remaining guest-pointer
 sites are the NVN/gfx library, `audren` `GuestPtr/GuestSpan`, and `games/fefw` play hooks.
+
+## Lifted six-module boot + runtime service/audio/NVN slices (2026-12-26)
+
+`powershell -NoProfile -ExecutionPolicy Bypass -File web\c1\run_nxrt_lifted_boot.ps1 -SkipBuild`
+links `web/c1/nxrt_lifted_boot.cpp` with `libnxrt.a`, all six wasm64 `NX_GUEST_PAGED` lifted modules
+(409 objects; 149,636 functions registered) and the NVN front end compiled by `web/c1/compile_nvn_web.py`
+(34 objects), then runs in headless Chrome 159 with wasm64 + pthreads:
+
+- **Lifted `rtld` boot works**: rtld relocates the modules, `nn::oe::Initialize`, `nn::fs::MountRom`,
+  `nn::vi`, `nn::am`, `nn::hid`, `nn::audio`/`audren` and the game's `nnMain` all execute guest code
+  in Chrome; 31+ guest threads run, the main loop runs (the probe reaches its 180 s timeout cleanly
+  with no errors) and the SDL/WebAudio sink plays 48 kHz stereo audio.
+- **RomFS web bridge** (`web/c1/make_romfs_manifest.py` + `web/c0/serve.py /__romfs/` + `fs_romfs.cpp`
+  web layout + `fs_volume.cpp` image-backed `Volume` + `platform_web.cpp` sync-XHR Range reads):
+  the 19.2 MiB manifest of the user's 252,686-file / 27 GiB local dump is preloaded; RomFS metadata is
+  built in memory and file bytes are fetched on demand from the local agent with HTTP Range requests
+  (both `OpenDataStorageByCurrentProcess` IStorage and `OpenDataFileSystemByCurrentProcess` read-only
+  IFileSystem work). Also fixed `get_path`'s `normalize_path` length (the terminator is now counted).
+- **NVN front end on paged wasm** (stub GPU, no rendering yet): `nvn_loader` HLE thunks +
+  `nvn::register_all_impls()` provide real NVN1/NVN2 builder, device, memory-pool, buffer, texture,
+  sampler, program, command-buffer recording and sync/event semantics; `nvn_web_shim.cpp` supplies
+  no-GPU DLSS/residency stand-ins and `nvn_gpu_stub.cpp` implements the `be::gpu` boundary. Paged
+  adaptation: `nvn_web_mem.h` translates pointer arguments at the ABI boundary (function pointers are
+  left alone), `host_of`/`bind_guest`/texture-view/sampler/builder `decode()` accept guest or host
+  pointers, pool storage stays a guest address (vertex/texture guest copies use `nx_guest_read/write`,
+  including `tegra_tiling` block-linear texel reads/writes with host scratch buffers), and
+  `nvnProgramSetShaders` translates shader code/control pointers. Native builds stay identity-mapped.
+- **Paged fixes found by the boot**: `neon.h` `v_ldn`/`v_stn` (NEON structure load/store) now use
+  `nx_guest_read/write` (55 lifted shards recompiled); `thread_diag.cpp` `guest_str` uses
+  `nxrt::guest::cstr`; `audren` guest memory (auxiliary/capture/circular buffers, PCM/ADPCM voice
+  buffers, headers) uses `nxrt::guest::*` instead of direct `GuestPtr`/`GuestSpan`; NVN HLE uses real
+  `nx_guest` reads for shader names. C++ exceptions use the **wasm EH ABI** (`-fwasm-exceptions` in
+  runtime + NVN objects/link) so `ThreadExitException` from `svcExitThread` unwinds across lifted
+  frames and is caught in `host_thread_main`; pthread stacks are raised to 2 MiB
+  (`-sSTACK_SIZE=2097152 -sDEFAULT_PTHREAD_STACK_SIZE=2097152`) because the 64 KiB default
+  overflowed in deep `svcSendSyncRequest` frames.
+- **Still missing for playability**: a real WebGPU NVN backend (replay `CmdList` records, translate the
+  game's Maxwell shaders/Maxwell-to-SPIR-V cache to WGSL, upload/de-tile textures, present to a
+  canvas), a browser window/input layer, video decode (dav1d/libvpx are off; AV1 movies abort),
+  OPFS/agent saves (MEMFS saves work in-memory only), and remaining `games/fefw`/gfx guest-pointer
+  conversions. The current NVN stub runs the game logic/audio but presents nothing.
 
 ## Deliberate limits / next C1 work
 
