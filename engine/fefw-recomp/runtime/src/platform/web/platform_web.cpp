@@ -26,6 +26,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <deque>
+#include <map>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -67,9 +68,277 @@ EM_JS(int, nx_web_open_url, (const char* url), {
     } catch (e) { return 0; }
 });
 
+extern "C" {
+// 64 KiB chunk table for the paged guest address-space window [0x6000000000, 0x8000000000), consumed by
+// nxrecomp/ctx.h generated code when compiled with NX_GUEST_PAGED. Allocated lazily by ensure_guest_table_locked.
+uint8_t **nx_guest_page_table = nullptr;
+void nx_guest_unmapped(uint64_t a) {
+    std::fprintf(stderr, "nxrt guest memory: unmapped guest address 0x%llx\n", (unsigned long long)a);
+    std::abort();
+}
+}
+
 namespace nxrt::platform {
 
-// --- memory (software emulation; see header limits) -------------------------------------------------------------
+// Guest shared-memory section: chunks are allocated on commit and mapped by one or more guest views (aliases).
+struct Section {
+    struct Chunk {
+        uint8_t *host = nullptr;
+        uint16_t valid = 0;   // one bit per 4 KiB page in the chunk
+    };
+    uint64_t size = 0;
+    std::unordered_map<uint64_t, Chunk> chunks;   // section chunk index (offset >> 16) -> chunk
+    std::vector<uint64_t> views;                  // guest view base addresses
+};
+
+// --- paged guest address space (wasm64; 64 KiB chunk table) ---------------------------------------------------------
+//
+// Native builds identity-map guest addresses as host pointers. WebAssembly linear memory cannot sit at guest addresses
+// such as 0x7100000000, so the web backend keeps a 64 KiB-chunk page table covering the guest window
+// [0x6000000000, 0x8000000000) (alias, modules, heap, stacks, kernel; see nxrt/memory.h) and maps guest chunks to
+// aligned host chunks. Alias views of a Section share the same host chunk, so heap_alias/MapMemory semantics (one
+// physical page seen at several guest addresses) work. Access to guest memory must go through nx_guest_host()
+// (NX_GUEST_PAGED in recomp/include/nxrecomp/ctx.h) or nxrt::guest helpers; raw casts of guest addresses are not valid.
+
+namespace {
+
+constexpr uint64_t kGuestWindowBase = 0x6000000000ull;
+constexpr uint64_t kGuestWindowEnd = 0x8000000000ull;
+constexpr size_t kGuestChunkShift = 16;
+constexpr uint64_t kGuestChunkSize = 1ull << kGuestChunkShift;
+constexpr uint64_t kGuestChunkMask = kGuestChunkSize - 1;
+constexpr size_t kGuestTableEntries = static_cast<size_t>((kGuestWindowEnd - kGuestWindowBase) >> kGuestChunkShift);
+constexpr uint64_t kGuestPage = 4096;
+
+using SectionChunk = Section::Chunk;
+
+struct GuestView {
+    Section *sec = nullptr;
+    uint64_t base = 0;
+    uint64_t offset = 0;
+    uint64_t size = 0;
+    bool writable = true;
+};
+
+struct FixedChunk {
+    uint8_t *host = nullptr;
+    uint16_t valid = 0;
+    uint32_t prot = PROT_NONE;
+};
+
+std::recursive_mutex g_guest_mu;
+std::map<uint64_t, uint64_t> g_fixed_ranges;                  // guest base -> end
+std::unordered_map<uint64_t, FixedChunk> g_fixed_chunks;      // guest chunk index -> chunk
+std::map<uint64_t, GuestView> g_guest_views;                  // guest view base -> view
+
+inline bool is_guest_addr(uintptr_t a) { return a >= kGuestWindowBase && a < kGuestWindowEnd; }
+inline uint64_t chunk_guest(size_t idx) { return kGuestWindowBase + (static_cast<uint64_t>(idx) << kGuestChunkShift); }
+inline size_t guest_chunk_index(uint64_t a) { return static_cast<size_t>((a - kGuestWindowBase) >> kGuestChunkShift); }
+
+uint8_t *alloc_guest_chunk() {
+    void *p = nullptr;
+    if (posix_memalign(&p, static_cast<size_t>(kGuestChunkSize), static_cast<size_t>(kGuestChunkSize)) != 0 || !p) return nullptr;
+    std::memset(p, 0, static_cast<size_t>(kGuestChunkSize));
+    return static_cast<uint8_t *>(p);
+}
+
+void ensure_guest_table_locked() {
+    if (nx_guest_page_table) return;
+    nx_guest_page_table = static_cast<uint8_t **>(std::calloc(kGuestTableEntries, sizeof(uint8_t *)));
+    if (!nx_guest_page_table) std::abort();
+}
+
+void set_guest_chunk_host_locked(uint64_t guest_chunk_start, uint8_t *host) {
+    ensure_guest_table_locked();
+    nx_guest_page_table[guest_chunk_index(guest_chunk_start)] = host;
+}
+
+GuestView *find_view_locked(uint64_t guest) {
+    auto it = g_guest_views.upper_bound(guest);
+    if (it == g_guest_views.begin()) return nullptr;
+    --it;
+    if (guest < it->first + it->second.size) return &it->second;
+    return nullptr;
+}
+
+bool guest_overlap_locked(uint64_t base, uint64_t size) {
+    const uint64_t end = base + size;
+    for (const auto &kv : g_guest_views)
+        if (base < kv.first + kv.second.size && kv.first < end) return true;
+    for (const auto &fr : g_fixed_ranges)
+        if (base < fr.second && fr.first < end) return true;
+    return false;
+}
+
+void refresh_section_chunk_locked(Section *s, uint64_t off_chunk_idx) {
+    auto cit = s->chunks.find(off_chunk_idx);
+    uint8_t *host = cit == s->chunks.end() ? nullptr : cit->second.host;
+    const uint64_t off_byte = off_chunk_idx << kGuestChunkShift;
+    for (const auto &kv : g_guest_views) {
+        const GuestView &v = kv.second;
+        if (v.sec != s) continue;
+        if (off_byte < v.offset || off_byte >= v.offset + v.size) continue;
+        const uint64_t guest = v.base + (off_byte - v.offset);
+        set_guest_chunk_host_locked(guest, host);
+    }
+}
+
+bool commit_guest_locked(uint64_t addr, size_t bytes, uint32_t prot) {
+    if (bytes == 0) return true;
+    uint64_t start = addr & ~(kGuestPage - 1);
+    uint64_t end = (addr + bytes + kGuestPage - 1) & ~(kGuestPage - 1);
+    if (start < kGuestWindowBase || end > kGuestWindowEnd || end < start) return false;
+    ensure_guest_table_locked();
+    for (uint64_t pos = start; pos < end;) {
+        const uint64_t cidx = guest_chunk_index(pos);
+        const uint64_t cstart = chunk_guest(cidx);
+        const uint64_t cend = cstart + kGuestChunkSize;
+        const uint64_t seg_end = std::min(end, cend);
+        const unsigned p0 = static_cast<unsigned>((pos - cstart) >> 12);
+        const unsigned p1 = static_cast<unsigned>((seg_end - cstart + 4095) >> 12);
+        const uint16_t mask = static_cast<uint16_t>((((1u << p1) - 1u) & ~((1u << p0) - 1u)) & 0xFFFFu);
+        if (GuestView *v = find_view_locked(pos)) {
+            const uint64_t off = v->offset + (cstart - v->base);
+            SectionChunk &sc = v->sec->chunks[off >> kGuestChunkShift];
+            if (!sc.host) {
+                sc.host = alloc_guest_chunk();
+                if (!sc.host) return false;
+            }
+            for (unsigned p = p0; p < p1; ++p)
+                if (!(sc.valid & (1u << p))) std::memset(sc.host + p * kGuestPage, 0, kGuestPage);
+            sc.valid |= mask;
+            refresh_section_chunk_locked(v->sec, off >> kGuestChunkShift);
+        } else {
+            bool reserved = false;
+            for (const auto &fr : g_fixed_ranges) {
+                if (pos >= fr.first && seg_end <= fr.second) { reserved = true; break; }
+            }
+            if (!reserved) return false;
+            FixedChunk &fc = g_fixed_chunks[cidx];
+            if (!fc.host) {
+                fc.host = alloc_guest_chunk();
+                if (!fc.host) return false;
+            }
+            for (unsigned p = p0; p < p1; ++p)
+                if (!(fc.valid & (1u << p))) std::memset(fc.host + p * kGuestPage, 0, kGuestPage);
+            fc.valid |= mask;
+            fc.prot = prot ? prot : (PROT_READ | PROT_WRITE);
+            set_guest_chunk_host_locked(cstart, fc.host);
+        }
+        pos = seg_end;
+    }
+    return true;
+}
+
+bool decommit_guest_locked(uint64_t addr, size_t bytes) {
+    if (bytes == 0) return true;
+    uint64_t start = addr & ~(kGuestPage - 1);
+    uint64_t end = (addr + bytes + kGuestPage - 1) & ~(kGuestPage - 1);
+    if (start < kGuestWindowBase || end > kGuestWindowEnd) return false;
+    std::lock_guard<std::recursive_mutex> lk(g_guest_mu);   // caller may hold; recursive
+    for (uint64_t pos = start; pos < end;) {
+        const uint64_t cidx = guest_chunk_index(pos);
+        const uint64_t cstart = chunk_guest(cidx);
+        const uint64_t cend = cstart + kGuestChunkSize;
+        const uint64_t seg_end = std::min(end, cend);
+        const unsigned p0 = static_cast<unsigned>((pos - cstart) >> 12);
+        const unsigned p1 = static_cast<unsigned>((seg_end - cstart + 4095) >> 12);
+        const uint16_t mask = static_cast<uint16_t>((((1u << p1) - 1u) & ~((1u << p0) - 1u)) & 0xFFFFu);
+        if (GuestView *v = find_view_locked(pos)) {
+            const uint64_t off_idx = (v->offset + (cstart - v->base)) >> kGuestChunkShift;
+            auto cit = v->sec->chunks.find(off_idx);
+            if (cit != v->sec->chunks.end()) {
+                SectionChunk &sc = cit->second;
+                if (sc.host) {
+                    for (unsigned p = p0; p < p1; ++p) std::memset(sc.host + p * kGuestPage, 0, kGuestPage);
+                }
+                sc.valid &= static_cast<uint16_t>(~mask);
+                if (sc.valid == 0) {
+                    if (sc.host) std::free(sc.host);
+                    sc.host = nullptr;
+                    refresh_section_chunk_locked(v->sec, off_idx);
+                    v->sec->chunks.erase(cit);
+                }
+            }
+        } else {
+            auto fit = g_fixed_chunks.find(cidx);
+            if (fit != g_fixed_chunks.end()) {
+                FixedChunk &fc = fit->second;
+                if (fc.host) for (unsigned p = p0; p < p1; ++p) std::memset(fc.host + p * kGuestPage, 0, kGuestPage);
+                fc.valid &= static_cast<uint16_t>(~mask);
+                if (fc.valid == 0) {
+                    if (fc.host) std::free(fc.host);
+                    if (nx_guest_page_table) nx_guest_page_table[cidx] = nullptr;
+                    g_fixed_chunks.erase(fit);
+                }
+            }
+        }
+        pos = seg_end;
+    }
+    return true;
+}
+
+bool protect_guest_locked(uint64_t addr, size_t bytes, uint32_t prot) {
+    if (!is_guest_addr(addr)) return false;
+    const uint64_t end = addr + bytes;
+    for (auto &kv : g_guest_views) {
+        if (kv.first < end && addr < kv.first + kv.second.size) kv.second.writable = (prot & PROT_WRITE) != 0;
+    }
+    for (uint64_t pos = addr & ~(kGuestPage - 1); pos < end; pos += kGuestPage) {
+        auto fit = g_fixed_chunks.find(guest_chunk_index(pos));
+        if (fit != g_fixed_chunks.end()) fit->second.prot = prot;
+        if (pos + kGuestPage < pos) break;
+    }
+    return true;
+}
+
+uint32_t guest_page_protect_locked(uint64_t addr) {
+    if (GuestView *v = find_view_locked(addr)) {
+        const uint64_t cstart = addr & ~kGuestChunkMask;
+        auto cit = v->sec->chunks.find((v->offset + (cstart - v->base)) >> kGuestChunkShift);
+        if (cit == v->sec->chunks.end() || !cit->second.host) return 0;
+        return v->writable ? (PROT_READ | PROT_WRITE) : PROT_READ;
+    }
+    for (const auto &fr : g_fixed_ranges) {
+        if (addr >= fr.first && addr < fr.second) {
+            auto fit = g_fixed_chunks.find(guest_chunk_index(addr));
+            if (fit != g_fixed_chunks.end() && fit->second.host) return fit->second.prot;
+            return PROT_NONE;
+        }
+    }
+    return 0;
+}
+
+bool guest_page_query_locked(uint64_t addr, PageState *state, PageProtect *prot, uint64_t *region_base, uint64_t *region_size) {
+    if (GuestView *v = find_view_locked(addr)) {
+        const uint64_t cstart = addr & ~kGuestChunkMask;
+        auto cit = v->sec->chunks.find((v->offset + (cstart - v->base)) >> kGuestChunkShift);
+        const bool committed = cit != v->sec->chunks.end() && cit->second.host &&
+                               (cit->second.valid & (1u << ((addr & kGuestChunkMask) >> 12)));
+        *state = committed ? PageState::Commit : PageState::Reserve;
+        *prot = v->writable ? PageProtect::ReadWrite : PageProtect::ReadOnly;
+        *region_base = v->base;
+        *region_size = v->size;
+        return true;
+    }
+    for (const auto &fr : g_fixed_ranges) {
+        if (addr >= fr.first && addr < fr.second) {
+            auto fit = g_fixed_chunks.find(guest_chunk_index(addr));
+            const bool committed = fit != g_fixed_chunks.end() && fit->second.host &&
+                                   (fit->second.valid & (1u << ((addr & kGuestChunkMask) >> 12)));
+            *state = committed ? PageState::Commit : PageState::Reserve;
+            *prot = committed ? PageProtect::ReadWrite : PageProtect::NoAccess;
+            *region_base = fr.first;
+            *region_size = fr.second - fr.first;
+            return true;
+        }
+    }
+    return false;
+}
+
+}  // namespace
+
+// --- memory (host low allocations plus the paged guest address space) ------------------------------------------------
 
 namespace {
 
@@ -110,6 +379,10 @@ void* reserve(std::size_t bytes) {
 
 bool commit(void* p, std::size_t bytes) {
     if (!p) return false;
+    if (is_guest_addr(reinterpret_cast<uintptr_t>(p))) {
+        std::lock_guard<std::recursive_mutex> lk(g_guest_mu);
+        return commit_guest_locked(reinterpret_cast<uintptr_t>(p), bytes, PROT_READ | PROT_WRITE);
+    }
     std::lock_guard<std::mutex> lk(g_mem_mu);
     const uintptr_t a = reinterpret_cast<uintptr_t>(p);
     for (auto& r : g_mem_regions)
@@ -123,6 +396,10 @@ bool commit(void* p, std::size_t bytes) {
 
 bool decommit(void* p, std::size_t bytes) {
     if (!p) return false;
+    if (is_guest_addr(reinterpret_cast<uintptr_t>(p))) {
+        std::lock_guard<std::recursive_mutex> lk(g_guest_mu);
+        return decommit_guest_locked(reinterpret_cast<uintptr_t>(p), bytes);
+    }
     std::memset(p, 0, bytes);
     std::lock_guard<std::mutex> lk(g_mem_mu);
     const uintptr_t a = reinterpret_cast<uintptr_t>(p);
@@ -136,8 +413,11 @@ bool decommit(void* p, std::size_t bytes) {
 }
 
 void release(void* p, std::size_t bytes) {
-    (void)bytes;
     if (!p) return;
+    if (is_guest_addr(reinterpret_cast<uintptr_t>(p))) {
+        release_fixed(p, bytes);   // native release() unmaps any reservation, fixed or not
+        return;
+    }
     {
         std::lock_guard<std::mutex> lk(g_mem_mu);
         const uintptr_t a = reinterpret_cast<uintptr_t>(p);
@@ -149,8 +429,12 @@ void release(void* p, std::size_t bytes) {
 }
 
 bool protect(void* p, std::size_t bytes, uint32_t prot) {
-    (void)bytes;
     if (!p) return false;
+    if (is_guest_addr(reinterpret_cast<uintptr_t>(p))) {
+        std::lock_guard<std::recursive_mutex> lk(g_guest_mu);
+        return protect_guest_locked(reinterpret_cast<uintptr_t>(p), bytes, prot);
+    }
+    (void)bytes;
     std::lock_guard<std::mutex> lk(g_mem_mu);
     const uintptr_t a = reinterpret_cast<uintptr_t>(p);
     for (auto& r : g_mem_regions)
@@ -163,6 +447,10 @@ bool protect(void* p, std::size_t bytes, uint32_t prot) {
 }
 
 uint32_t page_protect(uint64_t addr) {
+    if (is_guest_addr(static_cast<uintptr_t>(addr))) {
+        std::lock_guard<std::recursive_mutex> lk(g_guest_mu);
+        return guest_page_protect_locked(addr);
+    }
     std::lock_guard<std::mutex> lk(g_mem_mu);
     const MemRegion* r = find_region_locked(static_cast<uintptr_t>(addr));
     if (!r) return 0;
@@ -171,6 +459,15 @@ uint32_t page_protect(uint64_t addr) {
 
 bool page_query(uint64_t addr, PageState* state, PageProtect* protect_out, uint64_t* region_base, uint64_t* region_size) {
     if (!state || !protect_out || !region_base || !region_size) return false;
+    if (is_guest_addr(static_cast<uintptr_t>(addr))) {
+        std::lock_guard<std::recursive_mutex> lk(g_guest_mu);
+        if (guest_page_query_locked(addr, state, protect_out, region_base, region_size)) return true;
+        *state = PageState::Free;
+        *protect_out = PageProtect::NoAccess;
+        *region_base = 0;
+        *region_size = 0;
+        return false;
+    }
     std::lock_guard<std::mutex> lk(g_mem_mu);
     const MemRegion* r = find_region_locked(static_cast<uintptr_t>(addr));
     if (!r) {
@@ -596,22 +893,122 @@ void named_mutex_destroy(void* handle) {
     delete h;
 }
 
-// --- sections and fixed reservations (unsupported in wasm; guest memory replacement pending) -------------------------
-
-struct Section {
-    uint64_t size = 0;
-};
+// --- sections and fixed reservations (paged guest address space) -----------------------------------------------------
 
 Section* section_create(uint64_t size) {
-    (void)size;
-    return nullptr;
+    if (size == 0 || (size & kGuestChunkMask) != 0 || size > (kGuestWindowEnd - kGuestWindowBase)) return nullptr;
+    auto* s = new Section;
+    s->size = size;
+    return s;
 }
-uint64_t section_map_view(Section*, uint64_t, uint64_t, uint64_t, bool) { return 0; }
-bool section_unmap_view(uint64_t, uint64_t) { return false; }
-void section_destroy(Section* s) { delete s; }
-bool section_protect(uint64_t, uint64_t, bool) { return false; }
-void* reserve_fixed(void*, std::size_t) { return nullptr; }
-bool release_fixed(void*, std::size_t) { return false; }
+
+uint64_t section_map_view(Section* s, uint64_t addr, uint64_t offset, uint64_t size, bool write) {
+    if (!s || size == 0 || (offset & kGuestChunkMask) != 0 || (size & kGuestChunkMask) != 0) return 0;
+    if (offset > s->size || size > s->size - offset) return 0;
+    std::lock_guard<std::recursive_mutex> lk(g_guest_mu);
+    ensure_guest_table_locked();
+    uint64_t base = addr;
+    if (base == 0) {
+        static uint64_t cursor = kGuestWindowBase;
+        base = cursor;
+        while (base + size > kGuestWindowEnd || guest_overlap_locked(base, size)) base += kGuestChunkSize;
+        if (base + size > kGuestWindowEnd) return 0;
+        cursor = base + size;
+    } else {
+        if (!is_guest_addr(static_cast<uintptr_t>(base)) || (base & kGuestChunkMask) != 0) return 0;
+        if (base + size > kGuestWindowEnd || base + size < base || guest_overlap_locked(base, size)) return 0;
+    }
+    GuestView v;
+    v.sec = s;
+    v.base = base;
+    v.offset = offset;
+    v.size = size;
+    v.writable = write;
+    g_guest_views[base] = v;
+    s->views.push_back(base);
+    for (uint64_t k = 0; k < (size >> kGuestChunkShift); ++k) {
+        const uint64_t off_idx = (offset >> kGuestChunkShift) + k;
+        auto cit = s->chunks.find(off_idx);
+        set_guest_chunk_host_locked(base + (k << kGuestChunkShift), cit == s->chunks.end() ? nullptr : cit->second.host);
+    }
+    return base;
+}
+
+bool section_unmap_view(uint64_t addr, uint64_t size) {
+    if (addr == 0) return false;
+    std::lock_guard<std::recursive_mutex> lk(g_guest_mu);
+    auto it = g_guest_views.find(addr);
+    if (it == g_guest_views.end()) return false;
+    GuestView v = it->second;
+    for (uint64_t k = 0; k < (v.size >> kGuestChunkShift); ++k) set_guest_chunk_host_locked(v.base + (k << kGuestChunkShift), nullptr);
+    auto& bases = v.sec->views;
+    bases.erase(std::remove(bases.begin(), bases.end(), addr), bases.end());
+    g_guest_views.erase(it);
+    (void)size;
+    return true;
+}
+
+void section_destroy(Section* s) {
+    if (!s) return;
+    {
+        std::lock_guard<std::recursive_mutex> lk(g_guest_mu);
+        for (uint64_t base : s->views) {
+            auto it = g_guest_views.find(base);
+            if (it == g_guest_views.end()) continue;
+            const uint64_t size = it->second.size;
+            for (uint64_t k = 0; k < (size >> kGuestChunkShift); ++k) set_guest_chunk_host_locked(base + (k << kGuestChunkShift), nullptr);
+            g_guest_views.erase(it);
+        }
+        for (auto& kv : s->chunks)
+            if (kv.second.host) std::free(kv.second.host);
+    }
+    delete s;
+}
+
+bool section_protect(uint64_t addr, uint64_t size, bool writable) {
+    std::lock_guard<std::recursive_mutex> lk(g_guest_mu);
+    bool found = false;
+    for (auto& kv : g_guest_views) {
+        if (kv.first + kv.second.size > addr && kv.first < addr + size) {
+            kv.second.writable = writable;
+            found = true;
+        }
+    }
+    return found;
+}
+
+void* reserve_fixed(void* addr, std::size_t bytes) {
+    const uint64_t a = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(addr));
+    if (bytes == 0 || !is_guest_addr(static_cast<uintptr_t>(a)) || a + bytes > kGuestWindowEnd || a + bytes < a) return nullptr;
+    std::lock_guard<std::recursive_mutex> lk(g_guest_mu);
+    for (const auto& fr : g_fixed_ranges)
+        if (a < fr.second && fr.first < a + bytes) return nullptr;
+    for (const auto& kv : g_guest_views)
+        if (a < kv.first + kv.second.size && kv.first < a + bytes) return nullptr;
+    ensure_guest_table_locked();
+    g_fixed_ranges[a] = a + bytes;
+    return reinterpret_cast<void*>(static_cast<uintptr_t>(a));
+}
+
+bool release_fixed(void* addr, std::size_t bytes) {
+    const uint64_t a = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(addr));
+    if (bytes == 0 || !is_guest_addr(static_cast<uintptr_t>(a))) return false;
+    std::lock_guard<std::recursive_mutex> lk(g_guest_mu);
+    auto rit = g_fixed_ranges.find(a);
+    if (rit == g_fixed_ranges.end()) return false;
+    g_fixed_ranges.erase(rit);
+    const uint64_t end = std::min(a + bytes, kGuestWindowEnd);
+    for (uint64_t c = a & ~kGuestChunkMask; c < end; c += kGuestChunkSize) {
+        const size_t idx = guest_chunk_index(c);
+        auto fit = g_fixed_chunks.find(idx);
+        if (fit == g_fixed_chunks.end()) continue;
+        if (nx_guest_page_table && nx_guest_page_table[idx] == fit->second.host) nx_guest_page_table[idx] = nullptr;
+        if (fit->second.host) std::free(fit->second.host);
+        g_fixed_chunks.erase(fit);
+        if (c + kGuestChunkSize < c) break;   // overflow guard
+    }
+    return true;
+}
 
 // --- write-watch rwlock -----------------------------------------------------------------------------------------------
 

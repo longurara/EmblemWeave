@@ -167,12 +167,31 @@ typedef struct NxModule {
 /* ======================================================================================================== */
 /* guest memory: guest pointers are host pointers (the image is mapped at its guest address)                  */
 /*                                                                                                          */
-/* On a target that cannot map guest addresses directly (WebAssembly), compile with NX_GUEST_TRANSLATED and */
-/* provide the two runtime globals below. nx_guest_ram is the host pointer of a guest RAM window whose first */
-/* byte corresponds to guest address nx_guest_ram_bias; every guest load/store/atomic goes through          */
-/* nx_guest_host(). The native default keeps the original identity mapping.                                 */
+/* On a target that cannot map guest addresses directly (WebAssembly), two opt-in modes exist:               */
+/*  - NX_GUEST_TRANSLATED: one contiguous guest arena at nx_guest_ram whose byte 0 is nx_guest_ram_bias.      */
+/*  - NX_GUEST_PAGED: a 64 KiB chunk page table (nx_guest_page_table) for the guest window                    */
+/*    [0x6000000000, 0x8000000000); used by the runtime's web guest-memory backend.                           */
+/* The native default keeps the original identity mapping.                                                   */
 /* ======================================================================================================== */
-#if defined(NX_GUEST_TRANSLATED)
+#if defined(NX_GUEST_PAGED)
+#ifdef __cplusplus
+extern "C" {
+#endif
+extern uint8_t **nx_guest_page_table;
+void nx_guest_unmapped(uint64_t a);
+#ifdef __cplusplus
+}
+#endif
+#define NX_GUEST_PAGE_BASE 0x6000000000ull
+#define NX_GUEST_PAGE_LIMIT 0x8000000000ull
+static inline void *nx_guest_host(uint64_t a) {
+    if (a < NX_GUEST_PAGE_BASE || a >= NX_GUEST_PAGE_LIMIT) nx_guest_unmapped(a);
+    const uint64_t off = a - NX_GUEST_PAGE_BASE;
+    uint8_t *p = nx_guest_page_table[off >> 16];
+    if (!p) nx_guest_unmapped(a);
+    return (void *)(p + (uintptr_t)(off & 0xFFFFu));
+}
+#elif defined(NX_GUEST_TRANSLATED)
 #ifdef __cplusplus
 extern "C" {
 #endif

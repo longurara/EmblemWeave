@@ -116,11 +116,27 @@ ceiling.
   pointers (`static_assert` failures); wasm64 matches the native ABI and is the runtime target.
   Portable fixes: `memory.cpp` Wine check now `_WIN32`-only; audren SSE2 round guarded with scalar
   `std::nearbyint` fallback.
-- Still stubbed/next: `reserve_fixed` and `Section` views (`heap_create`/`heap_alias`/`MapMemory`)
-  return failure until the guest-memory subsystem is ported and linked into a running runtime; VFS is
-  MEMFS only until the OPFS/agent bridge; named mutex and `open_url` are page/thread-scoped
-  placeholders; runtime HLE direct guest-pointer casts still need the accessor conversion; the gfx
-  shell (WebGPU) and audio/video/input backends remain C2 work.
+- Paged wasm64 guest-memory backend: `platform_web.cpp` now implements a 64 KiB chunk page table
+  (`[0x6000000000, 0x8000000000)`, 16 MiB lazily allocated) with `reserve_fixed`, chunked
+  commit/decommit/protect, page queries, and `Section` primary/alias views sharing host chunks
+  (`heap_alias`/`MapMemory` semantics). Generated code compiled with `-DNX_GUEST_PAGED` uses
+  `nx_guest_page_table` through `ctx.h`. `write_watch_web.cpp` is an inert write-watch backend (wasm
+  has no page protections/faults): `arm`/`guard` report false so callers fall back, never trusting a
+  stale cache. Evidence: `web/c1/run_paged_memory_test.ps1` (fixed mapping + lifted rtld code under
+  the page table, primary/alias section sharing, decommit/recommit through alias, unmap/destroy →
+  `PAGED MEMORY TEST: PASS`).
+- **Executable `nxrt` boot smoke in Chrome**: `web/c1/run_nxrt_boot_smoke.ps1` links
+  `nxrt_boot_smoke.cpp` against the real `libnxrt.a` (rebuilt with `-pthread`) and runs:
+  `mem::init=1`, `heap_create=1`, `heap_commit=1` (128 KiB), guest heap writes through
+  `nx_guest_host` at `0x7800000000` (`[0]=0x5A`, `[0x1FFF0]=0xA5`), `is_mapped(committed)=1`,
+  `is_mapped(above)=0`, `heap_decommit/heap_commit` and clean `mem::shutdown()` →
+  `NXRT BOOT SMOKE: PASS`.
+- Still missing/next: chunk-boundary splitting for multi-byte guest accesses and HLE `mem*` helpers
+  (host chunks are separate 64 KiB allocations; aligned ≤16 B atomics are safe, larger copies must
+  split at chunk boundaries), runtime HLE/services accessor conversion (106 files / 514 candidate
+  lines in `RUNTIME_ACCESSOR_AUDIT.md`), the full runtime loader/HLE init path to first service/GPU
+  call, VFS bridge (MEMFS now; OPFS/agent later), named mutex and `open_url` placeholders, and the
+  C2 WebGPU/WGSL/audio/video/input backends.
 
 ## 3. Workstreams
 
@@ -174,7 +190,7 @@ ceiling.
 | Phase | Deliverable | Exit gate |
 |---|---|---|
 | **C0** (in progress) | Spike scripts, capability matrix, adapter/memory probes, memory-model decision | G1 memory model proved on real module data + allocator; G2 shader corpus mostly translates; G3 wasm size/load acceptable; G4 Chrome adapter supports the required subset |
-| **C1** (in progress) | `platform/web`, wasm nxrt, loader reaching runtime logs in Chrome | Platform host-services selftest passes in Chrome wasm32/wasm64; `nxrt` core compiles for wasm64 (`libnxrt.a`, 332/332 steps); remaining: guest memory backend/linking, HLE accessor conversion, loader/runtime reaching first GPU/service call |
+| **C1** (in progress) | `platform/web`, wasm nxrt, loader reaching runtime logs in Chrome | Platform selftest passes Chrome wasm32/wasm64; `libnxrt.a` wasm64 builds; paged guest-memory backend + real `nxrt::mem` boot smoke pass in Chrome (mem::init/heap_create/commit/writes/decommit/shutdown). Remaining: chunk-boundary accessors, HLE accessor conversion, loader/runtime to first GPU/service call |
 | **C2** | WebGPU renderer + shader path + audio/video/input | Title screen rendered with audio in Chrome on reference PC |
 | **C3** | Gameplay fixes + optimization + FS/save round-trip | Opening cutscenes, character creator, tutorial battle playable at ≥30 fps 1080p; saves load/write |
 | **C4** | One-click Build-for-Web, PWA shell, CI, diagnostics, docs/GPL/legal | Clean PC builds from dump and plays in Chrome; documented feature limits |
