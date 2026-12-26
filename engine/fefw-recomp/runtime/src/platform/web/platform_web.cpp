@@ -78,6 +78,9 @@ void nx_guest_unmapped(uint64_t a) {
 }
 }
 
+// Emscripten does not provide pthread_setname_np; the runtime's logging asks for a thread name as a diagnostic nicety.
+extern "C" int pthread_setname_np(pthread_t, const char *) { return 0; }
+
 namespace nxrt::platform {
 
 // Guest shared-memory section: chunks are allocated on commit and mapped by one or more guest views (aliases).
