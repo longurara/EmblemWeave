@@ -35,6 +35,10 @@
 
 #include "nxrt/platform.h"
 
+#if defined(NX_GUEST_PAGED)
+#include <nxrecomp/ctx.h>
+#endif
+
 EM_JS(int, nx_web_hardware_concurrency, (), {
     return (typeof navigator !== 'undefined' && navigator.hardwareConcurrency) ? navigator.hardwareConcurrency : 1;
 });
@@ -77,6 +81,63 @@ void nx_guest_unmapped(uint64_t a) {
     std::abort();
 }
 }
+
+#if defined(NX_GUEST_PAGED)
+// Out-of-line chunk-aware guest memory accessors (declared in nxrecomp/ctx.h). One wasm call per lifted load/store instead of
+// inlining the page-table walk at every site. A single-chunk access is the common case: one host pointer lookup and memcpy.
+namespace {
+template <typename T>
+inline T guest_ld(uint64_t a) {
+    if ((a & 0xFFFFu) + sizeof(T) <= 0x10000u) {
+        T v;
+        std::memcpy(&v, nx_guest_host(a), sizeof(T));
+        return v;
+    }
+    T v;
+    nx_guest_read(a, &v, sizeof(T));
+    return v;
+}
+template <typename T>
+inline void guest_st(uint64_t a, T v) {
+    if ((a & 0xFFFFu) + sizeof(T) <= 0x10000u) {
+        std::memcpy(nx_guest_host(a), &v, sizeof(T));
+        return;
+    }
+    nx_guest_write(a, &v, sizeof(T));
+}
+}  // namespace
+
+extern "C" {
+uint64_t nx_guest_ld64(uint64_t a) { return guest_ld<uint64_t>(a); }
+uint32_t nx_guest_ld32(uint64_t a) { return guest_ld<uint32_t>(a); }
+uint16_t nx_guest_ld16(uint64_t a) { return guest_ld<uint16_t>(a); }
+uint8_t nx_guest_ld8(uint64_t a) { return guest_ld<uint8_t>(a); }
+void nx_guest_st64(uint64_t a, uint64_t v) { guest_st<uint64_t>(a, v); }
+void nx_guest_st32(uint64_t a, uint32_t v) { guest_st<uint32_t>(a, v); }
+void nx_guest_st16(uint64_t a, uint16_t v) { guest_st<uint16_t>(a, v); }
+void nx_guest_st8(uint64_t a, uint8_t v) { guest_st<uint8_t>(a, v); }
+void nx_guest_read(uint64_t a, void *dst, size_t n) {
+    if (n == 0) return;
+    auto *d = static_cast<uint8_t *>(dst);
+    while (n > 0) {
+        const size_t in_chunk = 0x10000u - static_cast<size_t>(a & 0xFFFFu);
+        const size_t take = n < in_chunk ? n : in_chunk;
+        std::memcpy(d, nx_guest_host(a), take);
+        d += take; a += take; n -= take;
+    }
+}
+void nx_guest_write(uint64_t a, const void *src, size_t n) {
+    if (n == 0) return;
+    auto *s = static_cast<const uint8_t *>(src);
+    while (n > 0) {
+        const size_t in_chunk = 0x10000u - static_cast<size_t>(a & 0xFFFFu);
+        const size_t take = n < in_chunk ? n : in_chunk;
+        std::memcpy(nx_guest_host(a), s, take);
+        s += take; a += take; n -= take;
+    }
+}
+}  // extern "C"
+#endif
 
 // Emscripten does not provide pthread_setname_np; the runtime's logging asks for a thread name as a diagnostic nicety.
 extern "C" int pthread_setname_np(pthread_t, const char *) { return 0; }

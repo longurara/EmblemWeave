@@ -62,6 +62,7 @@
 #include "nxrt/diag.h"
 #include "nxrt/dispatch.h"
 #include "nxrt/game.h"
+#include "nxrt/guest_memory.h"
 #include "nxrt/kernel.h"
 #include "nxrt/log.h"
 #include "nxrt/module.h"
@@ -239,10 +240,10 @@ void stats_tick() {
             s_gap_max_us.load() / 1000.0, static_cast<unsigned long long>(over50));
 }
 
-inline uint64_t rd64(uint64_t a) { uint64_t v; std::memcpy(&v, reinterpret_cast<const void*>(a), 8); return v; }
-inline uint32_t rd32(uint64_t a) { uint32_t v; std::memcpy(&v, reinterpret_cast<const void*>(a), 4); return v; }
-inline void wr64(uint64_t a, uint64_t v) { std::memcpy(reinterpret_cast<void*>(a), &v, 8); }
-inline void wr8(uint64_t a, uint8_t v) { std::memcpy(reinterpret_cast<void*>(a), &v, 1); }
+inline uint64_t rd64(uint64_t a) { return nxrt::guest::load<uint64_t>(a); }
+inline uint32_t rd32(uint64_t a) { return nxrt::guest::load<uint32_t>(a); }
+inline void wr64(uint64_t a, uint64_t v) { nxrt::guest::store<uint64_t>(a, v); }
+inline void wr8(uint64_t a, uint8_t v) { nxrt::guest::store<uint8_t>(a, v); }
 
 // A guest function called from a handler, on the guest thread that called the import; returns x0.
 uint64_t gcall(::Ctx* c, uint64_t fn, uint64_t a0, uint64_t a1 = 0, uint64_t a2 = 0, uint64_t a3 = 0) {
@@ -358,7 +359,7 @@ void deliver(Decoder& d) {
             y = static_cast<uint64_t>(p.w) * p.h;
             uv = nv12_size(p.w, p.h) - y;
             const uint64_t buf = rd64(f + kVfBuf), cap = rd64(f + kVfSize);
-            if (buf && y + uv <= cap) std::memcpy(reinterpret_cast<void*>(buf), p.nv12.data(), y + uv);
+            if (buf && y + uv <= cap) nxrt::guest::write(buf, p.nv12.data(), static_cast<size_t>(y + uv));
             else {
                 if (!d.warned_size) NXLOG_W(kTag, "a %ux%u picture (%llu bytes) does not fit its frame's %llu-byte buffer: frames left empty", p.w, p.h,
                                             static_cast<unsigned long long>(y + uv), static_cast<unsigned long long>(cap));
@@ -931,13 +932,18 @@ void vd_finalize(::Ctx* c) {   // (self)
 void vd_configure(::Ctx* c) {   // (self, const MediaProperty*, const void* config, size_t)
     Decoder* d = dec_of(A(0));
     if (!d) { RET(0); return; }
-    const uint8_t* cfg = reinterpret_cast<const uint8_t*>(A(2));
+    const uint64_t cfg_addr = A(2);
     const size_t n = A(3);
     const int w = prop_int(c, *d, A(1), "width", 1920), h = prop_int(c, *d, A(1), "height", 1080);
     const int cs = prop_int(c, *d, A(1), "color-standard", 0), cr = prop_int(c, *d, A(1), "color-range", 0), ct = prop_int(c, *d, A(1), "color-transfer", 0);
+    std::vector<uint8_t> cfg;
+    if (cfg_addr && n) {
+        cfg.resize(n);
+        nxrt::guest::read(cfg_addr, cfg.data(), n);
+    }
     {
         std::lock_guard<std::mutex> lk(d->mu);
-        d->config.assign(cfg && n ? cfg : nullptr, cfg && n ? cfg + n : nullptr);
+        d->config = std::move(cfg);
         d->w = w;
         d->h = h;
         d->color[0] = cs;
@@ -1000,9 +1006,14 @@ void vd_decode_async(::Ctx* c) {   // (self, const nn::movie::Buffer*)
     Decoder* d = dec_of(A(0));
     const uint64_t buf = A(1);
     if (!d || !buf) { RET(0); return; }
-    const auto* data = reinterpret_cast<const uint8_t*>(rd64(buf + kBufData));
+    const uint64_t data_addr = rd64(buf + kBufData), data_size = rd64(buf + kBufFilled);
     const bool eos = (rd32(buf + kBufFlags) & kBufFlagEos) != 0;
-    RET(decode_async(*d, data, rd64(buf + kBufFilled), static_cast<int64_t>(rd64(buf + kBufTime)), eos));
+    std::vector<uint8_t> data;
+    if (data_addr && data_size) {
+        data.resize(static_cast<size_t>(data_size));
+        nxrt::guest::read(data_addr, data.data(), data.size());
+    }
+    RET(decode_async(*d, data.empty() ? nullptr : data.data(), data_size, static_cast<int64_t>(rd64(buf + kBufTime)), eos));
 }
 
 void vd_acquire(::Ctx* c) {   // (self, VideoFrame** out)
@@ -1026,7 +1037,7 @@ void vd_acquire_index(::Ctx* c) {   // (self, VideoFrame** out, int* index)
     int idx = -1;
     const uint32_t r = d ? acquire(*d, &f, &idx) : kResultNoFrame;
     if (A(1)) wr64(A(1), f);
-    if (A(2)) std::memcpy(reinterpret_cast<void*>(A(2)), &idx, 4);
+    if (A(2)) nxrt::guest::store<int32_t>(A(2), idx);
     if (f) s_acquired++;
     RET(r);
 }

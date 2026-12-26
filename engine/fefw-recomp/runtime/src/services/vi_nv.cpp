@@ -20,6 +20,7 @@
 #include <vector>
 
 #include "nxrt/gauge.h"
+#include "nxrt/guest_memory.h"
 #include "nxrt/log.h"
 #include "nxrt/services_api.h"
 #include "services_internal.h"
@@ -87,8 +88,7 @@ Arg arg_of(const ipc::Buffer& b) { return Arg{buf_mut(b), b.size}; }
 std::string c_string(const ipc::Buffer& b) {
     std::string s;
     if (!b.addr) return s;
-    const char* p = reinterpret_cast<const char*>(static_cast<uintptr_t>(b.addr));
-    s.assign(p, strnlen(p, static_cast<size_t>(b.size)));
+    s = nxrt::guest::cstr(b.addr, static_cast<size_t>(b.size));
     return s;
 }
 

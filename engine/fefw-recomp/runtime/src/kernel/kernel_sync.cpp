@@ -24,6 +24,7 @@
 #include "kernel_internal.h"
 #include "nxrt/config.h"
 #include "nxrt/gauge.h"
+#include "nxrt/guest_memory.h"
 #include "nxrt/kernel.h"
 #include "nxrt/log.h"
 
@@ -76,10 +77,15 @@ struct Guard {
 
 void remove_from(std::vector<KThread*>& v, KThread* t) { v.erase(std::remove(v.begin(), v.end(), t), v.end()); }
 
-uint32_t load32(uint64_t a) { return __atomic_load_n(reinterpret_cast<uint32_t*>(a), __ATOMIC_SEQ_CST); }
-void store32(uint64_t a, uint32_t v) { __atomic_store_n(reinterpret_cast<uint32_t*>(a), v, __ATOMIC_SEQ_CST); }
+// Guest lock words are 4-byte aligned, so a word never crosses a 64 KiB page-table chunk: the chunk's host address can be used
+// directly for the atomic operations (atomic_ref-equivalent semantics are preserved because all threads share the wasm memory).
+uint32_t* atomic_word(uint64_t a) {
+    return static_cast<uint32_t*>(nxrt::guest::host(a));
+}
+uint32_t load32(uint64_t a) { return __atomic_load_n(atomic_word(a), __ATOMIC_SEQ_CST); }
+void store32(uint64_t a, uint32_t v) { __atomic_store_n(atomic_word(a), v, __ATOMIC_SEQ_CST); }
 bool cas32(uint64_t a, uint32_t expected, uint32_t v) {
-    return __atomic_compare_exchange_n(reinterpret_cast<uint32_t*>(a), &expected, v, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+    return __atomic_compare_exchange_n(atomic_word(a), &expected, v, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
 }
 
 // The calling guest thread, or a per-host-thread stand-in (tests and host threads that call kernel functions directly).
