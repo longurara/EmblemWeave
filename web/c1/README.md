@@ -15,6 +15,9 @@ Status: **first C1 slice implemented and verified in Chrome 159 (2026-12-26)**.
 | `nxrt` core wasm64 compile script (gfx off, tests off, no external video decoders) | `web/c1/build_nxrt_wasm64.ps1` |
 | Paged guest-memory test (fixed mappings, lifted rtld code, Section primary/alias views) | `web/c1/paged_memory_test.cpp`, `web/c1/run_paged_memory_test.ps1` |
 | Executable `nxrt` memory boot smoke in Chrome (links `libnxrt.a`) | `web/c1/nxrt_boot_smoke.cpp`, `web/c1/run_nxrt_boot_smoke.ps1` |
+| Runtime guest-memory access header (`nxrt::guest::host/read/write/load/store/cstr`) | `engine/fefw-recomp/runtime/include/nxrt/guest_memory.h` |
+| Chunk-boundary test (scalars, vectors, HLE mem*/str* across 64 KiB chunks) | `web/c1/chunk_boundary_test.cpp`, `web/c1/run_chunk_boundary_test.ps1` |
+| Loader smoke: real `rtld` NSO load/link through paged guest memory in Chrome | `web/c1/nxrt_loader_smoke.cpp`, `web/c1/make_rtld_nso.py`, `web/c1/run_nxrt_loader_smoke.ps1` |
 | Upstream platform contract test | `engine/fefw-recomp/runtime/tests/platform_selftest.cpp` |
 
 The backend implements the host-service half of `platform.h` with Emscripten pthreads,
@@ -128,26 +131,54 @@ Evidence (Chrome 159 headless, wasm64; logs in `work/web-c1/`):
    (`-fexceptions`) because `libnxrt.a` is compiled with the CMake defaults; wasm32 is not supported
    for the runtime (native 64-bit ABI `static_assert`s).
 
+### Chunk-boundary-safe accessors + HLE memory/string helpers
+
+`ctx.h` now has `nx_guest_read`/`nx_guest_write` which split multi-byte ranges at 64 KiB page-table chunk
+boundaries (fast path is one memcpy inside a chunk). `rd*/wr*`, `rdv/wrv`, `nx::ld/st`, `cxx_ldst.h`
+vectors, and the inline HLE `hle_memmove/hle_memset/hle_strlen/hle_memcmp/hle_strcmp` routines use them;
+aligned atomic accesses (≤16 B, natural alignment) still map directly to one chunk. Native builds keep the
+direct memcpy path. `powershell -ExecutionPolicy Bypass -File web\c1\run_chunk_boundary_test.ps1` (Chrome
+wasm64, `chunk_boundary.out`) passes all 20 checks: `rd64/wr64`/`rd32/wr32`/`rdv/wrv` split values, cxx
+ld/st + vector loads, `hle_memset` over two chunk boundaries with untouched ends, overlapping
+forward/backward `hle_memmove`, and `strlen/strcmp/memcmp` strings crossing boundaries →
+`CHUNK BOUNDARY TEST: PASS`.
+
+### Loader smoke (real rtld NSO → synthetic ELF → map/parse/link on paged memory)
+
+`loader/module.cpp` now reads/writes mapped guest images through `nxrt::guest::*` (`guest_memory.h`
+includes `nxrecomp/ctx.h`, so runtime code uses `NX_GUEST_PAGED` when built for wasm64). The wasm64 CMake
+build adds `-DNX_GUEST_PAGED`; `libnxrt.a` builds cleanly. `powershell -ExecutionPolicy Bypass -File
+web\c1\run_nxrt_loader_smoke.ps1` embeds the raw `rtld` NSO from the dump and runs in Chrome:
+
+```text
+module_load: base=0x7700000000 size=0x20000 symbols=3 entry=0x0
+mapped text[0]=0x14000003
+module_link_all=1 linked=1 relocs=10 relative=8 unhandled=0
+rtld restore: slot[0x4198]=0x10048 (image value expected 0x10048)
+host relocation: slot[0x4198]=0x7700010048 expected=0x7700010048 linked=1
+NXRT LOADER SMOKE: PASS
+```
+
+The first link uses the name `rtld` (DT_RELR present → host links and restores image values for the
+guest's own rtld); the second uses `rtld-probe` (host relocation remains: base + 0x10048) to prove
+relocation writes through the guest page-table accessors. Both unload and shut down cleanly.
+
 ## Deliberate limits / next C1 work
 
-1. **Chunk-boundary safety**: 64 KiB host chunks are separate allocations, so a host pointer returned
-   by `nx_guest_host()` is contiguous only inside one chunk. Individual generated accesses up to 16
-   bytes must split if they cross a 64 KiB boundary (naturally aligned atomics ≤16 bytes never cross a
-   64 KiB boundary), and HLE `memcpy`/`memmove`/`memset`/`memcmp`/`strcmp`/`strlen` (currently
-   `std::mem*` on `nx_guest_host()` pointers in `cxx.h`) must become chunk-aware loops. This is the
-   next code change before running multi-byte guest string/copy routines.
-2. **Runtime-wide direct guest-pointer casts**: convert runtime HLE/services to guest accessors; the
-   generated-code helpers (`ctx.h`, `cxx.h`, `cxx_ldst.h`) translate under `NX_GUEST_PAGED` /
-   `NX_GUEST_TRANSLATED`. Candidate files (106 files / 514 lines) are listed in
-   `web/c1/RUNTIME_ACCESSOR_AUDIT.md`: `gfx/nvn/nvn_gpu_pool.cpp`, `mem/memory.cpp`,
-   `games/fefw/fefw_twprobe.cpp`, `core/switch2.cpp`, `kernel/svc_memory.cpp`, `services/hid.cpp`,
-   `services/fs.cpp`, `services/misc.cpp`, media files.
-3. **Full `nxrt` wasm build**: `libnxrt.a` builds for wasm64 with the web platform (333 build steps, 0
-   failures, 7.46 MB) and the memory subsystem now links into an executable boot smoke that passes in
-   Chrome. Still missing to boot the runtime: convert guest accessors, implement `platform_web`'s
-   remaining pieces for loader/HLE/files (VFS bridge), provide GPU/audio/video/web stubs, and link an
-   actual `nxrt` init path. wasm32 trips the native 64-bit pointer `static_assert`s in audren/mod_nxp;
-   wasm64 is the runtime target.
+1. **Runtime HLE/services still mostly direct-cast**: `loader/module.cpp` is converted and verified;
+   other runtime files still cast guest addresses to pointers (106 candidate files / 514 candidate lines in
+   `RUNTIME_ACCESSOR_AUDIT.md`, including `gfx/nvn/nvn_gpu_pool.cpp`, `mem/memory.cpp`,
+   `kernel/svc_memory.cpp`, `services/hid.cpp`, `services/fs.cpp`, `services/misc.cpp`, media). They must
+   use `nxrt::guest::host/read/write/load/store` (or suitable wrappers) before the loader/HLE init path
+   can run end to end. Aligned atomics ≤16 B map directly; unaligned atomics are not supported (guest
+   architecture alignment rules apply).
+2. **Full runtime boot**: `libnxrt.a` builds for wasm64 and both the memory smoke and loader smoke run
+   in Chrome; still missing are the runtime init sequence/HLE/loader integration (service registration,
+   dispatch table, module loading order), platform pieces for GPU/audio/video services, and the VFS
+   bridge (MEMFS now; OPFS/agent later).
+3. **Write-watch / page protection**: `write_watch_web.cpp` is inert and `protect`/`heap_decommit` state is
+   bookkeeping only (WebAssembly cannot enforce page protections or deliver faults). Callers must not
+   rely on write-fault tracking or no-access faults in the browser build.
 4. **File system bridge**: current files are Emscripten VFS (MEMFS) only; the real runtime needs an
    OPFS/agent-backed virtual FS for the 27 GiB RomFS, saves and mods.
 5. **Named mutex** is per page instance; cross-tab coordination needs a `BroadcastChannel`/Web Locks

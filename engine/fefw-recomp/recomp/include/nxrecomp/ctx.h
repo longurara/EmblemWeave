@@ -207,9 +207,41 @@ static inline void *nx_guest_host(uint64_t a) {
 static inline void *nx_guest_host(uint64_t a) { return (void *)(uintptr_t)a; }
 #endif
 
+#if defined(NX_GUEST_PAGED)
+// A host chunk pointer is contiguous only inside its 64 KiB chunk. These helpers split multi-byte guest ranges at chunk
+// boundaries (the fast path is one memcpy when the range stays inside one chunk).
+static inline void nx_guest_read(uint64_t a, void *dst, size_t n) {
+    if (n == 0) return;
+    const size_t first = 0x10000u - static_cast<size_t>(a & 0xFFFFu);
+    if (n <= first) { memcpy(dst, nx_guest_host(a), n); return; }
+    auto *d = static_cast<uint8_t *>(dst);
+    while (n > 0) {
+        const size_t in_chunk = 0x10000u - static_cast<size_t>(a & 0xFFFFu);
+        const size_t take = n < in_chunk ? n : in_chunk;
+        memcpy(d, nx_guest_host(a), take);
+        d += take; a += take; n -= take;
+    }
+}
+static inline void nx_guest_write(uint64_t a, const void *src, size_t n) {
+    if (n == 0) return;
+    const size_t first = 0x10000u - static_cast<size_t>(a & 0xFFFFu);
+    if (n <= first) { memcpy(nx_guest_host(a), src, n); return; }
+    auto *s = static_cast<const uint8_t *>(src);
+    while (n > 0) {
+        const size_t in_chunk = 0x10000u - static_cast<size_t>(a & 0xFFFFu);
+        const size_t take = n < in_chunk ? n : in_chunk;
+        memcpy(nx_guest_host(a), s, take);
+        s += take; a += take; n -= take;
+    }
+}
+#else
+static inline void nx_guest_read(uint64_t a, void *dst, size_t n) { memcpy(dst, nx_guest_host(a), n); }
+static inline void nx_guest_write(uint64_t a, const void *src, size_t n) { memcpy(nx_guest_host(a), src, n); }
+#endif
+
 #define NX_DEF_MEM(bits) \
-    static inline uint##bits##_t rd##bits(uint64_t a) { uint##bits##_t v; memcpy(&v, nx_guest_host(a), sizeof v); return v; } \
-    static inline void wr##bits(uint64_t a, uint##bits##_t v) { memcpy(nx_guest_host(a), &v, sizeof v); }
+    static inline uint##bits##_t rd##bits(uint64_t a) { uint##bits##_t v; nx_guest_read(a, &v, sizeof v); return v; } \
+    static inline void wr##bits(uint64_t a, uint##bits##_t v) { nx_guest_write(a, &v, sizeof v); }
 NX_DEF_MEM(8) NX_DEF_MEM(16) NX_DEF_MEM(32) NX_DEF_MEM(64)
 
 /* STXR: store only if the location still holds the value the matching LDXR read (compare-and-swap). Returns 0 on
@@ -240,8 +272,8 @@ static inline uint32_t stxp64(Ctx *c, uint64_t a, uint64_t lo, uint64_t hi) {
     return __atomic_compare_exchange_n((unsigned __int128 *)nx_guest_host(a), &e, n, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST) ? 0 : 1;
 }
 
-static inline V128 rdv(uint64_t a, int n) { V128 v; v.d[0] = 0; v.d[1] = 0; memcpy(&v, nx_guest_host(a), (size_t)n); return v; }
-static inline void wrv(uint64_t a, const V128 *v, int n) { memcpy(nx_guest_host(a), v, (size_t)n); }
+static inline V128 rdv(uint64_t a, int n) { V128 v; v.d[0] = 0; v.d[1] = 0; nx_guest_read(a, &v, (size_t)n); return v; }
+static inline void wrv(uint64_t a, const V128 *v, int n) { nx_guest_write(a, v, (size_t)n); }
 static inline void vzero(V128 *v) { v->d[0] = 0; v->d[1] = 0; }
 
 /* ======================================================================================================== */
