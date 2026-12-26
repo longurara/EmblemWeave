@@ -134,12 +134,13 @@ ceiling.
 - Chunk-boundary-safe guest accessors: `ctx.h` gained `nx_guest_read`/`nx_guest_write` splitting at 64 KiB chunks;
   `rd*/wr*`, `rdv/wrv`, `nx::ld/st`, cxx_ldst vectors and inline HLE memory/string routines use them.
   `web/c1/run_chunk_boundary_test.ps1` passes 20/20 checks in Chrome wasm64 (`CHUNK BOUNDARY TEST: PASS`).
-- Runtime guest accessors + loader: `runtime/include/nxrt/guest_memory.h` wraps `nx_guest_host/read/write/load/store/cstr`;
-  wasm64 runtime builds with `-DNX_GUEST_PAGED`; `loader/module.cpp` was converted to these accessors. `web/c1/run_nxrt_loader_smoke.ps1`
-  loads the raw `rtld` NSO through `module_load_nso_memory`, maps text via guest accessors, runs `module_link_all`
-  (10 relocs, 8 relative, 0 unhandled), verifies the rtld DT_RELR restore path (`slot[0x4198]=0x10048`) and the host
-  relocation write path (`slot[0x4198]=0x7700010048` with `rtld-probe`), unloads and shuts down → `NXRT LOADER SMOKE: PASS`.
-- Still missing/next: convert remaining runtime HLE/services from direct casts to `nxrt::guest::*` (106 files / 514
+- Runtime guest accessors + loader: `runtime/include/nxrt/guest_memory.h` wraps `nx_guest_host/read/write/load/store/copy/fill/cstr`;
+  wasm64 runtime builds with `-DNX_GUEST_PAGED`; `loader/module.cpp` and `kernel/svc_memory.cpp` are converted to these accessors.
+  `web/c1/run_nxrt_loader_smoke.ps1` loads the raw `rtld` NSO through `module_load_nso_memory`, maps text via guest
+  accessors, runs `module_link_all` (10 relocs, 8 relative, 0 unhandled), verifies the rtld DT_RELR restore path
+  (`slot[0x4198]=0x10048`) and the host relocation write path (`slot[0x4198]=0x7700010048` with `rtld-probe`), unloads
+  and shuts down → `NXRT LOADER SMOKE: PASS`.
+- Still missing/next: convert remaining runtime HLE/services from direct casts to `nxrt::guest::*` (106 files / 498
   candidate lines in `RUNTIME_ACCESSOR_AUDIT.md`), integrate the runtime init path (service registration, dispatch
   table, module loading order) and GUI/audio/video/FS backends. WebAssembly page protections/write-watch are
   unavailable: `write_watch_web` is inert and `heap_decommit` protection is bookkeeping only.
