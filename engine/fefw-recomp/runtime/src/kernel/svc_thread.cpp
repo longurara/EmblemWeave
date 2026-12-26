@@ -213,6 +213,18 @@ void svc_break(::Ctx* c) {
     }
     NXLOG_E("svc", "svcBreak reason 0x%x arg 0x%llx size 0x%llx%s lr=0x%llx in f_%llx", reason, (unsigned long long)arg, (unsigned long long)size, extra,
             (unsigned long long)X(c, 30), (unsigned long long)c->fn);
+    {
+        // Guest frame-pointer chain (x29): return addresses of the callers of the function that broke.
+        uint64_t fp = X(c, 29);
+        for (int i = 0; i < 16 && fp; ++i) {
+            if (!mem::is_mapped(fp, 16)) break;
+            const uint64_t next = nxrt::guest::load<uint64_t>(fp);
+            const uint64_t ret = nxrt::guest::load<uint64_t>(fp + 8);
+            NXLOG_E("svc", "  svcBreak frame[%d]: fp=0x%llx ret=0x%llx %s", i, (unsigned long long)fp, (unsigned long long)ret, module_describe(ret).c_str());
+            if (next <= fp) break;
+            fp = next;
+        }
+    }
     if (notify_only) return;
     NXLOG_I("runtime", "state at svcBreak:\n%s", summary().c_str());
     log_flush();

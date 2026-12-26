@@ -1,0 +1,156 @@
+// C1 lifted boot smoke: register all six wasm64 NX_GUEST_PAGED lifted modules (90,551 + 45,806 + 1,894 + 9,796 + 1,545 + 44
+// functions), load/link the six real NSO images from the preloaded ExeFS, adopt the main guest thread and enter lifted rtld at
+// 0x7700000000 with x0 = 0, x1 = main thread handle, like the native launcher's default [boot] link = rtld path.
+#include <nxrt/config.h>
+#include <nxrt/dispatch.h>
+#include <nxrt/guest_memory.h>
+#include <nxrt/game.h>
+#include <nxrt/kernel.h>
+#include <nxrt/log.h>
+#include <nxrt/module.h>
+#include <nxrt/nvn.h>
+#include <nxrt/nxmodule.h>
+#include <nxrt/runtime.h>
+
+#include <atomic>
+#include <cstdint>
+#include <cstdio>
+#include <string>
+
+void nxrt_register_game_fefw_core();
+
+extern "C" {
+extern const NxModule nxmod_main, nxmod_sdk, nxmod_subsdk0, nxmod_subsdk1, nxmod_subsdk2, nxmod_rtld;
+extern const uint32_t nxmod_main_abi, nxmod_sdk_abi, nxmod_subsdk0_abi, nxmod_subsdk1_abi, nxmod_subsdk2_abi, nxmod_rtld_abi;
+}
+
+namespace {
+std::atomic<uint32_t> g_log_lines{0};
+
+void log_to_output(nxrt::LogLevel, const char* line, void*) {
+    if (g_log_lines.fetch_add(1, std::memory_order_relaxed) >= 80000) return;
+    std::printf("[log] %s\n", line);
+    std::fflush(stdout);
+}
+}  // namespace
+
+int main() {
+    std::printf("nxrt lifted boot: start\n");
+    std::fflush(stdout);
+    nxrt::log_set_sink(log_to_output, nullptr);   // mirror runtime logs into the page output for boot diagnostics
+    nxrt_register_game_fefw_core();               // title facts + save guard from games/fefw
+
+    nxrt::InitOptions opt;
+    opt.ini_path = "/tmp/nxrt-web.ini";            // missing file is fine
+    opt.log_path = "";                             // no log file; the sink prints lines to stdout
+    opt.crash_handler = false;
+    opt.watchdog = false;
+    opt.memguard = false;
+    opt.load_symbols = false;
+    opt.memory_init = true;
+    opt.services = true;
+    const bool ok = nxrt::init(opt);
+    std::printf("runtime::init=%d initialised=%d abi=%s\n", ok ? 1 : 0, nxrt::initialised() ? 1 : 0, nxrt::abi_source());
+    std::fflush(stdout);
+    if (!ok) {
+        nxrt::shutdown();
+        std::printf("NXRT PROCESS EXIT code=1 (runtime init failed)\nC1 NXRT LIFTED BOOT DONE\n");
+        std::fflush(stdout);
+        return 1;
+    }
+    nxrt::config_set("process", "program_id", "0x04007EF01F8AE000");
+    nxrt::log_set_level(nxrt::LogLevel::Trace);   // boot diagnostics: svc/service/ipc trace lines
+    nxrt::nvn::install();                          // NVN entry-point stubs; nvnBootstrapLoader is overridden below
+
+    struct Spec {
+        const char* name;
+        uint64_t base;
+        const NxModule* nx;
+        const uint32_t* abi;
+        size_t want;
+    };
+    const Spec specs[6] = {
+        {"rtld", 0x7700000000ULL, &nxmod_rtld, &nxmod_rtld_abi, 44},
+        {"main", 0x7100000000ULL, &nxmod_main, &nxmod_main_abi, 90551},
+        {"subsdk0", 0x7600000000ULL, &nxmod_subsdk0, &nxmod_subsdk0_abi, 1894},
+        {"subsdk1", 0x7640000000ULL, &nxmod_subsdk1, &nxmod_subsdk1_abi, 9796},
+        {"subsdk2", 0x7680000000ULL, &nxmod_subsdk2, &nxmod_subsdk2_abi, 1545},
+        {"sdk", 0x7500000000ULL, &nxmod_sdk, &nxmod_sdk_abi, 45806},
+    };
+    nxrt::Module* loaded[6] = {};
+    bool all_loaded = true;
+    for (int i = 0; i < 6; ++i) {
+        nxrt::LoadOptions lo;
+        lo.name = specs[i].name;
+        lo.base = specs[i].base;
+        const std::string path = std::string("/exefs/") + specs[i].name;
+        std::string err;
+        loaded[i] = nxrt::module_load_nso_file(path.c_str(), lo, &err);
+        if (loaded[i]) {
+            std::printf("module load %-8s base=0x%llx size=0x%llx symbols=%zu\n", specs[i].name,
+                        (unsigned long long)loaded[i]->base(), (unsigned long long)loaded[i]->size(),
+                        loaded[i]->symbols().size());
+            all_loaded = all_loaded && loaded[i]->base() == specs[i].base;
+        } else {
+            std::printf("module load %-8s FAILED: %s\n", specs[i].name, err.c_str());
+            all_loaded = false;
+        }
+        std::fflush(stdout);
+    }
+    bool reg_all = all_loaded;
+    for (int i = 0; i < 6 && all_loaded; ++i) {
+        const nxrt::RegResult rr = nxrt::nxmodule_register(loaded[i], specs[i].nx, *specs[i].abi);
+        std::printf("nxmodule %-8s ok=%d functions=%zu/%zu status=%d %s\n", specs[i].name, rr.ok() ? 1 : 0,
+                    rr.functions, specs[i].want, static_cast<int>(rr.status), rr.message.c_str());
+        reg_all = reg_all && rr.ok() && rr.functions == specs[i].want;
+        std::fflush(stdout);
+    }
+    if (!reg_all) {
+        nxrt::modules_unload_all();
+        nxrt::shutdown();
+        std::printf("NXRT PROCESS EXIT code=2 (module load/register failed)\nC1 NXRT LIFTED BOOT DONE\n");
+        std::fflush(stdout);
+        return 2;
+    }
+
+    // Like the native boot: the game reaches NVN only through nvnBootstrapLoader, an import the sdk defines. Force it to the
+    // runtime's NVN front end and replace the sdk definition in the call table for indirect calls too.
+    nxrt::module_override_symbol("nvnBootstrapLoader");
+    if (const uint64_t def = nxrt::nxmodule_find_export("nvnBootstrapLoader"))
+        if (nxrt::HleFn fn = nxrt::hle_lookup("nvnBootstrapLoader")) nxrt::fn_register(def, fn);
+
+    // Native default [boot] link = rtld: the host maps and protects the images; the lifted rtld guest code relocates them at
+    // boot. module_protect_all() only sets page records/protections (bookkeeping on wasm) and leaves the images untouched.
+    const bool prot = nxrt::module_protect_all();
+    std::printf("module_protect_all=%d\n", prot ? 1 : 0);
+
+    const uint32_t h = nxrt::kernel::main_thread_adopt(1024ull << 10, "main");
+    ::Ctx* ctx = nxrt::kernel::current_ctx();
+    std::printf("main_thread_adopt handle=0x%x ctx=%p sp=0x%llx\n", h, static_cast<void*>(ctx),
+                ctx ? (unsigned long long)ctx->x[31] : 0ull);
+    if (!h || !ctx) {
+        nxrt::modules_unload_all();
+        nxrt::shutdown();
+        std::printf("NXRT PROCESS EXIT code=3 (main thread adopt failed)\nC1 NXRT LIFTED BOOT DONE\n");
+        std::fflush(stdout);
+        return 3;
+    }
+    ctx->x[0] = 0;   // rtld entry: x0 = 0 (not an exception entry), x1 = main thread handle, x30 = 0
+    ctx->x[1] = h;
+    ctx->x[30] = 0;
+    for (int i = 0; i < 6; ++i)
+        std::printf("module %-8s init_fn=0x%llx init_array=%zu\n", specs[i].name,
+                    (unsigned long long)loaded[i]->init_function(), loaded[i]->init_array().size());
+    std::printf("pre-rtld g[0x7102169fa8]=0x%llx\n", (unsigned long long)nxrt::guest::load<uint64_t>(0x7102169fa8ull));
+    std::printf("entering lifted rtld at 0x7700000000 (x1=0x%x, sp=0x%llx)\n", h, (unsigned long long)ctx->x[31]);
+    std::fflush(stdout);
+    nxrt::dispatch_call(ctx, 0x7700000000ULL);
+    std::printf("rtld returned: x0=0x%llx\n", (unsigned long long)ctx->x[0]);
+    std::printf("summary:\n%s\n", nxrt::summary().c_str());
+    nxrt::kernel::main_thread_release();
+    nxrt::modules_unload_all();
+    nxrt::shutdown();
+    std::printf("NXRT PROCESS EXIT code=0 (rtld returned)\nC1 NXRT LIFTED BOOT DONE\n");
+    std::fflush(stdout);
+    return 0;
+}

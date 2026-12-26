@@ -30,7 +30,7 @@ if ($LASTEXITCODE -ne 0) { throw "make_rtld_nso.py failed" }
 & powershell -NoProfile -ExecutionPolicy Bypass -File "web\c1\build_nxrt_wasm64.ps1" -Repo $Repo -Emsdk $Emsdk -Jobs $Jobs
 if ($LASTEXITCODE -ne 0) { throw "libnxrt.a wasm64 build failed" }
 
-$flags = "-std=c++20 -O2 -fexceptions -DNX_GUEST_PAGED --no-wasm-opt -sMEMORY64=1 -sALLOW_MEMORY_GROWTH=1 -sMAXIMUM_MEMORY=4294967296 " +
+$flags = "-std=c++20 -O1 -fexceptions -DNX_GUEST_PAGED --no-wasm-opt -sMEMORY64=1 -sALLOW_MEMORY_GROWTH=1 -sINITIAL_MEMORY=134217728 -sMAXIMUM_MEMORY=4294967296 " +
          "-pthread -sPROXY_TO_PTHREAD=1 -sENVIRONMENT=web -sEXIT_RUNTIME=1 " +
          "-I engine/fefw-recomp/runtime/include -I engine/fefw-recomp/recomp/include -I work/web-c1 " +
          "-I $workRel/cmake-runtime64/_deps/zstd-src/lib --preload-file work/web-c0/exefs@/exefs"
