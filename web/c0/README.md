@@ -18,7 +18,8 @@ the game runtime, renderer or a full module; see "Not proved yet".
 | WebGPU availability in headless Chrome 159 | Adapter available (`intel`, `xe-lpg`), `requestDevice=OK`; 24 features, limits captured | `gpu_probe.html` output in `run_c0.log` |
 | WebGPU render-pass smoke in Chrome | WGSL vertex/fragment pipeline draws a triangle to an `rgba8unorm` texture, `copyTextureToBuffer` reads back `[64,128,191,255]` → `WEBGPU SMOKE: PASS` | `webgpu_smoke.html` |
 | Scale probe: lift + compile `subsdk2` (movie module) | 1,545 functions, 131,391 instructions, 0 untranslated, 13.1 s lift; 9 files 9.3 MB C++; **36.6 s** single-process `-O2` compile → 2.3 MB of objects; linked wasm (~no-gc) **1.98 MB** | scale measurements below |
-| Full-module lift: prepare + lift `main` | `prepare_exefs.py` unpacks ZBIC `main` (build ID `DB93B012…`, 35,345,176 bytes). Lift: **90,551 functions, 6,710,769 instructions, 0 not translated**, 153 shards, **189.4 s** wall (10 jobs), 398.6 MB C++ across 153 shard files (422.3 MB including module tables/caches) | `work/web-c0/lift/main`; sample shards compile to wasm `-O2` in 14–16.5 s, ~850 KB object each (full compile probe pending) |
+| Full-module lift: prepare + lift `main` | `prepare_exefs.py` unpacks ZBIC `main` (build ID `DB93B012…`, 35,345,176 bytes). Lift: **90,551 functions, 6,710,769 instructions, 0 not translated**, 153 shards, **189.4 s** wall (10 jobs), 398.6 MB C++ across 153 shard files (422.3 MB including module tables/caches) | `work/web-c0/lift/main` |
+| Full-module `main` → wasm compile + link | All **154 TUs** (153 shards + module table) compile with Emscripten 7.0.5 `-O2 -fno-exceptions -fno-rtti` in **385.8 s** (6 workers, 0 failures) → **122.6 MB** of wasm objects. Link (`--no-gc-sections --allow-undefined`, standalone, no runtime): **142.5 s** → **106.01 MB `.wasm`** for `main` code alone | `work/web-c0/obj-main`, `work/web-c0/main_code.wasm` |
 | Memory growth probe with pthreads in Chrome | wasm32 (32-bit pointers) and wasm64 (64-bit pointers) allocate/touch 256 MiB on a worker thread; `MEMORY PROBE: PASS` | `memory_probe.cpp` |
 
 ### Environment
@@ -70,11 +71,14 @@ Individual pieces can be run manually; for the browser:
 - Lift: 8 shards, 13.1 s wall (12 jobs), generated 10 files / 9.3 MB C++.
 - Compile: 9 translation units (8 shards + module descriptor) totalling 2.3 MB of wasm objects,
   36.6 s sequential; `-O2`, Emscripten clang.
-- Linked wasm with `--no-gc-sections`: 1.98 MB. That is ~15.8 bytes/wasm byte per guest instruction
-  for this module, so the full ~9.8M lifted instructions (main 6.71M, sdk 2.12M, subsdk1 0.60M,
-  subsdk0 0.23M, subsdk2 0.13M, rtld 0.002M) project to roughly **150–160 MB of wasm code** before
-  runtime/JS. This is an estimate, not a built full-game measurement; V8 module size limit and
-  JIT/load time still need to be tested with the real full build.
+- Linked wasm with `--no-gc-sections`: 1.98 MB. That is ~15.8 bytes per guest instruction for this
+  module, so the full ~9.8M lifted instructions project to roughly **150–160 MB of wasm code**.
+- Actual `main` scale: 90,551 functions / 6,710,769 instructions took 189.4 s to lift, 385.8 s to
+  compile all 154 TUs on 6 workers (122.6 MB objects, 0 failures) and 142.5 s to link a standalone
+  **106.01 MB `.wasm`** (with `--no-gc-sections`, runtime imports unresolved). Scaling to all six
+  modules' ~9.8M instructions gives roughly **155 MB** of game wasm before runtime/JS — still an
+  estimate for the other modules, and V8 module size limit/load/JIT time remain to be tested with the
+  real full build.
 
 ## What this proves and what it does not
 
@@ -122,9 +126,9 @@ Not proved yet (remaining C0/C1 work):
 - **Renderer**: no WebGPU backend; only the capability matrix and adapter probe exist. Shader corpus
   translation to WGSL is untested. `vulkan_webgpu_matrix.md` lists the gaps (descriptor indexing,
   interlock, geometry shader, occlusion queries, external memory, etc.).
-- Full game build: `main` preparation and lift are measured above (90,551 functions, 6,710,769
-  instructions, 0 untranslated, 398.6 MB C++); full-main wasm compile/link size, V8 load time and JIT
-  memory are still pending.
+- Full game build: `main` preparation, lift, wasm compile and link are measured above (106.01 MB
+  `.wasm` for `main` code alone, without runtime); the other modules still need the same compile/link
+  and V8 load time/JIT memory are unmeasured.
 - **Memory ceiling**: only 256 MiB growth tested; wasm32 has a 4 GiB ceiling, wasm64 in Chrome is
   available but the real committed working set of the game (heap default 6 GiB reservation) must be
   measured.

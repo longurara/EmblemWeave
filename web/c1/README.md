@@ -1,0 +1,64 @@
+# C1 — WebAssembly platform backend (`nxrt::platform`)
+
+Status: **first C1 slice implemented and verified in Chrome 159 (2026-12-26)**.
+
+## What exists
+
+| Piece | Path |
+|---|---|
+| Emscripten platform backend for `nxrt/platform.h` host services | `engine/fefw-recomp/runtime/src/platform/web/platform_web.cpp` |
+| CMake selection: `EMSCRIPTEN` picks `src/platform/web`; Emscripten pthread flags added; Linux probe disabled | `engine/fefw-recomp/runtime/CMakeLists.txt` |
+| Reproducible build + headless Chrome run for wasm32 and wasm64 | `web/c1/run_platform_selftest.ps1` |
+| Upstream platform contract test | `engine/fefw-recomp/runtime/tests/platform_selftest.cpp` |
+
+The backend implements the host-service half of `platform.h` with Emscripten pthreads,
+`clock_gettime`/`nanosleep`, Emscripten's POSIX file layer over the VFS, a software page table for
+reserve/commit/protect, in-page named mutexes, `crypto.getRandomValues` for `random_bytes`, and
+browser `hardwareConcurrency`/`deviceMemory` queries. The graphics-shell part of `platform.h`
+(window/Vulkan surface/SDL input) is a later WebGPU/C2 concern.
+
+## Evidence (Chrome 159, headless, Intel Xe LPG)
+
+`powershell -NoProfile -ExecutionPolicy Bypass -File web\c1\run_platform_selftest.ps1`:
+
+- wasm32: **0 failure(s)** — all `platform_selftest` checks pass under Chrome with pthreads
+  (`crossOriginIsolated=true`), including reserve/commit/protect, sleep timing, condition-variable
+  worker handoff, VFS files (`open`, positioned I/O, truncate, fsync, times, rename), named mutex,
+  random bytes, and host snapshot/topology answers.
+- wasm64: **0 failure(s)** — same checks with memory64 pointers (BigInt-safe JS bridges fixed; see
+  `platform_web.cpp`).
+- CMake/Emscripten integration: `emcmake cmake -S engine/fefw-recomp/runtime -B work/web-c1/cmake-platform -G Ninja -DNXRT_PLATFORM_ONLY=ON -DNXRT_BUILD_LINUX_PROBE=OFF` configures with
+  `src/platform/web`, and `cmake --build ... --target nxrt_platform_tests` compiles/links
+  `nxrt_platform_tests.js` + `.wasm` (verified with CMake 4.5.1, Ninja 1.13.2, Emscripten 7.0.5).
+
+Logs: `work/web-c1/selftest.out`, `work/web-c1/selftest64.out`.
+
+## Deliberate limits / next C1 work
+
+1. **Guest memory**: `reserve_fixed`, `Section` views (`heap_create`/`heap_alias`/`MapMemory`) are
+   stubs returning failure; the runtime's `src/mem/memory.cpp` + `kernel/svc_memory.cpp` +
+   `loader/module.cpp` must be ported to the chosen guest memory model (translated arena
+   `NX_GUEST_TRANSLATED` is the leading candidate; see `docs/WEB_CHROME_PLAN.md`) and to copy/page-table
+   semantics for aliases. The platform selftest exercises only the generic reserve/commit/protect path.
+2. **Runtime-wide direct guest-pointer casts**: convert runtime HLE/services to guest accessors; the
+   generated-code helpers (`ctx.h`, `cxx.h`, `cxx_ldst.h`) already translate under
+   `NX_GUEST_TRANSLATED`. Snapshot of candidate files: `mem/memory.cpp`, `gfx/nvn/nvn_gpu_pool.cpp`,
+   `games/fefw/fefw_twprobe.cpp`, `core/switch2.cpp`, `kernel/svc_memory.cpp`, `services/hid.cpp`,
+   `services/fs.cpp`, `services/misc.cpp`, media files.
+3. **Full `nxrt` wasm build**: CMake currently selects the web platform dir for `EMSCRIPTEN`, but the
+   full runtime target still needs the `WIN32`/POSIX source exclusions adapted (zstd, fs, audio,
+   video, gfx) and `platform/web` CMake configure tested with the Emscripten toolchain.
+4. **File system bridge**: current files are Emscripten VFS (MEMFS) only; the real runtime needs an
+   OPFS/agent-backed virtual FS for the 27 GiB RomFS, saves and mods.
+5. **Named mutex** is per page instance; cross-tab coordination needs a `BroadcastChannel`/Web Locks
+   bridge when the agent/runtime browser packaging is added.
+6. **open_url** is a worker-unavailable placeholder; the UI/agent must expose the browser action.
+
+## Run
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File web\c1\run_platform_selftest.ps1
+```
+
+Requires the Emscripten SDK (default `C:\Users\Hikari\emsdk`) and Chrome (default
+`C:\Program Files\Google\Chrome\Application\chrome.exe`).
