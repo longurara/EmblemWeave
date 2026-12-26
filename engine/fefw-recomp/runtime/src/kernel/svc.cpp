@@ -18,6 +18,7 @@
 #include "nxrt/diag.h"
 #include "nxrt/dispatch.h"
 #include "nxrt/gauge.h"
+#include "nxrt/guest_memory.h"
 #include "nxrt/kernel.h"
 #include "nxrt/ftrace.h"
 #include "nxrt/log.h"
@@ -66,9 +67,8 @@ void wait_site_record(::Ctx* c, uint32_t number, uint64_t req, uint64_t t0, uint
     const uint64_t sp = c->x[31];
     for (int depth = 0; depth < 12 && k < 2 && fp && (fp & 7) == 0; ++depth) {
         if (fp < sp || fp - sp > (256u << 10)) break;     // frames live just above sp on the thread's own stack: no VirtualQuery per step
-        uint64_t next, lr;
-        std::memcpy(&next, reinterpret_cast<const void*>(fp), 8);
-        std::memcpy(&lr, reinterpret_cast<const void*>(fp + 8), 8);
+        const uint64_t next = nxrt::guest::load<uint64_t>(fp);
+        const uint64_t lr = nxrt::guest::load<uint64_t>(fp + 8);
         if (main_mod && main_mod->contains(lr) && (k == 0 || site[k - 1] != lr)) site[k++] = lr;
         if (next <= fp) break;
         fp = next;

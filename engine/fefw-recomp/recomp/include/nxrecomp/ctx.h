@@ -179,6 +179,18 @@ extern "C" {
 #endif
 extern uint8_t **nx_guest_page_table;
 void nx_guest_unmapped(uint64_t a);
+/* Out-of-line guest memory helpers (platform_web.cpp): one wasm call per access instead of inlining the 64 KiB page-table
+ * walk at every lifted load/store. Keeps generated code compact and compile time close to the identity-mapped build. */
+uint64_t nx_guest_ld64(uint64_t a);
+uint32_t nx_guest_ld32(uint64_t a);
+uint16_t nx_guest_ld16(uint64_t a);
+uint8_t nx_guest_ld8(uint64_t a);
+void nx_guest_st64(uint64_t a, uint64_t v);
+void nx_guest_st32(uint64_t a, uint32_t v);
+void nx_guest_st16(uint64_t a, uint16_t v);
+void nx_guest_st8(uint64_t a, uint8_t v);
+void nx_guest_read(uint64_t a, void *dst, size_t n);
+void nx_guest_write(uint64_t a, const void *src, size_t n);
 #ifdef __cplusplus
 }
 #endif
@@ -207,41 +219,22 @@ static inline void *nx_guest_host(uint64_t a) {
 static inline void *nx_guest_host(uint64_t a) { return (void *)(uintptr_t)a; }
 #endif
 
-#if defined(NX_GUEST_PAGED)
-// A host chunk pointer is contiguous only inside its 64 KiB chunk. These helpers split multi-byte guest ranges at chunk
-// boundaries (the fast path is one memcpy when the range stays inside one chunk).
-static inline void nx_guest_read(uint64_t a, void *dst, size_t n) {
-    if (n == 0) return;
-    const size_t first = 0x10000u - static_cast<size_t>(a & 0xFFFFu);
-    if (n <= first) { memcpy(dst, nx_guest_host(a), n); return; }
-    auto *d = static_cast<uint8_t *>(dst);
-    while (n > 0) {
-        const size_t in_chunk = 0x10000u - static_cast<size_t>(a & 0xFFFFu);
-        const size_t take = n < in_chunk ? n : in_chunk;
-        memcpy(d, nx_guest_host(a), take);
-        d += take; a += take; n -= take;
-    }
-}
-static inline void nx_guest_write(uint64_t a, const void *src, size_t n) {
-    if (n == 0) return;
-    const size_t first = 0x10000u - static_cast<size_t>(a & 0xFFFFu);
-    if (n <= first) { memcpy(nx_guest_host(a), src, n); return; }
-    auto *s = static_cast<const uint8_t *>(src);
-    while (n > 0) {
-        const size_t in_chunk = 0x10000u - static_cast<size_t>(a & 0xFFFFu);
-        const size_t take = n < in_chunk ? n : in_chunk;
-        memcpy(nx_guest_host(a), s, take);
-        s += take; a += take; n -= take;
-    }
-}
-#else
+#if !defined(NX_GUEST_PAGED)
 static inline void nx_guest_read(uint64_t a, void *dst, size_t n) { memcpy(dst, nx_guest_host(a), n); }
 static inline void nx_guest_write(uint64_t a, const void *src, size_t n) { memcpy(nx_guest_host(a), src, n); }
 #endif
 
+#if defined(NX_GUEST_PAGED)
+// Under NX_GUEST_PAGED the chunk-aware helpers are out-of-line in platform_web.cpp (declared above): each access becomes one
+// call instead of expanding the page-table lookup and chunk split at every site in the lifted code.
+#define NX_DEF_MEM(bits) \
+    static inline uint##bits##_t rd##bits(uint64_t a) { return nx_guest_ld##bits(a); } \
+    static inline void wr##bits(uint64_t a, uint##bits##_t v) { nx_guest_st##bits(a, v); }
+#else
 #define NX_DEF_MEM(bits) \
     static inline uint##bits##_t rd##bits(uint64_t a) { uint##bits##_t v; nx_guest_read(a, &v, sizeof v); return v; } \
     static inline void wr##bits(uint64_t a, uint##bits##_t v) { nx_guest_write(a, &v, sizeof v); }
+#endif
 NX_DEF_MEM(8) NX_DEF_MEM(16) NX_DEF_MEM(32) NX_DEF_MEM(64)
 
 /* STXR: store only if the location still holds the value the matching LDXR read (compare-and-swap). Returns 0 on
