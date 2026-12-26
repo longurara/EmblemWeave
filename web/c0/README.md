@@ -16,6 +16,7 @@ the game runtime, renderer or a full module; see "Not proved yet".
 | Translated guest-memory model (`NX_GUEST_TRANSLATED`, original rtld base `0x7700000000`, guest arena) | `C0 SPIKE: PASS` in Node and Chrome, wasm32 and wasm64 | `memory model: translated guest arena ...`; both memory tests, `cxx helpers: PASS (ld/st, hle_memset, vld_n)` and pthreads pass through `nx_guest_host()` |
 | Serve with COOP/COEP so `SharedArrayBuffer` exists | Works from `http://127.0.0.1` | `web/c0/serve.py` |
 | WebGPU availability in headless Chrome 159 | Adapter available (`intel`, `xe-lpg`), `requestDevice=OK`; 24 features, limits captured | `gpu_probe.html` output in `run_c0.log` |
+| WebGPU render-pass smoke in Chrome | WGSL vertex/fragment pipeline draws a triangle to an `rgba8unorm` texture, `copyTextureToBuffer` reads back `[64,128,191,255]` → `WEBGPU SMOKE: PASS` | `webgpu_smoke.html` |
 | Scale probe: lift + compile `subsdk2` (movie module) | 1,545 functions, 131,391 instructions, 0 untranslated, 13.1 s lift; 9 files 9.3 MB C++; **36.6 s** single-process `-O2` compile → 2.3 MB of objects; linked wasm (~no-gc) **1.98 MB** | scale measurements below |
 | Full-module lift: prepare + lift `main` | `prepare_exefs.py` unpacks ZBIC `main` (build ID `DB93B012…`, 35,345,176 bytes). Lift: **90,551 functions, 6,710,769 instructions, 0 not translated**, 153 shards, **189.4 s** wall (10 jobs), 398.6 MB C++ across 153 shard files (422.3 MB including module tables/caches) | `work/web-c0/lift/main`; sample shards compile to wasm `-O2` in 14–16.5 s, ~850 KB object each (full compile probe pending) |
 | Memory growth probe with pthreads in Chrome | wasm32 (32-bit pointers) and wasm64 (64-bit pointers) allocate/touch 256 MiB on a worker thread; `MEMORY PROBE: PASS` | `memory_probe.cpp` |
@@ -59,6 +60,7 @@ Individual pieces can be run manually; for the browser:
 - `chrome_probe.mjs` — launches headless Chrome with remote debugging, reads `#output` via CDP,
   prints the result and exits non-zero when the marker is missing.
 - `gpu_probe.html` — WebGPU adapter/feature/limit probe.
+- `webgpu_smoke.html` — minimal WGSL render pass + texture readback check.
 - `run_c0.ps1` — the end-to-end script above.
 - `vulkan_webgpu_matrix.md` — Vulkan features/extensions used by `runtime/src/gfx` vs WebGPU
   (Chrome adapter observations + gap list).
@@ -104,12 +106,15 @@ Proved:
 - Lift/build time scales acceptably for a PC-side "Build for Web" step.
 
 Not proved yet (remaining C0/C1 work):
-- **Guest memory window for the whole runtime**: generated-code helpers now support translation, but
-  `ctx.h`'s `rd*/wr*` are not the only guest accesses. Runtime services/HLE dereference guest pointers
-  directly in many files (e.g. `mem/memory.cpp`, `kernel/svc_memory.cpp`, `gfx/nvn/nvn_cmdq.cpp`,
-  media/services), and `heap_alias` / `MapMemory` / GPU external-memory imports need copy or mapping
-  emulation. Those must be routed through guest accessors (or a proven low-base identity layout) and
-  tested with a module that uses `.rodata`/`.data` plus runtime allocators.
+- **Guest memory window for the whole runtime**: generated-code helpers now support translation
+  (including `cxx.h`/`cxx_ldst.h` and inline HLE string helpers), but `ctx.h`'s `rd*/wr*` are not the
+  only guest accesses. Runtime services/HLE dereference guest pointers directly in many files (a
+  rough scan finds candidate direct casts in 65 files, led by `gfx/nvn/nvn_gpu_pool.cpp` (14),
+  `mem/memory.cpp` (13), `games/fefw/fefw_twprobe.cpp` (12), `core/switch2.cpp` (11),
+  `kernel/svc_memory.cpp` (9), `services/hid.cpp` (7), `services/fs.cpp` (6)). They must be routed
+  through guest accessors (or a proven low-base identity layout), and `heap_alias` / `MapMemory` /
+  GPU external-memory imports need copy or mapping emulation. Prove with a module that uses
+  `.rodata`/`.data` plus runtime allocators.
 - **Runtime**: `nxrt` (platform/web backend, threads, memory subsystem, loader, HLE services) is not
   compiled for wasm yet.
 - **Renderer**: no WebGPU backend; only the capability matrix and adapter probe exist. Shader corpus

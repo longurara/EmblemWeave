@@ -1,0 +1,59 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>EmblemWeave C0 WebGPU smoke</title>
+<pre id="output" style="white-space: pre-wrap; font-family: monospace;"></pre>
+<script>
+const out = document.getElementById('output');
+const log = (s) => { out.textContent += s + '\n'; };
+(async () => {
+  try {
+    const adapter = await navigator.gpu.requestAdapter({ powerPreference: 'high-performance' });
+    if (!adapter) { log('WEBGPU SMOKE: FAIL no adapter'); log('WEBGPU SMOKE DONE'); return; }
+    const device = await adapter.requestDevice();
+    const format = 'rgba8unorm';
+    const W = 64, H = 64;
+    const tex = device.createTexture({ size: [W, H], format, usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.COPY_SRC });
+    const module = device.createShaderModule({ code: `
+      @vertex fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
+        var p = array<vec2<f32>, 3>(vec2<f32>(-1.0, -1.0), vec2<f32>(3.0, -1.0), vec2<f32>(-1.0, 3.0));
+        return vec4<f32>(p[i], 0.0, 1.0);
+      }
+      @fragment fn fs() -> @location(0) vec4<f32> { return vec4<f32>(0.25, 0.5, 0.75, 1.0); }
+    ` });
+    const pipeline = device.createRenderPipeline({
+      layout: 'auto',
+      vertex: { module, entryPoint: 'vs' },
+      fragment: { module, entryPoint: 'fs', targets: [{ format }] },
+      primitive: { topology: 'triangle-list' },
+    });
+    const encoder = device.createCommandEncoder();
+    const pass = encoder.beginRenderPass({
+      colorAttachments: [{
+        view: tex.createView(),
+        loadOp: 'clear',
+        storeOp: 'store',
+        clearValue: { r: 0, g: 0, b: 0, a: 1 },
+      }],
+    });
+    pass.setPipeline(pipeline);
+    pass.draw(3);
+    pass.end();
+    const bytesPerRow = 256; // >= W*4, multiple of 256
+    const readback = device.createBuffer({ size: bytesPerRow * H, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ });
+    encoder.copyTextureToBuffer({ texture: tex }, { buffer: readback, bytesPerRow, rowsPerImage: H }, [W, H]);
+    device.queue.submit([encoder.finish()]);
+    await readback.mapAsync(GPUMapMode.READ);
+    const px = new Uint8Array(readback.getMappedRange());
+    const at = (x, y) => Array.from(px.subarray(y * bytesPerRow + x * 4, y * bytesPerRow + x * 4 + 4));
+    const c = at(10, 10);
+    log(`pixel(10,10)=[${c.join(', ')}]`);
+    const ok = Math.abs(c[0] - 64) <= 1 && Math.abs(c[1] - 128) <= 1 && Math.abs(c[2] - 191) <= 1 && c[3] === 255;
+    log(ok ? 'WEBGPU SMOKE: PASS (render pass, WGSL, copyTextureToBuffer)' : 'WEBGPU SMOKE: FAIL unexpected pixel');
+    readback.unmap();
+    device.destroy();
+  } catch (e) {
+    log('WEBGPU SMOKE: FAIL ' + (e && e.stack || e));
+  }
+  log('WEBGPU SMOKE DONE');
+})();
+</script>
