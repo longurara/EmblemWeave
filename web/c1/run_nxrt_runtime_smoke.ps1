@@ -30,12 +30,18 @@ if ($LASTEXITCODE -ne 0) { throw "make_rtld_nso.py failed" }
 & powershell -NoProfile -ExecutionPolicy Bypass -File "web\c1\build_nxrt_wasm64.ps1" -Repo $Repo -Emsdk $Emsdk -Jobs $Jobs
 if ($LASTEXITCODE -ne 0) { throw "libnxrt.a wasm64 build failed" }
 
-$flags = "-std=c++20 -O2 -fexceptions -DNX_GUEST_PAGED -sMEMORY64=1 -sALLOW_MEMORY_GROWTH=1 -sMAXIMUM_MEMORY=4294967296 " +
+$flags = "-std=c++20 -O2 -fexceptions -DNX_GUEST_PAGED --no-wasm-opt -sMEMORY64=1 -sALLOW_MEMORY_GROWTH=1 -sMAXIMUM_MEMORY=4294967296 " +
          "-pthread -sPROXY_TO_PTHREAD=1 -sENVIRONMENT=web -sEXIT_RUNTIME=1 " +
-         "-I engine/fefw-recomp/runtime/include -I engine/fefw-recomp/recomp/include -I work/web-c1"
+         "-I engine/fefw-recomp/runtime/include -I engine/fefw-recomp/recomp/include -I work/web-c1 " +
+         "-I $workRel/cmake-runtime64/_deps/zstd-src/lib --preload-file work/web-c0/exefs@/exefs"
 $libs = "$workRel/cmake-runtime64/libnxrt.a $workRel/cmake-runtime64/libnxrt_zstd.a $workRel/cmake-runtime64/_deps/sdl3-build/libSDL3.a"
-Write-Host "== linking nxrt runtime smoke (wasm64) =="
-$cmd = "call `"$Emsdk\emsdk_env.bat`" >nul 2>&1 && em++ $flags web/c1/nxrt_runtime_smoke.cpp $libs -o $workRel/nxrt_runtime_smoke.html 2>&1"
+$objDir = Join-Path $work "obj-main-paged"
+$objs = @(Get-ChildItem -Path $objDir -Filter *.o -ErrorAction SilentlyContinue | ForEach-Object { $_.FullName })
+if ($objs.Count -lt 154) { throw "lifted main wasm64-paged objects missing in $objDir ($($objs.Count)); run web/c1/compile_lifted.py work/web-c0/lift/main work/web-c1/obj-main-paged --jobs 8" }
+Write-Host "== linking nxrt runtime smoke + lifted main ($($objs.Count) objects, wasm64, NX_GUEST_PAGED) =="
+$rsp = Join-Path $work "main_objs.rsp"
+($objs | ForEach-Object { $_.Replace('\', '/') }) | Set-Content -Path $rsp -Encoding ascii
+$cmd = "call `"$Emsdk\emsdk_env.bat`" >nul 2>&1 && em++ $flags web/c1/nxrt_runtime_smoke.cpp engine/fefw-recomp/runtime/games/fefw/fefw_hle.cpp @`"$rsp`" $libs -o $workRel/nxrt_runtime_smoke.html 2>&1"
 cmd /c $cmd | ForEach-Object { Write-Host $_ }
 if ($LASTEXITCODE -ne 0) { throw "nxrt runtime smoke link failed" }
 
@@ -46,7 +52,7 @@ try {
         try { $c = [System.Net.Sockets.TcpClient]::new(); $c.Connect("127.0.0.1", $Port); $c.Dispose(); break } catch { Start-Sleep -Milliseconds 150 }
     }
     Write-Host "== Chrome probe: nxrt runtime smoke =="
-    $out = & node "web/c0/chrome_probe.mjs" "http://127.0.0.1:$Port/nxrt_runtime_smoke.html" $Chrome 45000 "C1 NXRT RUNTIME DONE" 2>&1
+    $out = & node "web/c0/chrome_probe.mjs" "http://127.0.0.1:$Port/nxrt_runtime_smoke.html" $Chrome 300000 "C1 NXRT RUNTIME DONE" 2>&1
     $out | Set-Content -Path "$workRel/nxrt_runtime_smoke.out"
     $out | ForEach-Object { Write-Host $_ }
     if (($out -join "`n") -notmatch "NXRT RUNTIME SMOKE: PASS") { throw "nxrt runtime smoke failed" }

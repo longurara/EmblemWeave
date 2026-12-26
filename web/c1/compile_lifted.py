@@ -1,0 +1,97 @@
+#!/usr/bin/env python3
+"""Compile lifted C++ shards (nxrecomp output) into wasm64 objects for the paged web runtime.
+
+Usage: compile_lifted.py <lift-dir> <obj-dir> [--jobs N] [--extra "-DFOO -DBAR"]
+The shards are compiled with -DNX_GUEST_PAGED so guest memory accesses go through the 64 KiB chunk page
+table (nx_guest_read/write/host) instead of native identity pointers. Existing non-empty objects are kept
+(--force rebuilds every file).
+"""
+import concurrent.futures
+import os
+import pathlib
+import shutil
+import subprocess
+import sys
+import time
+
+def main():
+    args = sys.argv[1:]
+    if len(args) < 2:
+        print(__doc__)
+        return 2
+    src = pathlib.Path(args[0]).resolve()
+    obj = pathlib.Path(args[1]).resolve()
+    jobs = 6
+    extra = ""
+    force = False
+    i = 2
+    while i < len(args):
+        if args[i] == "--jobs" and i + 1 < len(args):
+            jobs = int(args[i + 1]); i += 2
+        elif args[i] == "--extra" and i + 1 < len(args):
+            extra = args[i + 1]; i += 2
+        elif args[i] == "--force":
+            force = True; i += 1
+        else:
+            print("unknown argument", args[i]); return 2
+    repo = pathlib.Path(__file__).resolve().parents[2]
+    inc = repo / "engine" / "fefw-recomp" / "recomp" / "include"
+    work = repo / "work"
+    emsdk_env = os.environ.get("EMSDK_ENV", r"C:\Users\Hikari\emsdk\emsdk_env.bat")
+    if force and obj.exists():
+        shutil.rmtree(obj)
+    obj.mkdir(parents=True, exist_ok=True)
+    # Largest files first: module_<name>.cpp (function + symbol tables) is by far the biggest TU, so start it early
+    # instead of making it the long pole after every shard has finished.
+    files = sorted(src.glob("*.cpp"), key=lambda f: (-f.stat().st_size, f.name))
+    if not files:
+        print("no .cpp files in", src); return 1
+
+    raw_env = subprocess.run(f'call "{emsdk_env}" >nul 2>&1 && set', shell=True, capture_output=True, text=True)
+    env = {}
+    for k, v in os.environ.items():
+        env[k.upper()] = v
+    for line in raw_env.stdout.splitlines():
+        if "=" in line:
+            k, v = line.split("=", 1)
+            if k:
+                env[k.upper()] = v
+    emxx = shutil.which("em++", path=env.get("PATH", "")) or r"C:\Users\Hikari\emsdk\upstream\emscripten\em++.exe"
+    if not pathlib.Path(emxx).exists():
+        print("em++ not found after loading emsdk_env.bat"); return 1
+    extra_flags = extra.split() if extra else []
+
+    def compile_one(f: pathlib.Path):
+        o = obj / (f.stem + ".o")
+        if o.exists() and o.stat().st_size > 0 and not force:
+            return (f.name, 0.0, True, o.stat().st_size, "")
+        cmd = [
+            emxx, "-std=c++20", "-O2", "-fno-exceptions", "-fno-rtti", "-fno-strict-aliasing", "-ffp-contract=off",
+            "-sMEMORY64=1", "-pthread", "-DNX_GUEST_PAGED", *extra_flags,
+            f"-I{inc}", "-c", str(f), "-o", str(o),
+        ]
+        t0 = time.time()
+        p = subprocess.run(cmd, capture_output=True, text=True, env=env)
+        err = (p.stdout + p.stderr)[-1200:]
+        if p.returncode == 0 and o.exists():
+            o.touch()
+        return (f.name, time.time() - t0, p.returncode == 0, o.stat().st_size if o.exists() else 0, err)
+
+    t0 = time.time()
+    done = 0
+    total_bytes = 0
+    failures = []
+    with concurrent.futures.ThreadPoolExecutor(max_workers=jobs) as ex:
+        for name, secs, ok, size, err in ex.map(compile_one, files):
+            done += 1
+            total_bytes += size
+            if not ok:
+                failures.append((name, err))
+                print(f"FAIL {name}: {err}", flush=True)
+            if done % 10 == 0 or done == len(files):
+                print(f"[{done}/{len(files)}] elapsed={time.time()-t0:.0f}s objects={total_bytes/1048576:.1f} MB", flush=True)
+    print(f"LIFTED_COMPILE_DONE src={src} obj={obj} elapsed={time.time()-t0:.1f}s failures={len(failures)} objects={total_bytes/1048576:.1f} MB", flush=True)
+    return 1 if failures else 0
+
+if __name__ == "__main__":
+    sys.exit(main())
