@@ -1,0 +1,34 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>EmblemWeave C0 WebGPU probe</title>
+<pre id="output" style="white-space: pre-wrap; font-family: monospace;"></pre>
+<script>
+const out = document.getElementById('output');
+const log = (s) => { out.textContent += s + '\n'; };
+(async () => {
+  try {
+    log(`secureContext=${globalThis.isSecureContext} crossOriginIsolated=${globalThis.crossOriginIsolated}`);
+    log(`navigator.gpu=${!!navigator.gpu}`);
+    if (!navigator.gpu) { log('GPU PROBE DONE'); return; }
+    const adapter = await navigator.gpu.requestAdapter({ powerPreference: 'high-performance' });
+    log(`adapter=${!!adapter}`);
+    if (!adapter) { log('GPU PROBE DONE'); return; }
+    const info = adapter.info || {};
+    log(`adapter.info: vendor=${info.vendor} architecture=${info.architecture} device=${info.device} description=${info.description}`);
+    log(`features(${adapter.features.size}): ${[...adapter.features].sort().join(', ')}`);
+    const limits = {};
+    for (const k in adapter.limits) limits[k] = adapter.limits[k];
+    log('limits: ' + JSON.stringify(limits));
+    try {
+      const device = await adapter.requestDevice();
+      log('requestDevice=OK');
+      device.destroy();
+    } catch (e) {
+      log('requestDevice=FAIL ' + e);
+    }
+  } catch (e) {
+    log('probe error: ' + (e && e.stack || e));
+  }
+  log('GPU PROBE DONE');
+})();
+</script>
