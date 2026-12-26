@@ -16,6 +16,7 @@ param(
     [int]$Port = 8802,
     [int]$Jobs = 6,
     [string]$RomfsDir = "",
+    [int]$ProbeTimeoutMs = 180000,
     [switch]$SkipBuild
 )
 $ErrorActionPreference = "Stop"
@@ -55,11 +56,14 @@ if ($nvnObjs.Count -eq 0) { throw "no NVN web objects in $work\nvn-web-obj; run 
 Write-Host ("  nvn-web-obj: {0} objects" -f $nvnObjs.Count)
 $objs += $nvnObjs
 Write-Host "== linking lifted boot smoke + six lifted modules ($($objs.Count) objects, wasm64, NX_GUEST_PAGED) =="
+Copy-Item -Force "web\c2\presenter.js" (Join-Path $work "presenter.js")
 $rsp = Join-Path $work "lifted_objs.rsp"
 ($objs | ForEach-Object { $_.Replace('\', '/') }) | Set-Content -Path $rsp -Encoding ascii
 
 $flags = "-std=c++20 -O1 -fwasm-exceptions -DNX_GUEST_PAGED --no-wasm-opt --profiling-funcs -sMEMORY64=1 -sALLOW_MEMORY_GROWTH=1 -sINITIAL_MEMORY=134217728 -sMAXIMUM_MEMORY=4294967296 -sSTACK_SIZE=2097152 -sDEFAULT_PTHREAD_STACK_SIZE=2097152 " +
          "-pthread -sPROXY_TO_PTHREAD=1 -sENVIRONMENT=web -sEXIT_RUNTIME=1 " +
+         "--use-port=emdawnwebgpu " +
+         "--pre-js web/c2/wg_pre.js --post-js web/c2/wg_post.js --shell-file web/c2/boot_shell.html " +
          "-I engine/fefw-recomp/runtime/include -I engine/fefw-recomp/runtime/src/gfx -I engine/fefw-recomp/recomp/include -I work/web-c1 " +
          "-I $workRel/cmake-runtime64/_deps/zstd-src/lib --preload-file work/web-c0/exefs@/exefs --preload-file work/web-c1/romfs_manifest.bin@/romfs_manifest.bin"
 $libs = "$workRel/cmake-runtime64/libnxrt.a $workRel/cmake-runtime64/libnxrt_zstd.a $workRel/cmake-runtime64/_deps/sdl3-build/libSDL3.a"
@@ -77,7 +81,7 @@ try {
         try { $c = [System.Net.Sockets.TcpClient]::new(); $c.Connect("127.0.0.1", $Port); $c.Dispose(); break } catch { Start-Sleep -Milliseconds 150 }
     }
     Write-Host "== Chrome trace probe: nxrt lifted boot =="
-    $pcmd = "node web\c1\chrome_trace_probe.mjs http://127.0.0.1:$Port/nxrt_lifted_boot.html `"$Chrome`" 180000 `"NXRT PROCESS EXIT`" 2>&1"
+    $pcmd = "node web\c1\chrome_trace_probe.mjs http://127.0.0.1:$Port/nxrt_lifted_boot.html `"$Chrome`" $ProbeTimeoutMs `"NXRT PROCESS EXIT`" 2>&1"
     $out = @(cmd /c $pcmd)
     $out | Set-Content -Path "$workRel/nxrt_lifted_boot.out"
     $out | ForEach-Object { Write-Host $_ }

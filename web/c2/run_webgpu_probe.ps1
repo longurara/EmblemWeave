@@ -24,6 +24,7 @@ New-Item -ItemType Directory -Force -Path $work | Out-Null
 if (-not $SkipBuild) {
     $cmd = "call `"$Emsdk\emsdk_env.bat`" >nul 2>&1 && em++ -std=c++20 -O1 --use-port=emdawnwebgpu -sMEMORY64=1 " +
            "-pthread -sPROXY_TO_PTHREAD=1 -sEXIT_RUNTIME=1 -sOFFSCREENCANVAS_SUPPORT=1 -sOFFSCREENCANVASES_TO_PTHREAD=#canvas " +
+           "--pre-js web/c2/wg_pre.js --post-js web/c2/wg_post.js " +
            "--shell-file web/c2/wg_shell.html web/c2/wg_probe.cpp -o work/web-c2/wg_probe.html 2>&1"
     $build = @(cmd /c $cmd)
     $build | Set-Content -Path "$work\wg_probe_build.log"

@@ -1,0 +1,86 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>EmblemWeave C2 — WebGPU NVN boot</title>
+<style>
+  html, body { margin: 0; background: #101014; color: #e6e6e6; font: 13px/1.35 ui-monospace, Consolas, monospace; }
+  #stage { display: flex; gap: 12px; padding: 10px; align-items: flex-start; }
+  /* Magenta shows through if WebGPU never presents an opaque frame (diagnostic for the C2 probe). */
+  #canvas { width: min(72vw, 960px); height: auto; aspect-ratio: 16 / 9; background: #ff00ff; border: 1px solid #444; }
+  #side { flex: 1; min-width: 0; }
+  #status { color: #9ad; margin-bottom: 6px; white-space: pre-wrap; }
+  #output { margin: 0; white-space: pre-wrap; word-break: break-word; max-height: 88vh; overflow: auto; }
+</style>
+<div id="stage">
+  <canvas id="canvas" width="640" height="360"></canvas>
+  <div id="side">
+    <div id="status">loading wasm + WebGPU…</div>
+    <pre id="output"></pre>
+  </div>
+</div>
+<script>
+window.__NxUsePresenter = true;   // wg_pre.js: page-side presenter.js owns WebGPU/canvas
+var Module = {
+  canvas: document.getElementById('canvas'),
+  print: function (t) {
+    var o = document.getElementById('output');
+    if (o) { o.textContent += t + '\n'; }
+    console.log(t);
+  },
+  printErr: function (t) {
+    var o = document.getElementById('output');
+    if (o) { o.textContent += 'ERR ' + t + '\n'; }
+    console.error(t);
+  },
+  setStatus: function (t) {
+    var s = document.getElementById('status');
+    if (s) s.textContent = t || '';
+  }
+};
+window.addEventListener('error', function (e) {
+  var o = document.getElementById('output');
+  if (o) o.textContent += 'JSERR ' + e.message + '\n';
+});
+window.addEventListener('unhandledrejection', function (e) {
+  var o = document.getElementById('output');
+  if (o) o.textContent += 'JSREJECT ' + (e.reason && (e.reason.stack || e.reason.message) || e.reason) + '\n';
+});
+(function () {
+  var sampled = false;
+  function sampleCanvas() {
+    try {
+      var src = document.getElementById('canvas');
+      var c2 = document.createElement('canvas');
+      c2.width = 64; c2.height = 64;
+      var ctx = c2.getContext('2d');
+      ctx.drawImage(src, 0, 0, 64, 64);
+      var d = ctx.getImageData(0, 0, 64, 64).data;
+      var r = 0, g = 0, b = 0, a = 0, nonblack = 0;
+      for (var i = 0; i < d.length; i += 4) {
+        r += d[i]; g += d[i + 1]; b += d[i + 2]; a += d[i + 3];
+        if (d[i] || d[i + 1] || d[i + 2]) nonblack++;
+      }
+      var n = d.length / 4;
+      var o = document.getElementById('output');
+      if (o) o.textContent += 'C2 BOOT CANVAS: after-exit sample size=' + src.width + 'x' + src.height +
+        ' avg=(' + (r / n).toFixed(1) + ',' + (g / n).toFixed(1) + ',' + (b / n).toFixed(1) + ',' + (a / n).toFixed(1) +
+        ') center=[' + [Math.round((d[(31 * 64 + 32) * 4])), Math.round((d[(31 * 64 + 32) * 4 + 1])),
+                         Math.round((d[(31 * 64 + 32) * 4 + 2])), Math.round((d[(31 * 64 + 32) * 4 + 3]))].join(',') +
+        '] nonblack=' + nonblack + '/' + n + '\n';
+    } catch (e) {
+      var o2 = document.getElementById('output');
+      if (o2) o2.textContent += 'C2 BOOT CANVAS: sample failed ' + e + '\n';
+    }
+  }
+  setInterval(function () {
+    if (sampled) return;
+    var o = document.getElementById('output');
+    var txt = o ? o.textContent : '';
+    if (txt.indexOf('NXRT PROCESS EXIT') >= 0) {
+      sampled = true;
+      setTimeout(sampleCanvas, 400);
+    }
+  }, 250);
+})();
+</script>
+<script src="presenter.js"></script>
+{{{ SCRIPT }}}

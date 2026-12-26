@@ -1,5 +1,7 @@
-// C2 WebGPU C API probe: create instance/adapter/device/surface on the Emscripten main thread with
-// --use-port=emdawnwebgpu, clear the canvas with a WebGPU render pass and report the frame.
+// C2 WebGPU C API probe using the preinitialized device path the game runtime needs:
+// the tagged main pthread worker requests adapter/device before wasm main() runs (wg_pre.js +
+// wg_post.js), C++ obtains it synchronously via emscripten_webgpu_get_device(), clears the
+// transferred OffscreenCanvas in a WebGPU render pass and presents it.
 #include <webgpu/webgpu.h>
 
 #include <cstdio>
@@ -8,12 +10,11 @@
 
 namespace {
 WGPUInstance g_instance = nullptr;
-WGPUAdapter g_adapter = nullptr;
 WGPUDevice g_device = nullptr;
 WGPUQueue g_queue = nullptr;
 WGPUSurface g_surface = nullptr;
-WGPUTextureFormat g_format = WGPUTextureFormat_Undefined;
-int g_stage = 0;   // 0 request adapter, 1 request device, 2 clear, 3 wait frames, 4 failed, 5 done
+WGPUTextureFormat g_format = WGPUTextureFormat_BGRA8Unorm;
+int g_stage = 0;   // 0 get device, 1 clear, 2 wait frames, 4 failed, 5 done
 int g_ticks = 0;
 
 WGPUStringView sv(const char* s) {
@@ -23,53 +24,18 @@ WGPUStringView sv(const char* s) {
     return v;
 }
 
-void print_msg(const char* what, WGPUStringView m) {
-    if (m.data && m.length)
-        std::printf("%s: %.*s\n", what, static_cast<int>(m.length), m.data);
-}
+EM_JS(int, nx_wgpu_preferred_format, (), {
+    var s = (typeof Module !== 'undefined' && Module.__nxWgCanvasFormat) || 'bgra8unorm';
+    return s === 'rgba8unorm' ? 22 : 27;   // WGPUTextureFormat_RGBA8Unorm / BGRA8Unorm
+});
 
-void on_device(WGPURequestDeviceStatus status, WGPUDevice device, WGPUStringView message, void*, void*) {
-    if (status != WGPURequestDeviceStatus_Success || !device) {
-        print_msg("C2 WEBGPU: requestDevice failed", message);
-        g_stage = 4;
-        return;
-    }
-    g_device = device;
-    g_queue = wgpuDeviceGetQueue(device);
-    WGPUSurfaceCapabilities caps = WGPU_SURFACE_CAPABILITIES_INIT;
-    if (wgpuSurfaceGetCapabilities(g_surface, g_adapter, &caps) != WGPUStatus_Success || caps.formatCount == 0) {
-        std::printf("C2 WEBGPU: surface capabilities failed\n");
-        g_stage = 4;
-        return;
-    }
-    g_format = caps.formats[0];
-    WGPUSurfaceConfiguration cfg = WGPU_SURFACE_CONFIGURATION_INIT;
-    cfg.device = g_device;
-    cfg.format = g_format;
-    cfg.usage = WGPUTextureUsage_RenderAttachment;
-    cfg.width = 320;
-    cfg.height = 240;
-    cfg.alphaMode = WGPUCompositeAlphaMode_Auto;
-    cfg.presentMode = WGPUPresentMode_Fifo;
-    wgpuSurfaceConfigure(g_surface, &cfg);
-    wgpuSurfaceCapabilitiesFreeMembers(caps);
-    g_stage = 2;
-}
+EM_JS(WGPUDevice, nx_wgpu_import_device, (), {
+    return (typeof Module !== 'undefined' && Module.__nxWgImportDevice) ? Module.__nxWgImportDevice() : 0;
+});
 
-void on_adapter(WGPURequestAdapterStatus status, WGPUAdapter adapter, WGPUStringView message, void*, void*) {
-    if (status != WGPURequestAdapterStatus_Success || !adapter) {
-        print_msg("C2 WEBGPU: requestAdapter failed", message);
-        g_stage = 4;
-        return;
-    }
-    g_adapter = adapter;
-    WGPUDeviceDescriptor dd = WGPU_DEVICE_DESCRIPTOR_INIT;
-    WGPURequestDeviceCallbackInfo ci = WGPU_REQUEST_DEVICE_CALLBACK_INFO_INIT;
-    ci.mode = WGPUCallbackMode_AllowProcessEvents;
-    ci.callback = on_device;
-    wgpuAdapterRequestDevice(adapter, &dd, ci);
-    g_stage = 1;
-}
+EM_JS(WGPUAdapter, nx_wgpu_import_adapter, (), {
+    return (typeof Module !== 'undefined' && Module.__nxWgImportAdapter) ? Module.__nxWgImportAdapter() : 0;
+});
 
 void clear_frame() {
     WGPUSurfaceTexture st = WGPU_SURFACE_TEXTURE_INIT;
@@ -103,19 +69,51 @@ void clear_frame() {
     wgpuTextureViewRelease(view);
     wgpuTextureRelease(st.texture);
     std::printf("C2 WEBGPU: clear submitted (format %d)\n", static_cast<int>(g_format));
-    g_stage = 3;
-    g_ticks = 0;
+    g_stage = 2;
 }
 
 void tick() {
     wgpuInstanceProcessEvents(g_instance);
-    if (g_stage == 2) {
+    if (g_stage == 0) {
+        g_device = nx_wgpu_import_device();
+        if (!g_device) {
+            std::printf("C2 WEBGPU: no preinitialized device\n");
+            g_stage = 4;
+            return;
+        }
+        g_queue = wgpuDeviceGetQueue(g_device);
+        g_format = static_cast<WGPUTextureFormat>(nx_wgpu_preferred_format());
+        WGPUAdapter adapter = nx_wgpu_import_adapter();
+        g_instance = wgpuCreateInstance(nullptr);
+        WGPUSurfaceDescriptor sd = WGPU_SURFACE_DESCRIPTOR_INIT;
+        WGPUEmscriptenSurfaceSourceCanvasHTMLSelector sel = WGPU_EMSCRIPTEN_SURFACE_SOURCE_CANVAS_HTML_SELECTOR_INIT;
+        sel.selector = sv("#canvas");
+        sd.nextInChain = &sel.chain;
+        g_surface = wgpuInstanceCreateSurface(g_instance, &sd);
+        if (!g_surface) {
+            std::printf("C2 WEBGPU: no surface\n");
+            g_stage = 4;
+            return;
+        }
+        WGPUSurfaceConfiguration cfg = WGPU_SURFACE_CONFIGURATION_INIT;
+        cfg.device = g_device;
+        cfg.format = g_format;
+        cfg.usage = WGPUTextureUsage_RenderAttachment;
+        cfg.width = 320;
+        cfg.height = 240;
+        cfg.alphaMode = WGPUCompositeAlphaMode_Auto;
+        cfg.presentMode = WGPUPresentMode_Fifo;
+        wgpuSurfaceConfigure(g_surface, &cfg);
+        (void)adapter;
+        std::printf("C2 WEBGPU: preinitialized device (adapter=%p)\n", static_cast<void*>(adapter));
+        g_stage = 1;
+    } else if (g_stage == 1) {
         clear_frame();
-    } else if (g_stage == 3) {
+    } else if (g_stage == 2) {
         if (++g_ticks >= 12) {
             std::printf("C2 WEBGPU: frame presented\nC2 WEBGPU CLEAR: FRAME\n");
             std::fflush(stdout);
-            g_stage = 5;   // page JS samples the canvas and prints the DONE marker
+            g_stage = 5;
         }
     } else if (g_stage == 4) {
         std::printf("C2 WEBGPU CLEAR: DONE FAIL\n");
@@ -128,26 +126,6 @@ void tick() {
 int main() {
     std::printf("C2 WEBGPU probe start\n");
     std::fflush(stdout);
-    g_instance = wgpuCreateInstance(nullptr);
-    if (!g_instance) {
-        std::printf("C2 WEBGPU: no instance\n");
-        return 1;
-    }
-    WGPUSurfaceDescriptor sd = WGPU_SURFACE_DESCRIPTOR_INIT;
-    WGPUEmscriptenSurfaceSourceCanvasHTMLSelector sel = WGPU_EMSCRIPTEN_SURFACE_SOURCE_CANVAS_HTML_SELECTOR_INIT;
-    sel.selector = sv("#canvas");
-    sd.nextInChain = &sel.chain;
-    g_surface = wgpuInstanceCreateSurface(g_instance, &sd);
-    if (!g_surface) {
-        std::printf("C2 WEBGPU: no surface\n");
-        return 1;
-    }
-    WGPURequestAdapterOptions rao = WGPU_REQUEST_ADAPTER_OPTIONS_INIT;
-    rao.powerPreference = WGPUPowerPreference_HighPerformance;
-    WGPURequestAdapterCallbackInfo aci = WGPU_REQUEST_ADAPTER_CALLBACK_INFO_INIT;
-    aci.mode = WGPUCallbackMode_AllowProcessEvents;
-    aci.callback = on_adapter;
-    wgpuInstanceRequestAdapter(g_instance, &rao, aci);
     emscripten_set_main_loop(tick, 16, 1);
     return 0;
 }

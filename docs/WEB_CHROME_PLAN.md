@@ -1,6 +1,6 @@
 # Chrome-native port plan (WebAssembly + WebGPU)
 
-Status: **C0 spike complete; C1 platform/runtime slice runs the lifted six-module game boot to its main loop in Chrome with audio; C2 WebGPU foundation verified inside the Emscripten pthread worker** (branch `web/chrome-wasm`). This page records the
+Status: **C0 spike complete; C1 platform/runtime slice runs the lifted six-module game boot to its main loop in Chrome with audio; C2 WebGPU `be::gpu` backend replaced the stub and the game presents opaque WebGPU clear frames to the visible canvas via web/c2/presenter.js** (branch `web/chrome-wasm`). Shaders/draws/textures are next. This page records the
 agreed architecture for running *Fire Emblem: Fortune's Weave* inside desktop Chrome, with the game's own
 lifted code executing in the page rather than a video stream from a native process. See
 [`web/c0/README.md`](../web/c0/README.md) and [`web/c1/README.md`](../web/c1/README.md) for evidence.
@@ -196,6 +196,31 @@ ceiling.
 - Next (C2): implement the real `be::gpu` WebGPU backend over the recorded `CmdList` commands, shader
   translation path (Maxwell -> SPIR-V cache -> WGSL), texture upload/de-tiling (BC/ASTC), canvas
   present/input; then video decode and save persistence.
+
+### 2e. C2 WebGPU NVN backend + visible canvas presenter (2026-12-26)
+
+`engine/fefw-recomp/runtime/src/gfx/nvn/nvn_gpu_webgpu.cpp` replaces `nvn_gpu_stub.cpp` in the wasm NVN
+object set and implements the `nvn_gpu.h` boundary over recorded `CmdList` records: it walks lists
+(`CallCommands` included), tracks `SetRenderTargets`, replays `ClearColor`/`ClearTexture`, creates
+`WGPUTexture`s for display textures and clears them in WebGPU render passes; with a direct worker device it
+also presents via a WGSL fullscreen blit pipeline. `wg_pre.js`/`wg_post.js` preinitialize the WebGPU device
+in the tagged main pthread worker for `run_webgpu_probe.ps1` (and work around emdawnwebgpu's wasm64
+`importJsDevice(0)` BigInt bug by importing via `0n`).
+
+`wg_block_probe.cpp` confirms a Chrome constraint: when wasm `main()` blocks the main pthread worker forever
+(the lifted game loop), WebGPU canvas swaps submitted from that worker never commit to the page canvas because
+canvas rendering updates run on the worker event loop. The game boot therefore uses page-side presentation:
+`web/c2/boot_shell.html` sets `window.__NxUsePresenter = true`, loads `web/c2/presenter.js` (page WebGPU
+device/canvas + rAF loop + the same WGSL blit), and the wasm backend posts `{w,h,r,g,b,a}` frames on
+`BroadcastChannel('nxrt-nvn-webgpu')` on every `nvnQueuePresentTexture`. The 20 s boot smoke
+(`run_nxrt_lifted_boot.ps1`) logs `C2 PRESENTER: first frame rendered`, 720 presents, and exits via the
+deadline marker with 0 C++ exceptions. `web/c2/verify_canvas.mjs` takes a 1x1 CDP screenshot of the canvas
+centre and decodes the PNG: pixel `[0,0,0]` on a magenta CSS background proves an opaque WebGPU frame is
+visible. The direct-worker probe path (`run_webgpu_probe.ps1`) keeps passing with `canvas pixel(40,30)=[25,140,64,255]`
+and also passes the 1x1 CDP screenshot check. Details and commands are in `web/c2/README.md`.
+
+Remaining C2 work: Maxwell shader cache (Ryujinx harness + SPIR-V->WGSL via Naga/Tint), full draw/pipeline/
+descriptor replay, texture decode/de-tiling/upload, input, WebCodecs video, persistent saves.
 
 ### 2d. C2 WebGPU foundation (2026-12-26)
 
