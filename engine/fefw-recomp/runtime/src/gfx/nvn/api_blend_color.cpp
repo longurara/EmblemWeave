@@ -174,6 +174,7 @@ void nvnChannelMaskStateGetChannelMask(const NVNchannelMaskState* s, int target,
 
 // ---- decode() ----------------------------------------------------------------------------------------------------------------
 BlendInfo decode(const NVNblendState* s) {
+    s = static_cast<const NVNblendState*>(nvn_host_ptr(s));
     const BlendLayout* b = blend(s);
     BlendInfo i;
     i.target = b->flags & kTargetBits;
@@ -191,6 +192,7 @@ BlendInfo decode(const NVNblendState* s) {
 }
 
 ColorInfo decode(const NVNcolorState* s) {
+    s = static_cast<const NVNcolorState*>(nvn_host_ptr(s));
     const ColorLayout* c = color(s);
     ColorInfo i;
     i.blend_enable_mask = c->blend_enable;
@@ -200,6 +202,7 @@ ColorInfo decode(const NVNcolorState* s) {
 }
 
 ChannelMaskInfo decode(const NVNchannelMaskState* s) {
+    s = static_cast<const NVNchannelMaskState*>(nvn_host_ptr(s));
     const uint32_t w = rd32(s);
     ChannelMaskInfo i;
     for (int t = 0; t < kTargets; t++) i.mask[t] = static_cast<uint8_t>((w >> (t * 4)) & 0xfu);

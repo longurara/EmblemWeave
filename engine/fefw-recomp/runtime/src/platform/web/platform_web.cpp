@@ -660,7 +660,17 @@ namespace {
 void* thread_trampoline(void* p) {
     auto* t = static_cast<Thread*>(p);
     t->id = ensure_thread_id();
-    t->fn(t->arg);
+    try {
+        t->fn(t->arg);
+    } catch (const std::exception& e) {
+        std::fprintf(stderr, "[thread] uncaught C++ exception in worker thread: %s\n", e.what());
+        std::fflush(stderr);
+        std::abort();
+    } catch (...) {
+        std::fprintf(stderr, "[thread] uncaught non-standard C++ exception in worker thread\n");
+        std::fflush(stderr);
+        std::abort();
+    }
     return nullptr;
 }
 

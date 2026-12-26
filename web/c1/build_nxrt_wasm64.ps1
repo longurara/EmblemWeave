@@ -18,7 +18,7 @@ Set-Location $Repo
 $venvScripts = Join-Path $Repo "work\web-c0\venv\Scripts"
 $extraPath = if (Test-Path (Join-Path $venvScripts "cmake.exe")) { "$venvScripts;" } else { "" }
 $cmd = @"
-set PATH=${extraPath}%PATH% && call "$Emsdk\emsdk_env.bat" >nul 2>&1 && emcmake cmake -S engine/fefw-recomp/runtime -B $BuildDir -G Ninja -DCMAKE_BUILD_TYPE=Release -DNXRT_PLATFORM_ONLY=OFF -DNXRT_BUILD_GFX=OFF -DNXRT_BUILD_TESTS=OFF -DNXRT_PCH=OFF -DNXRT_DAV1D=OFF -DNXRT_LIBVPX=OFF "-DCMAKE_C_FLAGS=-sMEMORY64=1 -pthread -DNX_GUEST_PAGED" "-DCMAKE_CXX_FLAGS=-sMEMORY64=1 -pthread -DNX_GUEST_PAGED" && cmake --build $BuildDir --target nxrt -j $Jobs
+set PATH=${extraPath}%PATH% && call "$Emsdk\emsdk_env.bat" >nul 2>&1 && emcmake cmake -S engine/fefw-recomp/runtime -B $BuildDir -G Ninja -DCMAKE_BUILD_TYPE=Release -DNXRT_PLATFORM_ONLY=OFF -DNXRT_BUILD_GFX=OFF -DNXRT_BUILD_TESTS=OFF -DNXRT_PCH=OFF -DNXRT_DAV1D=OFF -DNXRT_LIBVPX=OFF "-DCMAKE_C_FLAGS=-sMEMORY64=1 -pthread -DNX_GUEST_PAGED -fwasm-exceptions" "-DCMAKE_CXX_FLAGS=-sMEMORY64=1 -pthread -DNX_GUEST_PAGED -fwasm-exceptions" && cmake --build $BuildDir --target nxrt -j $Jobs
 "@
 cmd /c $cmd
 if ($LASTEXITCODE -ne 0) { throw "nxrt wasm64 build failed" }

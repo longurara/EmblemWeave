@@ -41,6 +41,7 @@ int nvnVertexStreamStateGetDivisor(const NVNvertexStreamState* s) { return stati
 }  // namespace
 
 VertexAttribInfo decode(const NVNvertexAttribState* s) {
+    s = static_cast<const NVNvertexAttribState*>(nvn_host_ptr(s));
     const uint32_t w = rd32(s);
     VertexAttribInfo i;
     i.format = static_cast<int>(w & 0xffu);
@@ -50,6 +51,7 @@ VertexAttribInfo decode(const NVNvertexAttribState* s) {
 }
 
 VertexStreamInfo decode(const NVNvertexStreamState* s) {
+    s = static_cast<const NVNvertexStreamState*>(nvn_host_ptr(s));
     VertexStreamInfo i;
     i.stride = static_cast<ptrdiff_t>(rd32(s));
     i.divisor = static_cast<int>(rd32(reinterpret_cast<const uint8_t*>(s) + 4));

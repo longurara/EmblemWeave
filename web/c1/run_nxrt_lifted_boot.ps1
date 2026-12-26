@@ -50,16 +50,20 @@ foreach ($k in $objDirs) {
     Write-Host ("  {0}: {1} objects" -f $k, $list.Count)
     $objs += $list
 }
+$nvnObjs = @(Get-ChildItem -Path (Join-Path $work "nvn-web-obj") -Filter *.o -ErrorAction SilentlyContinue | Sort-Object Name | ForEach-Object { $_.FullName })
+if ($nvnObjs.Count -eq 0) { throw "no NVN web objects in $work\nvn-web-obj; run web/c1/compile_nvn_web.py first" }
+Write-Host ("  nvn-web-obj: {0} objects" -f $nvnObjs.Count)
+$objs += $nvnObjs
 Write-Host "== linking lifted boot smoke + six lifted modules ($($objs.Count) objects, wasm64, NX_GUEST_PAGED) =="
 $rsp = Join-Path $work "lifted_objs.rsp"
 ($objs | ForEach-Object { $_.Replace('\', '/') }) | Set-Content -Path $rsp -Encoding ascii
 
-$flags = "-std=c++20 -O1 -fexceptions -DNX_GUEST_PAGED --no-wasm-opt --profiling-funcs -sMEMORY64=1 -sALLOW_MEMORY_GROWTH=1 -sINITIAL_MEMORY=134217728 -sMAXIMUM_MEMORY=4294967296 " +
+$flags = "-std=c++20 -O1 -fwasm-exceptions -DNX_GUEST_PAGED --no-wasm-opt --profiling-funcs -sMEMORY64=1 -sALLOW_MEMORY_GROWTH=1 -sINITIAL_MEMORY=134217728 -sMAXIMUM_MEMORY=4294967296 -sSTACK_SIZE=2097152 -sDEFAULT_PTHREAD_STACK_SIZE=2097152 " +
          "-pthread -sPROXY_TO_PTHREAD=1 -sENVIRONMENT=web -sEXIT_RUNTIME=1 " +
          "-I engine/fefw-recomp/runtime/include -I engine/fefw-recomp/runtime/src/gfx -I engine/fefw-recomp/recomp/include -I work/web-c1 " +
          "-I $workRel/cmake-runtime64/_deps/zstd-src/lib --preload-file work/web-c0/exefs@/exefs --preload-file work/web-c1/romfs_manifest.bin@/romfs_manifest.bin"
 $libs = "$workRel/cmake-runtime64/libnxrt.a $workRel/cmake-runtime64/libnxrt_zstd.a $workRel/cmake-runtime64/_deps/sdl3-build/libSDL3.a"
-$srcs = "web/c1/nxrt_lifted_boot.cpp engine/fefw-recomp/runtime/games/fefw/fefw_hle.cpp engine/fefw-recomp/runtime/games/fefw/fefw_core.cpp engine/fefw-recomp/runtime/games/fefw/fefw_data.cpp engine/fefw-recomp/runtime/src/gfx/nvn/nvn_loader.cpp"
+$srcs = "web/c1/nxrt_lifted_boot.cpp engine/fefw-recomp/runtime/games/fefw/fefw_hle.cpp engine/fefw-recomp/runtime/games/fefw/fefw_core.cpp engine/fefw-recomp/runtime/games/fefw/fefw_data.cpp"
 $cmd = "call `"$Emsdk\emsdk_env.bat`" >nul 2>&1 && em++ $flags $srcs @`"$rsp`" $libs -o $workRel/nxrt_lifted_boot.html 2>&1"
 $t0 = Get-Date
 cmd /c $cmd | ForEach-Object { Write-Host $_ }

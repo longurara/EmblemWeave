@@ -15,9 +15,12 @@
 #include <atomic>
 #include <cstdint>
 #include <cstdio>
+#include <exception>
+#include <cstdlib>
 #include <string>
 
 void nxrt_register_game_fefw_core();
+namespace nxrt::nvn { void register_all_impls(); }
 
 extern "C" {
 extern const NxModule nxmod_main, nxmod_sdk, nxmod_subsdk0, nxmod_subsdk1, nxmod_subsdk2, nxmod_rtld;
@@ -37,6 +40,15 @@ void log_to_output(nxrt::LogLevel, const char* line, void*) {
 int main() {
     std::printf("nxrt lifted boot: start\n");
     std::fflush(stdout);
+    std::set_terminate([] {
+        std::printf("[terminate] C++ terminate called; current exception: ");
+        try {
+            if (auto e = std::current_exception()) std::rethrow_exception(e);
+        } catch (const std::exception& ex) { std::printf("%s\n", ex.what()); }
+        catch (...) { std::printf("unknown\n"); }
+        std::fflush(stdout);
+        std::abort();
+    });
     nxrt::log_set_sink(log_to_output, nullptr);   // mirror runtime logs into the page output for boot diagnostics
     nxrt_register_game_fefw_core();               // title facts + save guard from games/fefw
 
@@ -59,8 +71,9 @@ int main() {
         return 1;
     }
     nxrt::config_set("process", "program_id", "0x04007EF01F8AE000");
-    nxrt::log_set_level(nxrt::LogLevel::Trace);   // boot diagnostics: svc/service/ipc trace lines
+    nxrt::log_set_level(nxrt::LogLevel::Info);    // set Debug/Trace here when diagnosing a boot failure
     nxrt::nvn::install();                          // NVN entry-point stubs; nvnBootstrapLoader is overridden below
+    nxrt::nvn::register_all_impls();               // NVN front-end implementations (stub GPU backend on wasm for now)
 
     struct Spec {
         const char* name;
@@ -144,7 +157,17 @@ int main() {
     std::printf("pre-rtld g[0x7102169fa8]=0x%llx\n", (unsigned long long)nxrt::guest::load<uint64_t>(0x7102169fa8ull));
     std::printf("entering lifted rtld at 0x7700000000 (x1=0x%x, sp=0x%llx)\n", h, (unsigned long long)ctx->x[31]);
     std::fflush(stdout);
-    nxrt::dispatch_call(ctx, 0x7700000000ULL);
+    try {
+        nxrt::dispatch_call(ctx, 0x7700000000ULL);
+    } catch (const std::exception& e) {
+        std::printf("[boot] C++ exception escaped guest dispatch: %s\n", e.what());
+        std::fflush(stdout);
+        throw;
+    } catch (...) {
+        std::printf("[boot] unknown C++ exception escaped guest dispatch\n");
+        std::fflush(stdout);
+        throw;
+    }
     std::printf("rtld returned: x0=0x%llx\n", (unsigned long long)ctx->x[0]);
     std::printf("summary:\n%s\n", nxrt::summary().c_str());
     nxrt::kernel::main_thread_release();
