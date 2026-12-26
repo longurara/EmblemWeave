@@ -1,8 +1,9 @@
 # Chrome-native port plan (WebAssembly + WebGPU)
 
-Status: **planning + C0 spike in progress** (branch `web/chrome-wasm`). This page records the agreed
-architecture for running *Fire Emblem: Fortune's Weave* inside desktop Chrome, with the game's own
-lifted code executing in the page rather than a video stream from a native process.
+Status: **C0 spike complete; C1 platform backend slice in progress** (branch `web/chrome-wasm`). This page records the
+agreed architecture for running *Fire Emblem: Fortune's Weave* inside desktop Chrome, with the game's own
+lifted code executing in the page rather than a video stream from a native process. See
+[`web/c0/README.md`](../web/c0/README.md) and [`web/c1/README.md`](../web/c1/README.md) for evidence.
 
 ## 1. Agreed workflow
 
@@ -49,8 +50,9 @@ See [`web/c0/README.md`](../web/c0/README.md) for commands and raw output. Summa
   arena; rtld kept at its original base `0x7700000000` for the test).
 - `prepare_exefs.py` unpacks the ZBIC `main` (35,345,176 bytes, build ID `DB93B012…`); full `main`
   lift: **90,551 functions, 6,710,769 instructions, 0 untranslated**, 153 shards, 189.4 s wall, 398.6 MB
-  C++ (sample wasm `-O2` shards compile in 14–16.5 s, ~0.85 MB objects each; full compile/link probe
-  pending).
+  C++ (422.3 MB including tables/caches). Compile probe: 154 TUs, **385.8 s** on 6 workers, 0 failures,
+  122.6 MB objects. Standalone link: **142.5 s → 106.01 MB `.wasm`** for `main` code alone (no runtime,
+  `--no-gc-sections`).
 - Chrome 159 headless exposes WebGPU on this PC (Intel Xe LPG): `requestDevice=OK`, 24 features
   including subgroups, subgroup-size-control, timestamp-query, depth-clip-control,
   dual-source-blending, texture-compression-bc, maxImmediateSize=64; limits captured in
@@ -88,14 +90,32 @@ The choice must be locked with a runtime-wide accessor audit before C1; G1 remai
 audit, `.rodata`/`.data` mapping through the chosen model, and the real committed guest-memory
 ceiling.
 
+## 2b. C1 progress: `platform/web` host services (2026-12-26)
+
+- `engine/fefw-recomp/runtime/src/platform/web/platform_web.cpp` implements the host-service half of
+  `nxrt/platform.h` with Emscripten pthreads, clock_gettime/nanosleep, Emscripten VFS POSIX file
+  calls, a software page table for reserve/commit/protect, in-page named mutexes, a BigInt-safe
+  `crypto.getRandomValues` bridge and browser hardware/memory queries.
+- `runtime/CMakeLists.txt` selects `src/platform/web` when `EMSCRIPTEN` and adds the required
+  pthread/PROXY_TO_PTHREAD/EXIT_RUNTIME flags. Verified: Emscripten CMake configure + Ninja build of
+  `nxrt_platform_tests` succeeds (`work/web-c1/cmake-platform`).
+- `web/c1/run_platform_selftest.ps1` compiles the upstream `platform_selftest.cpp` for wasm32 and
+  wasm64 and runs it in Chrome 159: **0 failure(s) on both** (memory reserve/protect round trip,
+  sleep timing, pthread condition variable handoff, VFS files including positioned I/O/truncate/
+  rename, named mutex, random bytes, topology/snapshot).
+- Still stubbed/next: `reserve_fixed` and `Section` views (`heap_create`/`heap_alias`/`MapMemory`)
+  return failure until the guest-memory subsystem is ported; the full `nxrt` target still excludes
+  Windows/POSIX-only sources and needs its wasm build adapted; VFS is MEMFS only until the
+  OPFS/agent bridge; named mutex and `open_url` are page/thread-scoped placeholders; runtime HLE
+  direct guest-pointer casts still need the accessor audit/conversion.
+
 ## 3. Workstreams
 
-### 3.1 Platform + runtime (C1)
-- Add `engine/fefw-recomp/runtime/src/platform/web/` behind `nxrt/platform.h` (146 API entries):
-  Emscripten pthreads, clocks, virtual FS, logging/traps, no Win32/POSIX process/memory APIs.
-- Replace `src/platform/win32|posix`-only assumptions, Windows-only diagnostics/media, XAudio2 with
-  web equivalents or explicit "unavailable" reporting (the Linux port is the template for keeping a
-  platform boundary without `#ifdef` call-site sprawl).
+### 3.1 Platform + runtime (C1, in progress)
+- `src/platform/web/platform_web.cpp` exists and passes `platform_selftest` in Chrome (wasm32 and
+  wasm64); CMake selects it for `EMSCRIPTEN` (see section 2b and `web/c1/README.md`).
+- Still to do: replace stub `reserve_fixed`/`Section` with the guest memory subsystem (translated
+  arena / copy-on-alias), adapt the full `nxrt` CMake/source lists for wasm, and bridge the VFS.
 - Guest memory subsystem and loader adapted to the chosen model; module images loaded from agent.
 - C++ runtime built with Emscripten (`-pthread`, exceptions policy to decide; generated guest code
   already builds with `-fno-exceptions -fno-rtti`).
@@ -141,7 +161,7 @@ ceiling.
 | Phase | Deliverable | Exit gate |
 |---|---|---|
 | **C0** (in progress) | Spike scripts, capability matrix, adapter/memory probes, memory-model decision | G1 memory model proved on real module data + allocator; G2 shader corpus mostly translates; G3 wasm size/load acceptable; G4 Chrome adapter supports the required subset |
-| **C1** | `platform/web`, wasm nxrt, loader reaching runtime logs in Chrome | Init/log path reaches first GPU/service call in Chrome; unit tests for platform/memory |
+| **C1** (in progress) | `platform/web`, wasm nxrt, loader reaching runtime logs in Chrome | Platform host-services selftest passes in Chrome wasm32/wasm64; remaining: guest memory subsystem, full nxrt wasm build, loader/HLE reaching first GPU/service call |
 | **C2** | WebGPU renderer + shader path + audio/video/input | Title screen rendered with audio in Chrome on reference PC |
 | **C3** | Gameplay fixes + optimization + FS/save round-trip | Opening cutscenes, character creator, tutorial battle playable at ≥30 fps 1080p; saves load/write |
 | **C4** | One-click Build-for-Web, PWA shell, CI, diagnostics, docs/GPL/legal | Clean PC builds from dump and plays in Chrome; documented feature limits |
