@@ -103,6 +103,13 @@ ceiling.
   wasm64 and runs it in Chrome 159: **0 failure(s) on both** (memory reserve/protect round trip,
   sleep timing, pthread condition variable handoff, VFS files including positioned I/O/truncate/
   rename, named mutex, random bytes, topology/snapshot).
+- Guest-image `.data`/placement proof: `web/c1/run_guest_data_test.ps1` maps a relocated rtld image
+  (65,544 bytes, base `0x7700000000`, 8 relocations applied) into the translated arena and runs lifted
+  `rtld+0x1c64` in Chrome wasm32 and wasm64; guest data word at `0x7700010000` changes `0 → 1` with no
+  traps (`GUEST DATA TEST: PASS`).
+- Runtime cast audit: `web/c1/audit_guest_ptr_casts.py` reports 106 candidate files / 514 candidate
+  direct-cast lines (rough, includes host-pointer false positives) in
+  `web/c1/RUNTIME_ACCESSOR_AUDIT.md` for the accessor conversion.
 - Still stubbed/next: `reserve_fixed` and `Section` views (`heap_create`/`heap_alias`/`MapMemory`)
   return failure until the guest-memory subsystem is ported; the full `nxrt` target still excludes
   Windows/POSIX-only sources and needs its wasm build adapted; VFS is MEMFS only until the
