@@ -253,8 +253,9 @@ links `web/c1/nxrt_lifted_boot.cpp` with `libnxrt.a`, all six wasm64 `NX_GUEST_P
 
 - **Lifted `rtld` boot works**: rtld relocates the modules, `nn::oe::Initialize`, `nn::fs::MountRom`,
   `nn::vi`, `nn::am`, `nn::hid`, `nn::audio`/`audren` and the game's `nnMain` all execute guest code
-  in Chrome; 31+ guest threads run, the main loop runs (the probe reaches its 180 s timeout cleanly
-  with no errors) and the SDL/WebAudio sink plays 48 kHz stereo audio.
+  in Chrome; 31+ guest threads run, the main loop records command buffers/draws, and the SDL/WebAudio
+  sink plays 48 kHz stereo audio. The smoke's 20 s deadline thread prints the runtime summary and ends
+  with `NXRT PROCESS EXIT code=124` (a 180 s run also stayed clean); set `[boot] max_seconds` to change it.
 - **RomFS web bridge** (`web/c1/make_romfs_manifest.py` + `web/c0/serve.py /__romfs/` + `fs_romfs.cpp`
   web layout + `fs_volume.cpp` image-backed `Volume` + `platform_web.cpp` sync-XHR Range reads):
   the 19.2 MiB manifest of the user's 252,686-file / 27 GiB local dump is preloaded; RomFS metadata is

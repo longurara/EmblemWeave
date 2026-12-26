@@ -178,8 +178,9 @@ ceiling.
 
 - `web/c1/run_nxrt_lifted_boot.ps1` + `nxrt_lifted_boot.cpp` load/register/link all six wasm64 lifted
   NSOs (149,636 functions) and enter lifted `rtld`; modules init (`nn::oe`, `nn::fs`, `nn::vi`, `am`,
-  `hid`, `audren`) run and the game reaches its main loop (verified 180 s in headless Chrome 159: no
-  traps, 31+ guest threads, audio sink at 48 kHz stereo).
+  `hid`, `audren`) run and the game reaches its main loop (verified in headless Chrome 159: no traps,
+  31+ guest threads, command buffers recorded each frame, audio sink at 48 kHz stereo; the boot smoke
+  ends through a 20 s diagnostic deadline with `NXRT PROCESS EXIT code=124`, and a 180 s run stayed clean).
 - **RomFS**: `web/c1/make_romfs_manifest.py` lists the user's local dump into a compact manifest;
   `fs_romfs.cpp` builds the same RomFS tables in browser memory, `fs_volume.cpp` serves the read-only
   IFileSystem from the image, and `platform_web.cpp` fetches file bytes on demand from the local agent
