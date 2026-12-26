@@ -140,12 +140,14 @@ ceiling.
   accessors, runs `module_link_all` (10 relocs, 8 relative, 0 unhandled), verifies the rtld DT_RELR restore path
   (`slot[0x4198]=0x10048`) and the host relocation write path (`slot[0x4198]=0x7700010048` with `rtld-probe`), unloads
   and shuts down → `NXRT LOADER SMOKE: PASS`.
-- Runtime init smoke: `web/c1/run_nxrt_runtime_smoke.ps1` links `libnxrt.a` + zstd + SDL3 static libs and runs
-  `nxrt::init` with `services=true` (service registration + 5 HLE thunks), invokes **SVC QueryMemory (0x06)** via
-  `svc_dispatch` on a committed guest stack page (`rc=0`, guest `MemoryInfo` written through the converted
-  `svc_memory.cpp` accessor path; summary `svc: 1 calls ... QueryMemory x1`), loads/links `rtld` NSO on the paged
-  backend, prints the runtime summary and calls `nxrt::shutdown()` → `NXRT RUNTIME SMOKE: PASS`. `platform_web`
-  supplies a no-op `pthread_setname_np` for the log thread.
+- Runtime init smoke: `web/c1/run_nxrt_runtime_smoke.ps1` links `libnxrt.a` + zstd + SDL3 static libs. It registers a
+  Switch 2 game Info, runs `nxrt::init` with `services=true` (service registration + **30 HLE thunks**), invokes
+  **SVC QueryMemory (0x06)** via `svc_dispatch` on a committed guest stack page (`rc=0`, guest `MemoryInfo` written
+  through the converted `svc_memory.cpp` accessor path), calls three real `core/switch2.cpp` HLE handlers with guest
+  buffers (`nv::GetGraphicsMemoryInfo` → zeroed=1, `vi::QueryDisplayBufferMaxResolution` → value=3 rc=0,
+  `vi::OpenDefaultDisplay` → non-null ptr rc=0), loads/links `rtld` NSO on the paged backend, prints the runtime summary
+  and calls `nxrt::shutdown()` → `NXRT RUNTIME SMOKE: PASS`. `platform_web` supplies a no-op `pthread_setname_np` for
+  the log thread.
 - Service buffer conversion: `services.h` `buf_write`/`buf_read` use `nxrt::guest::write/read` and
   `buf_ptr`/`buf_mut` use `nxrt::guest::host`; `services/misc.cpp`, `services/fs.cpp`, `core/switch2.cpp` guest
   buffer operations were converted (audit snapshot now 103 candidate files / 469 lines).
@@ -206,7 +208,7 @@ ceiling.
 | Phase | Deliverable | Exit gate |
 |---|---|---|
 | **C0** (in progress) | Spike scripts, capability matrix, adapter/memory probes, memory-model decision | G1 memory model proved on real module data + allocator; G2 shader corpus mostly translates; G3 wasm size/load acceptable; G4 Chrome adapter supports the required subset |
-| **C1** (in progress) | `platform/web`, wasm nxrt, loader reaching runtime logs in Chrome | Platform selftest; paged memory; `nxrt::mem` smoke; rtld NSO loader/link smoke; `nxrt::init(services=true)` + rtld load/link runtime smoke all pass in Chrome. Remaining: other NSO modules + guest HLE/service invocation, remaining direct-cast conversion, GPU/audio/video/FS backends |
+| **C1** (in progress) | `platform/web`, wasm nxrt, loader reaching runtime logs in Chrome | Platform selftest; paged memory; `nxrt::mem` smoke; rtld NSO loader/link smoke; `nxrt::init(services=true)` (30 HLE thunks) + QueryMemory SVC + 3 real Switch 2 HLE handlers + rtld load/link runtime smoke all pass in Chrome. Remaining: main/sdk/subsdk modules + more guest HLE/service calls, remaining direct-cast conversion, GPU/audio/video/FS backends |
 | **C2** | WebGPU renderer + shader path + audio/video/input | Title screen rendered with audio in Chrome on reference PC |
 | **C3** | Gameplay fixes + optimization + FS/save round-trip | Opening cutscenes, character creator, tutorial battle playable at ≥30 fps 1080p; saves load/write |
 | **C4** | One-click Build-for-Web, PWA shell, CI, diagnostics, docs/GPL/legal | Clean PC builds from dump and plays in Chrome; documented feature limits |

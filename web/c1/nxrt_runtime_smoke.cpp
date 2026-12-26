@@ -1,5 +1,7 @@
 // C1 executable runtime boot smoke: init the real nxrt runtime skeleton (services + HLE thunks registered) and
 // load/link the raw rtld NSO on the wasm64 paged guest memory backend, all in Chrome.
+#include <nxrt/dispatch.h>
+#include <nxrt/game.h>
 #include <nxrt/guest_memory.h>
 #include <nxrt/module.h>
 #include <nxrt/platform.h>
@@ -29,6 +31,15 @@ static_assert(sizeof(MemoryInfo) == 0x28);
 int main() {
     std::printf("nxrt runtime smoke: start\n");
     std::fflush(stdout);
+    nxrt::game::Info game_info;
+    game_info.id = "fefw";
+    game_info.title = "Fire Emblem: Fortune's Weave";
+    game_info.program_id = 0x04007EF01F8AE000ULL;
+    game_info.platform = nxrt::game::Platform::Switch2;
+    game_info.nvn_api_minor = 40;
+    game_info.vi_hdr_status_sdr = true;
+    nxrt::game::set_current(&game_info);
+
     nxrt::InitOptions opt;
     opt.ini_path = "/tmp/nxrt-web.ini";     // missing file is fine
     opt.log_path = "/tmp/nxrt-web.log";
@@ -42,6 +53,7 @@ int main() {
     std::printf("runtime::init=%d initialised=%d abi=%s\n", ok ? 1 : 0, nxrt::initialised() ? 1 : 0, nxrt::abi_source());
     bool loader_ok = false;
     bool svc_ok = false;
+    bool hle_ok = false;
     if (ok) {
         // Invoke the real QueryMemory SVC (0x06) via svc_dispatch on a guest buffer mapped in the reserved stack region.
         const uint64_t out_addr = 0x7C00001000ULL;
@@ -62,6 +74,45 @@ int main() {
             std::printf("svc QueryMemory: guest stack page commit failed\n");
         }
 
+        // Invoke real Switch 2 HLE handlers (core/switch2.cpp, converted to nxrt::guest::*) with guest buffers.
+        const uint64_t hle_buf = 0x7C00002000ULL;
+        if (nxrt::platform::commit(reinterpret_cast<void*>(static_cast<uintptr_t>(hle_buf)), 0x1000)) {
+            hle_ok = true;
+            nxrt::guest::fill(hle_buf, 0xAA, 0x80);
+            if (const nxrt::HleFn fn = nxrt::hle_lookup("_ZN2nv21GetGraphicsMemoryInfoEPNS_10MemoryInfoE")) {
+                Ctx hc{};
+                hc.x[0] = hle_buf;
+                fn(&hc);
+                uint8_t tmp[0x40];
+                nxrt::guest::read(hle_buf, tmp, sizeof tmp);
+                bool zero = true;
+                for (uint8_t b : tmp) zero = zero && b == 0;
+                std::printf("hle nv::GetGraphicsMemoryInfo: zeroed=%d\n", zero ? 1 : 0);
+                hle_ok = hle_ok && zero;
+            } else { std::printf("hle nv::GetGraphicsMemoryInfo missing\n"); hle_ok = false; }
+            nxrt::guest::fill(hle_buf, 0xAA, 8);
+            if (const nxrt::HleFn fn = nxrt::hle_lookup("_ZN2nn2vi31QueryDisplayBufferMaxResolutionEPNS0_19BufferMaxResolutionEPKNS0_7DisplayE")) {
+                Ctx hc{};
+                hc.x[0] = hle_buf;
+                fn(&hc);
+                const uint32_t v = nxrt::guest::load<uint32_t>(hle_buf);
+                const bool good = static_cast<uint32_t>(hc.x[0]) == 0 && v <= 3;
+                std::printf("hle vi::QueryDisplayBufferMaxResolution: value=%u rc=0x%x\n", v, static_cast<uint32_t>(hc.x[0]));
+                hle_ok = hle_ok && good;
+            } else { std::printf("hle vi::QueryDisplayBufferMaxResolution missing\n"); hle_ok = false; }
+            nxrt::guest::fill(hle_buf, 0xAA, 8);
+            if (const nxrt::HleFn fn = nxrt::hle_lookup("_ZN2nn2vi18OpenDefaultDisplayEPPNS0_7DisplayE")) {
+                Ctx hc{};
+                hc.x[0] = hle_buf;
+                fn(&hc);
+                const uint64_t ptr = nxrt::guest::load<uint64_t>(hle_buf);
+                const bool good = static_cast<uint32_t>(hc.x[0]) == 0 && ptr != 0;
+                std::printf("hle vi::OpenDefaultDisplay: ptr=0x%llx rc=0x%x\n", (unsigned long long)ptr, static_cast<uint32_t>(hc.x[0]));
+                hle_ok = hle_ok && good;
+            } else { std::printf("hle vi::OpenDefaultDisplay missing\n"); hle_ok = false; }
+        } else {
+            std::printf("hle guest buffer page commit failed\n");
+        }
         nxrt::LoadOptions lo;
         lo.name = "rtld";
         lo.base = 0x7700000000ULL;
@@ -84,7 +135,7 @@ int main() {
         std::printf("summary:\n%s\n", s.c_str());
     }
     nxrt::shutdown();
-    const bool pass = ok && svc_ok && loader_ok;
+    const bool pass = ok && svc_ok && hle_ok && loader_ok;
     std::printf(pass ? "NXRT RUNTIME SMOKE: PASS\n" : "NXRT RUNTIME SMOKE: FAIL\n");
     std::printf("C1 NXRT RUNTIME DONE\n");
     std::fflush(stdout);

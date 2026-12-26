@@ -1,4 +1,4 @@
-﻿# C1 â€” WebAssembly platform backend (`nxrt::platform`)
+﻿# C1 — WebAssembly platform backend (`nxrt::platform`)
 
 Status: **first C1 slice implemented and verified in Chrome 159 (2026-12-26)**.
 
@@ -31,11 +31,11 @@ browser `hardwareConcurrency`/`deviceMemory` queries. The graphics-shell part of
 
 `powershell -NoProfile -ExecutionPolicy Bypass -File web\c1\run_platform_selftest.ps1`:
 
-- wasm32: **0 failure(s)** â€” all `platform_selftest` checks pass under Chrome with pthreads
+- wasm32: **0 failure(s)** — all `platform_selftest` checks pass under Chrome with pthreads
   (`crossOriginIsolated=true`), including reserve/commit/protect, sleep timing, condition-variable
   worker handoff, VFS files (`open`, positioned I/O, truncate, fsync, times, rename), named mutex,
   random bytes, and host snapshot/topology answers.
-- wasm64: **0 failure(s)** â€” same checks with memory64 pointers (BigInt-safe JS bridges fixed; see
+- wasm64: **0 failure(s)** — same checks with memory64 pointers (BigInt-safe JS bridges fixed; see
   `platform_web.cpp`).
 - CMake/Emscripten integration: `emcmake cmake -S engine/fefw-recomp/runtime -B work/web-c1/cmake-platform -G Ninja -DNXRT_PLATFORM_ONLY=ON -DNXRT_BUILD_LINUX_PROBE=OFF` configures with
   `src/platform/web`, and `cmake --build ... --target nxrt_platform_tests` compiles/links
@@ -65,7 +65,7 @@ browser `hardwareConcurrency`/`deviceMemory` queries. The graphics-shell part of
     guarded by `__SSE2__` + x86 and falls back to `std::nearbyint` on wasm/other targets (same
     semantics, no SSE2 intrinsics in Emscripten).
 - wasm32 compile is not the target: 32-bit pointers change native guest-facing struct layouts and trip
-  `static_assert`s in audren/mod_nxp (`SplitterDestinationVersion1`, `nxp.*` ABI sizes) â€” wasm64
+  `static_assert`s in audren/mod_nxp (`SplitterDestinationVersion1`, `nxp.*` ABI sizes) — wasm64
   matches the 64-bit pointer/ABI assumptions and builds cleanly.
 - This was the first **compile-level** milestone for `libnxrt.a`; the executable boot smoke and paged
   guest-memory backend below now link and run it in Chrome (memory subsystem only; GPU, audio, video
@@ -137,7 +137,7 @@ Evidence (Chrome 159 headless, wasm64; logs in `work/web-c1/`):
 `ctx.h` now has `nx_guest_read`/`nx_guest_write` which split multi-byte ranges at 64 KiB page-table chunk
 boundaries (fast path is one memcpy inside a chunk). `rd*/wr*`, `rdv/wrv`, `nx::ld/st`, `cxx_ldst.h`
 vectors, and the inline HLE `hle_memmove/hle_memset/hle_strlen/hle_memcmp/hle_strcmp` routines use them;
-aligned atomic accesses (â‰¤16 B, natural alignment) still map directly to one chunk. Native builds keep the
+aligned atomic accesses (≤16 B, natural alignment) still map directly to one chunk. Native builds keep the
 direct memcpy path. `powershell -ExecutionPolicy Bypass -File web\c1\run_chunk_boundary_test.ps1` (Chrome
 wasm64, `chunk_boundary.out`) passes all 20 checks: `rd64/wr64`/`rd32/wr32`/`rdv/wrv` split values, cxx
 ld/st + vector loads, `hle_memset` over two chunk boundaries with untouched ends, overlapping
@@ -164,30 +164,36 @@ The first link uses the name `rtld` (DT_RELR present â†’ host links and res
 guest's own rtld); the second uses `rtld-probe` (host relocation remains: base + 0x10048) to prove
 relocation writes through the guest page-table accessors. Both unload and shut down cleanly.
 
-### Runtime init smoke (services + HLE hooks + rtld load/link)
+### Runtime init smoke (services + real HLE handlers + rtld load/link)
 
 `powershell -ExecutionPolicy Bypass -File web\c1\run_nxrt_runtime_smoke.ps1` links
-`nxrt_runtime_smoke.cpp` with `libnxrt.a` + `libnxrt_zstd.a` + SDL3 static lib and runs `nxrt::init`
-with `services=true`, invokes SVC QueryMemory (0x06) through `svc_dispatch` on a committed guest
-stack page, loads/links `rtld`, then `nxrt::shutdown()`:
+`nxrt_runtime_smoke.cpp` with `libnxrt.a` + `libnxrt_zstd.a` + SDL3 static lib. It registers a Switch 2
+game Info (`game::set_current`), runs `nxrt::init` with `services=true` (30 HLE thunks registered),
+invokes SVC QueryMemory (0x06) through `svc_dispatch` on a committed guest page, calls three real
+`core/switch2.cpp` HLE handlers directly with guest buffers (`nv::GetGraphicsMemoryInfo`,
+`vi::QueryDisplayBufferMaxResolution`, `vi::OpenDefaultDisplay`), loads/links `rtld`, then
+`nxrt::shutdown()`:
 
 ```text
 runtime::init=1 initialised=1 abi=recomp/include/nxrecomp/ctx.h, ABI version 3
 svc QueryMemory: rc=0x0 base=0x0 size=0x8000000000 type=0 perm=0
+hle nv::GetGraphicsMemoryInfo: zeroed=1
+hle vi::QueryDisplayBufferMaxResolution: value=3 rc=0x0
+hle vi::OpenDefaultDisplay: ptr=0x99b40 rc=0x0
 rtld load: base=0x7700000000 size=0x20000 symbols=3 text[0]=0x14000003 link=1 linked=1 relocs=10 relative=8 unhandled=0 slot[0x4198]=0x10048
 summary:
 svc: 1 calls, 1 distinct, 0 unknown (most: QueryMemory x1)
 ...
-hle: 5 thunks, 0 logging stubs (0 called)
+hle: 30 thunks, 0 logging stubs (0 called)
 ...
 NXRT RUNTIME SMOKE: PASS
 ```
 
-`platform_web.cpp` now also supplies an Emscripten no-op `pthread_setname_np` needed by the log
-thread. This proves the runtime skeleton's init sequence, service registration/HLE hooks, a real SVC
-invocation via the converted `svc_memory.cpp` guest accessor path, and the loader can run together in
-Chrome on the paged wasm64 memory backend. Service/HLE handlers beyond QueryMemory have not been
-called yet.
+`platform_web.cpp` supplies an Emscripten no-op `pthread_setname_np` needed by the log thread. This
+proves the runtime skeleton's init sequence, service registration, 30 Switch 2 HLE hooks, real SVC
+and HLE handler invocations with guest memory, and the loader can run together in Chrome on the paged
+wasm64 memory backend. Service/HLE handlers beyond these three HLEs + QueryMemory have not been called
+yet.
 
 Runtime/service changes in this step: `services.h` `buf_write`/`buf_read` now use
 `nxrt::guest::write/read` (chunk-safe) and `buf_ptr`/`buf_mut` use `nxrt::guest::host`;
@@ -203,14 +209,14 @@ to `nxrt::guest::*` (audit now 103 files / 469 lines).
    files / 469 candidate lines in `RUNTIME_ACCESSOR_AUDIT.md`, including `gfx/nvn/nvn_cmdq.cpp`,
    `src/mem/memory.cpp`, `gfx/nvn/nvn_gpu_pool.cpp`, `services/hid.cpp`, media). They must use
    `nxrt::guest::host/read/write/load/store/copy/fill` (or suitable wrappers) before the HLE init path
-   can run end to end. Aligned atomics â‰¤16 B map directly; unaligned atomics are not supported (guest
+   can run end to end. Aligned atomics ≤16 B map directly; unaligned atomics are not supported (guest
    architecture alignment rules apply).
-2. **Full runtime boot**: `nxrt::init` (with services + 5 HLE hooks registered), memory smoke, and
-   rtld loader/link now all pass in Chrome. Still missing: loading main/sdk/subsdk modules and running
-   guest code/HLE service calls, `kernel/svc_memory.cpp` remaining callers, other runtime services
-   conversion to `nxrt::guest::*`, platform pieces for GPU/audio/video services, and the VFS bridge
-   (MEMFS now; OPFS/agent later). Link note: the runtime smoke links `libnxrt_zstd.a` and SDL3 static
-   libs produced by CMake; there is no web audio sink yet.
+2. **Full runtime boot**: `nxrt::init` (with services + 30 HLE hooks registered), QueryMemory SVC + 3
+   Switch 2 HLE handlers with guest buffers, memory smoke, and rtld loader/link all pass in Chrome.
+   Still missing: loading/running main/sdk/subsdk modules, IPC service sessions and remaining HLE
+   calls, conversion of remaining runtime services to `nxrt::guest::*`, platform pieces for
+   GPU/audio/video services, and the VFS bridge (MEMFS now; OPFS/agent later). Link note: the runtime
+   smoke links `libnxrt_zstd.a` and SDL3 static libs produced by CMake; there is no web audio sink yet.
 3. **Write-watch / page protection**: `write_watch_web.cpp` is inert and `protect`/`heap_decommit` state is
    bookkeeping only (WebAssembly cannot enforce page protections or deliver faults). Callers must not
    rely on write-fault tracking or no-access faults in the browser build.
