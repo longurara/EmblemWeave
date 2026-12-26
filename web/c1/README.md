@@ -9,6 +9,8 @@ Status: **first C1 slice implemented and verified in Chrome 159 (2026-12-26)**.
 | Emscripten platform backend for `nxrt/platform.h` host services | `engine/fefw-recomp/runtime/src/platform/web/platform_web.cpp` |
 | CMake selection: `EMSCRIPTEN` picks `src/platform/web`; Emscripten pthread flags added; Linux probe disabled | `engine/fefw-recomp/runtime/CMakeLists.txt` |
 | Reproducible build + headless Chrome run for wasm32 and wasm64 | `web/c1/run_platform_selftest.ps1` |
+| Guest-image `.data` mapping test (relocated rtld image in the translated arena, original base) | `web/c1/guest_data_test.cpp`, `web/c1/make_rtld_image.py`, `web/c1/run_guest_data_test.ps1` |
+| Runtime guest-pointer cast audit (rough triage list) | `web/c1/audit_guest_ptr_casts.py`, `web/c1/RUNTIME_ACCESSOR_AUDIT.md` |
 | Upstream platform contract test | `engine/fefw-recomp/runtime/tests/platform_selftest.cpp` |
 
 The backend implements the host-service half of `platform.h` with Emscripten pthreads,
@@ -30,8 +32,17 @@ browser `hardwareConcurrency`/`deviceMemory` queries. The graphics-shell part of
 - CMake/Emscripten integration: `emcmake cmake -S engine/fefw-recomp/runtime -B work/web-c1/cmake-platform -G Ninja -DNXRT_PLATFORM_ONLY=ON -DNXRT_BUILD_LINUX_PROBE=OFF` configures with
   `src/platform/web`, and `cmake --build ... --target nxrt_platform_tests` compiles/links
   `nxrt_platform_tests.js` + `.wasm` (verified with CMake 4.5.1, Ninja 1.13.2, Emscripten 7.0.5).
+- Guest-image mapping: `powershell -ExecutionPolicy Bypass -File web\c1\run_guest_data_test.ps1` builds a
+  relocated rtld image (`work/web-c1/rtld_image.inc`: 65,544 bytes, guest base `0x7700000000`, 8
+  relative relocations applied) and runs lifted `rtld+0x1c64` in Chrome wasm32 and wasm64. The function
+  writes absolute guest data address `0x7700010000` through `NX_GUEST_TRANSLATED`:
+  `rtld+0x1c64: data[0x10000] before=0 after=1 traps=0` → `GUEST DATA TEST: PASS` on both.
+- Runtime cast audit: `python web\c1\audit_guest_ptr_casts.py engine\fefw-recomp\runtime --out web\c1\RUNTIME_ACCESSOR_AUDIT.md`
+  currently finds **106 candidate files / 514 candidate lines** (includes host-pointer false positives);
+  see the report for the top files and manual triage categories.
 
-Logs: `work/web-c1/selftest.out`, `work/web-c1/selftest64.out`.
+Logs: `work/web-c1/selftest.out`, `work/web-c1/selftest64.out`, `work/web-c1/guest_data.out`,
+`work/web-c1/guest_data64.out`.
 
 ## Deliberate limits / next C1 work
 
