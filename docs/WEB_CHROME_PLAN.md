@@ -110,11 +110,17 @@ ceiling.
 - Runtime cast audit: `web/c1/audit_guest_ptr_casts.py` reports 106 candidate files / 514 candidate
   direct-cast lines (rough, includes host-pointer false positives) in
   `web/c1/RUNTIME_ACCESSOR_AUDIT.md` for the accessor conversion.
+- `nxrt` core compiles for wasm64: `web/c1/build_nxrt_wasm64.ps1` builds `libnxrt.a` (106 objects,
+  7.44 MB) in 332/332 Ninja steps, 0 failures, with `NXRT_BUILD_GFX=OFF`, tests off, dav1d/libvpx
+  off. Wasm32 is not viable as-is because guest-facing audren/mod_nxp struct layouts assume 64-bit
+  pointers (`static_assert` failures); wasm64 matches the native ABI and is the runtime target.
+  Portable fixes: `memory.cpp` Wine check now `_WIN32`-only; audren SSE2 round guarded with scalar
+  `std::nearbyint` fallback.
 - Still stubbed/next: `reserve_fixed` and `Section` views (`heap_create`/`heap_alias`/`MapMemory`)
-  return failure until the guest-memory subsystem is ported; the full `nxrt` target still excludes
-  Windows/POSIX-only sources and needs its wasm build adapted; VFS is MEMFS only until the
-  OPFS/agent bridge; named mutex and `open_url` are page/thread-scoped placeholders; runtime HLE
-  direct guest-pointer casts still need the accessor audit/conversion.
+  return failure until the guest-memory subsystem is ported and linked into a running runtime; VFS is
+  MEMFS only until the OPFS/agent bridge; named mutex and `open_url` are page/thread-scoped
+  placeholders; runtime HLE direct guest-pointer casts still need the accessor conversion; the gfx
+  shell (WebGPU) and audio/video/input backends remain C2 work.
 
 ## 3. Workstreams
 
@@ -168,7 +174,7 @@ ceiling.
 | Phase | Deliverable | Exit gate |
 |---|---|---|
 | **C0** (in progress) | Spike scripts, capability matrix, adapter/memory probes, memory-model decision | G1 memory model proved on real module data + allocator; G2 shader corpus mostly translates; G3 wasm size/load acceptable; G4 Chrome adapter supports the required subset |
-| **C1** (in progress) | `platform/web`, wasm nxrt, loader reaching runtime logs in Chrome | Platform host-services selftest passes in Chrome wasm32/wasm64; remaining: guest memory subsystem, full nxrt wasm build, loader/HLE reaching first GPU/service call |
+| **C1** (in progress) | `platform/web`, wasm nxrt, loader reaching runtime logs in Chrome | Platform host-services selftest passes in Chrome wasm32/wasm64; `nxrt` core compiles for wasm64 (`libnxrt.a`, 332/332 steps); remaining: guest memory backend/linking, HLE accessor conversion, loader/runtime reaching first GPU/service call |
 | **C2** | WebGPU renderer + shader path + audio/video/input | Title screen rendered with audio in Chrome on reference PC |
 | **C3** | Gameplay fixes + optimization + FS/save round-trip | Opening cutscenes, character creator, tutorial battle playable at ≥30 fps 1080p; saves load/write |
 | **C4** | One-click Build-for-Web, PWA shell, CI, diagnostics, docs/GPL/legal | Clean PC builds from dump and plays in Chrome; documented feature limits |

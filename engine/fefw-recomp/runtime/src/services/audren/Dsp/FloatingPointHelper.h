@@ -6,7 +6,14 @@
 #include <cmath>
 #include <cstdint>
 
+// The single-SSE2-conversion fast round is an x86 optimization; WebAssembly and other non-x86 targets use the scalar
+// std::nearbyint path (same result, without the intrinsic).
+#if defined(__SSE2__) && (defined(__x86_64__) || defined(_M_X64) || defined(_M_IX86))
+#define NXRT_AUDREN_SSE2_ROUND 1
 #include <emmintrin.h>
+#else
+#define NXRT_AUDREN_SSE2_ROUND 0
+#endif
 
 #include "../audren_common.h"
 #include "nxrt/config.h"
@@ -24,11 +31,16 @@ inline bool DspFastRound() {
 // std::nearbyint for a float, bit for bit: the conversion rounds in the current rounding mode (half to even by default), as nearbyint does.
 // A value of 2^23 or more (and infinity, NaN) is whole already and comes back unchanged; the sign is kept, so -0.3 gives -0.0.
 inline float RoundToEven(float a) {
+#if NXRT_AUDREN_SSE2_ROUND
     if (!DspFastRound()) return std::nearbyint(a);
     const __m128 x = _mm_set_ss(a);
     const __m128 sign = _mm_and_ps(x, _mm_set_ss(-0.0f));
     if (!(_mm_cvtss_f32(_mm_andnot_ps(_mm_set_ss(-0.0f), x)) < 8388608.0f)) return a;
     return _mm_cvtss_f32(_mm_or_ps(_mm_cvtepi32_ps(_mm_cvtps_epi32(x)), sign));
+#else
+    (void)DspFastRound();
+    return std::nearbyint(a);
+#endif
 }
 
 struct FloatingPointHelper {
