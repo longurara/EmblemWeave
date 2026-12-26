@@ -1,6 +1,6 @@
 # C1 — WebAssembly platform backend (`nxrt::platform`)
 
-Status: **lifted six-module boot runs the game's init and main loop in Chrome (audio active, NVN front end + stub GPU)** (2026-12-26). WebGPU rendering is the remaining major slice.
+Status: **lifted six-module boot runs the game's init and main loop in Chrome (audio active, NVN front end + WebGPU `be::gpu` backend presenting clear frames through `web/c2/presenter.js`)** (2026-12-26). Shader/draw pipeline is the remaining major slice.
 
 ## What exists
 
@@ -281,6 +281,7 @@ links `web/c1/nxrt_lifted_boot.cpp` with `libnxrt.a`, all six wasm64 `NX_GUEST_P
   (`-sSTACK_SIZE=2097152 -sDEFAULT_PTHREAD_STACK_SIZE=2097152`) because the 64 KiB default
   overflowed in deep `svcSendSyncRequest` frames.
 - **C2 foundation**: `web/c2/run_webgpu_probe.ps1` verifies C++ WebGPU (`--use-port=emdawnwebgpu`, wasm64) in the main pthread worker with the page canvas transferred as an `OffscreenCanvas` (`OFFSCREENCANVAS_SUPPORT=1`), clearing and presenting a verified pixel `[25,140,64,255]`; see `web/c2/README.md`.
+- **C2 backend + presenter**: `nvn_gpu_webgpu.cpp` replaces the stub; `run_nxrt_lifted_boot.ps1` now links `--use-port=emdawnwebgpu --pre-js web/c2/wg_pre.js --post-js web/c2/wg_post.js --shell-file web/c2/boot_shell.html` and copies `web/c2/presenter.js`. The backend replays recorded clears and sends present frames to the page presenter (BroadcastChannel) because the blocking wasm main worker cannot commit WebGPU canvas frames; `web/c2/verify_canvas.mjs` confirms an opaque presented canvas pixel `[0,0,0]` (game ClearColor) vs magenta CSS background. Details in `web/c2/README.md`.
 - **Still missing for playability**: a real WebGPU NVN backend (replay `CmdList` records, translate the
   game's Maxwell shaders/Maxwell-to-SPIR-V cache to WGSL, upload/de-tile textures, present to a
   canvas), a browser window/input layer, video decode (dav1d/libvpx are off; AV1 movies abort),

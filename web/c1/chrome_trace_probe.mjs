@@ -45,11 +45,17 @@ try {
   const events = [];
   let mainSession = null;
   let fatal = false;
-  const sendOn = (sessionId, method, params = {}) => new Promise((resolve) => {
+  const sendOn = (sessionId, method, params = {}, timeoutMs = 10000) => new Promise((resolve) => {
     const id = nextId++;
     const msg = { id, method, params };
     if (sessionId) msg.sessionId = sessionId;
-    pending.set(id, resolve);
+    const timer = setTimeout(() => {
+      if (pending.delete(id)) {
+        console.error(`cdp timeout after ${timeoutMs}ms: ${method}${sessionId ? ' session=' + sessionId : ''}`);
+        resolve({ timeout: true, error: { message: 'cdp timeout' } });
+      }
+    }, timeoutMs);
+    pending.set(id, (m) => { clearTimeout(timer); resolve(m); });
     ws.send(JSON.stringify(msg));
   });
   const send = (method, params = {}) => sendOn(mainSession, method, params);

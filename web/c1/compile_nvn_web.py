@@ -26,7 +26,7 @@ VK_HEADERS_URL = "https://github.com/KhronosGroup/Vulkan-Headers/archive/refs/ta
 NVN_SOURCES = [
     "api_blend_color", "api_builders", "api_cmd_state", "api_cmd_work", "api_cmdbuf", "api_depth_poly_ms",
     "api_device", "api_memory", "api_program", "api_sampler", "api_texture", "api_texture_builder", "api_vertex",
-    "nvn_loader", "nvn_abi", "nvn_objects", "nvn_gpu_stub", "nvn_format", "nvn_texture_layout", "nvn_shaders",
+    "nvn_loader", "nvn_abi", "nvn_objects", "nvn_gpu_webgpu", "nvn_format", "nvn_texture_layout", "nvn_shaders",
     "nvn_spirv_patch", "nvn_cmd_handles", "nvn_enums", "nvn_register", "nvn_texture_registry", "nvn_texdata",
     "nvn_texup", "nvn_tex_patch", "nvn_astc_alpha", "nvn_tex_edit", "nvn_tex_override", "nvn_a2b_off",
 ]
@@ -101,13 +101,16 @@ def main() -> int:
     ]
     srcs = [nvn / (n + ".cpp") for n in NVN_SOURCES]
     srcs += [repo / "web/c1/nvn_web_shim.cpp", repo / "engine/fefw-recomp/tools/tiling/src/tegra_tiling.cpp"]
+    stale = out / "nvn_gpu_stub.o"
+    if stale.exists():
+        stale.unlink()    # replaced by nvn_gpu_webgpu.o; run_nxrt_lifted_boot.ps1 links every .o in this folder
 
     def comp(src: pathlib.Path):
         o = out / (src.stem + ".o")
         if not force and o.exists() and o.stat().st_size > 0 and o.stat().st_mtime >= src.stat().st_mtime:
             return src.name, 0, "", True
         cmd = [emxx, "-std=c++20", "-O2", "-fwasm-exceptions", "-fno-rtti", "-fno-strict-aliasing",
-               "-ffp-contract=off", "-sMEMORY64=1", "-pthread", "-DNX_GUEST_PAGED"] + \
+               "-ffp-contract=off", "-sMEMORY64=1", "-pthread", "-DNX_GUEST_PAGED", "--use-port=emdawnwebgpu"] + \
               [f"-I{d}" for d in inc] + ["-c", str(src), "-o", str(o)]
         p = subprocess.run(cmd, capture_output=True, text=True, env=env)
         return src.name, p.returncode, (p.stdout + p.stderr)[-1500:], False
