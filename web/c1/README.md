@@ -165,11 +165,13 @@ relocation writes through the guest page-table accessors. Both unload and shut d
 
 ## Deliberate limits / next C1 work
 
-1. **Runtime HLE/services still mostly direct-cast**: `loader/module.cpp` is converted and verified;
-   other runtime files still cast guest addresses to pointers (106 candidate files / 514 candidate lines in
-   `RUNTIME_ACCESSOR_AUDIT.md`, including `gfx/nvn/nvn_gpu_pool.cpp`, `mem/memory.cpp`,
-   `kernel/svc_memory.cpp`, `services/hid.cpp`, `services/fs.cpp`, `services/misc.cpp`, media). They must
-   use `nxrt::guest::host/read/write/load/store` (or suitable wrappers) before the loader/HLE init path
+1. **Runtime HLE/services still mostly direct-cast**: `loader/module.cpp` and `kernel/svc_memory.cpp`
+   (`nxrt::guest::copy/write` for MapMemory/UnmapMemory/QueryMemory/shared/transfer-memory copies) are
+   converted and verified (loader smoke below); other runtime files still cast guest addresses to
+   pointers (106 candidate files / 498 candidate lines in `RUNTIME_ACCESSOR_AUDIT.md`, including
+   `gfx/nvn/nvn_cmdq.cpp`, `src/mem/memory.cpp`, `gfx/nvn/nvn_gpu_pool.cpp`, `services/hid.cpp`,
+   `services/fs.cpp`, `services/misc.cpp`, media). They must use
+   `nxrt::guest::host/read/write/load/store/copy/fill` (or suitable wrappers) before the HLE init path
    can run end to end. Aligned atomics ≤16 B map directly; unaligned atomics are not supported (guest
    architecture alignment rules apply).
 2. **Full runtime boot**: `libnxrt.a` builds for wasm64 and both the memory smoke and loader smoke run

@@ -8,6 +8,7 @@
 #pragma once
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <string>
 
 #include <nxrecomp/ctx.h>
@@ -28,6 +29,54 @@ inline T load(uint64_t addr) {
 
 template <typename T>
 inline void store(uint64_t addr, T v) { nx_guest_write(addr, &v, sizeof(T)); }
+
+// memmove semantics between two guest ranges (chunk-boundary safe under NX_GUEST_PAGED).
+inline void copy(uint64_t dst, uint64_t src, std::size_t bytes, uint8_t *scratch = nullptr, std::size_t scratch_bytes = 0) {
+    if (bytes == 0 || dst == src) return;
+#if defined(NX_GUEST_PAGED)
+    (void)scratch; (void)scratch_bytes;
+    uint8_t tmp[4096];
+    if (dst <= src || dst >= src + bytes) {
+        std::size_t done = 0;
+        while (done < bytes) {
+            const std::size_t left = bytes - done;
+            const std::size_t step = left < sizeof tmp ? left : sizeof tmp;
+            nx_guest_read(src + done, tmp, step);
+            nx_guest_write(dst + done, tmp, step);
+            done += step;
+        }
+    } else {
+        std::size_t done = bytes;
+        while (done > 0) {
+            const std::size_t step = done < sizeof tmp ? done : sizeof tmp;
+            done -= step;
+            nx_guest_read(src + done, tmp, step);
+            nx_guest_write(dst + done, tmp, step);
+        }
+    }
+#else
+    (void)scratch; (void)scratch_bytes;
+    std::memmove(host(dst), host(src), bytes);
+#endif
+}
+
+// Fill a guest range with one byte (chunk-boundary safe under NX_GUEST_PAGED).
+inline void fill(uint64_t dst, uint8_t value, std::size_t bytes) {
+    if (bytes == 0) return;
+#if defined(NX_GUEST_PAGED)
+    uint8_t tmp[4096];
+    std::memset(tmp, value, sizeof tmp);
+    std::size_t done = 0;
+    while (done < bytes) {
+        const std::size_t left = bytes - done;
+        const std::size_t step = left < sizeof tmp ? left : sizeof tmp;
+        nx_guest_write(dst + done, tmp, step);
+        done += step;
+    }
+#else
+    std::memset(host(dst), value, bytes);
+#endif
+}
 
 // Bounded NUL-terminated string read from guest memory.
 inline std::string cstr(uint64_t addr, std::size_t maxlen) {
