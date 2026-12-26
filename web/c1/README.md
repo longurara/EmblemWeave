@@ -280,6 +280,7 @@ links `web/c1/nxrt_lifted_boot.cpp` with `libnxrt.a`, all six wasm64 `NX_GUEST_P
   frames and is caught in `host_thread_main`; pthread stacks are raised to 2 MiB
   (`-sSTACK_SIZE=2097152 -sDEFAULT_PTHREAD_STACK_SIZE=2097152`) because the 64 KiB default
   overflowed in deep `svcSendSyncRequest` frames.
+- **C2 foundation**: `web/c2/run_webgpu_probe.ps1` verifies C++ WebGPU (`--use-port=emdawnwebgpu`, wasm64) in the main pthread worker with the page canvas transferred as an `OffscreenCanvas` (`OFFSCREENCANVAS_SUPPORT=1`), clearing and presenting a verified pixel `[25,140,64,255]`; see `web/c2/README.md`.
 - **Still missing for playability**: a real WebGPU NVN backend (replay `CmdList` records, translate the
   game's Maxwell shaders/Maxwell-to-SPIR-V cache to WGSL, upload/de-tile textures, present to a
   canvas), a browser window/input layer, video decode (dav1d/libvpx are off; AV1 movies abort),
