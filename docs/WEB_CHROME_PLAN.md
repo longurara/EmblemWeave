@@ -131,12 +131,18 @@ ceiling.
   `nx_guest_host` at `0x7800000000` (`[0]=0x5A`, `[0x1FFF0]=0xA5`), `is_mapped(committed)=1`,
   `is_mapped(above)=0`, `heap_decommit/heap_commit` and clean `mem::shutdown()` →
   `NXRT BOOT SMOKE: PASS`.
-- Still missing/next: chunk-boundary splitting for multi-byte guest accesses and HLE `mem*` helpers
-  (host chunks are separate 64 KiB allocations; aligned ≤16 B atomics are safe, larger copies must
-  split at chunk boundaries), runtime HLE/services accessor conversion (106 files / 514 candidate
-  lines in `RUNTIME_ACCESSOR_AUDIT.md`), the full runtime loader/HLE init path to first service/GPU
-  call, VFS bridge (MEMFS now; OPFS/agent later), named mutex and `open_url` placeholders, and the
-  C2 WebGPU/WGSL/audio/video/input backends.
+- Chunk-boundary-safe guest accessors: `ctx.h` gained `nx_guest_read`/`nx_guest_write` splitting at 64 KiB chunks;
+  `rd*/wr*`, `rdv/wrv`, `nx::ld/st`, cxx_ldst vectors and inline HLE memory/string routines use them.
+  `web/c1/run_chunk_boundary_test.ps1` passes 20/20 checks in Chrome wasm64 (`CHUNK BOUNDARY TEST: PASS`).
+- Runtime guest accessors + loader: `runtime/include/nxrt/guest_memory.h` wraps `nx_guest_host/read/write/load/store/cstr`;
+  wasm64 runtime builds with `-DNX_GUEST_PAGED`; `loader/module.cpp` was converted to these accessors. `web/c1/run_nxrt_loader_smoke.ps1`
+  loads the raw `rtld` NSO through `module_load_nso_memory`, maps text via guest accessors, runs `module_link_all`
+  (10 relocs, 8 relative, 0 unhandled), verifies the rtld DT_RELR restore path (`slot[0x4198]=0x10048`) and the host
+  relocation write path (`slot[0x4198]=0x7700010048` with `rtld-probe`), unloads and shuts down → `NXRT LOADER SMOKE: PASS`.
+- Still missing/next: convert remaining runtime HLE/services from direct casts to `nxrt::guest::*` (106 files / 514
+  candidate lines in `RUNTIME_ACCESSOR_AUDIT.md`), integrate the runtime init path (service registration, dispatch
+  table, module loading order) and GUI/audio/video/FS backends. WebAssembly page protections/write-watch are
+  unavailable: `write_watch_web` is inert and `heap_decommit` protection is bookkeeping only.
 
 ## 3. Workstreams
 
@@ -190,7 +196,7 @@ ceiling.
 | Phase | Deliverable | Exit gate |
 |---|---|---|
 | **C0** (in progress) | Spike scripts, capability matrix, adapter/memory probes, memory-model decision | G1 memory model proved on real module data + allocator; G2 shader corpus mostly translates; G3 wasm size/load acceptable; G4 Chrome adapter supports the required subset |
-| **C1** (in progress) | `platform/web`, wasm nxrt, loader reaching runtime logs in Chrome | Platform selftest passes Chrome wasm32/wasm64; `libnxrt.a` wasm64 builds; paged guest-memory backend + real `nxrt::mem` boot smoke pass in Chrome (mem::init/heap_create/commit/writes/decommit/shutdown). Remaining: chunk-boundary accessors, HLE accessor conversion, loader/runtime to first GPU/service call |
+| **C1** (in progress) | `platform/web`, wasm nxrt, loader reaching runtime logs in Chrome | Platform selftest passes Chrome wasm32/wasm64; `libnxrt.a` wasm64 builds; paged guest-memory backend + `nxrt::mem` boot smoke + real `rtld` NSO loader/link smoke pass in Chrome; chunk-boundary-safe accessors pass 20/20. Remaining: HLE/services accessor conversion, runtime init/dispatch/HLE integration to first GPU call |
 | **C2** | WebGPU renderer + shader path + audio/video/input | Title screen rendered with audio in Chrome on reference PC |
 | **C3** | Gameplay fixes + optimization + FS/save round-trip | Opening cutscenes, character creator, tutorial battle playable at ≥30 fps 1080p; saves load/write |
 | **C4** | One-click Build-for-Web, PWA shell, CI, diagnostics, docs/GPL/legal | Clean PC builds from dump and plays in Chrome; documented feature limits |
