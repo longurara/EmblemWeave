@@ -146,6 +146,12 @@ try {
     $servers += Start-StaticServer "web\c0" ($BasePort + 4) "gpu"
     $out = & node "web/c0/chrome_probe.mjs" "http://127.0.0.1:$($BasePort + 4)/gpu_probe.html" $Chrome 20000 "GPU PROBE DONE" 2>&1
     $out | ForEach-Object { Write-Host $_ }
+
+    Write-Host "== Chrome probe: WebGPU render-pass smoke =="
+    $servers += Start-StaticServer "web\c0" ($BasePort + 5) "webgpu-smoke"
+    $out = & node "web/c0/chrome_probe.mjs" "http://127.0.0.1:$($BasePort + 5)/webgpu_smoke.html" $Chrome 25000 "WEBGPU SMOKE:" 2>&1
+    $out | ForEach-Object { Write-Host $_ }
+    if (($out -join "`n") -notmatch "WEBGPU SMOKE: PASS") { throw "WebGPU smoke probe failed" }
 } finally {
     foreach ($s in $servers) {
         if ($s -and -not $s.HasExited) { Stop-Process -Id $s.Id -Force -ErrorAction SilentlyContinue }
