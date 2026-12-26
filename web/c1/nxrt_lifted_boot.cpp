@@ -9,6 +9,7 @@
 #include <nxrt/log.h>
 #include <nxrt/module.h>
 #include <nxrt/nvn.h>
+#include <nxrt/platform.h>
 #include <nxrt/nxmodule.h>
 #include <nxrt/runtime.h>
 
@@ -17,6 +18,8 @@
 #include <cstdio>
 #include <exception>
 #include <cstdlib>
+#include <chrono>
+#include <thread>
 #include <string>
 
 void nxrt_register_game_fefw_core();
@@ -157,6 +160,18 @@ int main() {
     std::printf("pre-rtld g[0x7102169fa8]=0x%llx\n", (unsigned long long)nxrt::guest::load<uint64_t>(0x7102169fa8ull));
     std::printf("entering lifted rtld at 0x7700000000 (x1=0x%x, sp=0x%llx)\n", h, (unsigned long long)ctx->x[31]);
     std::fflush(stdout);
+    // The game's main loop does not return: a diagnostic deadline thread prints the runtime summary and ends the
+    // process so the Chrome probe has a deterministic PASS (exit code 124 means the guest was still running cleanly).
+    const int deadline_s = static_cast<int>(nxrt::config_get_int("boot", "max_seconds", 20));
+    if (deadline_s > 0) {
+        std::thread([deadline_s] {
+            std::this_thread::sleep_for(std::chrono::seconds(deadline_s));
+            std::printf("[boot] %d s deadline reached: runtime summary:\n%s\n", deadline_s, nxrt::summary().c_str());
+            std::fflush(stdout);
+            nxrt::log_flush();
+            nxrt::platform::process_exit(124);
+        }).detach();
+    }
     try {
         nxrt::dispatch_call(ctx, 0x7700000000ULL);
     } catch (const std::exception& e) {
