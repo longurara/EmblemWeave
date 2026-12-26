@@ -43,43 +43,50 @@ See [`web/c0/README.md`](../web/c0/README.md) for commands and raw output. Summa
 - `rtld` lifted at low base `0x04000000`: 44 functions / 2,404 instructions / **0 untranslated**.
 - Lifted C++ compiles and links with Emscripten 7.0.5 as **wasm32 and wasm64**; both pass in Node and
   in headless Chrome 159 with pthreads (`crossOriginIsolated=true`).
+- Two generated-code memory models both pass in Node and Chrome (wasm32 + wasm64 + pthreads):
+  identity low-base pointers, and the opt-in `NX_GUEST_TRANSLATED` model in
+  `recomp/include/nxrecomp/ctx.h` (generated loads/stores go through `nx_guest_host()` into a guest
+  arena; rtld kept at its original base `0x7700000000` for the test).
+- `prepare_exefs.py` unpacks the ZBIC `main` (35,345,176 bytes, build ID `DB93B012…`); full `main`
+  lift: **90,551 functions, 6,710,769 instructions, 0 untranslated**, 153 shards, 189.4 s wall, 398.6 MB
+  C++ (sample wasm `-O2` shards compile in 14–16.5 s, ~0.85 MB objects each; full compile/link probe
+  pending).
 - Chrome 159 headless exposes WebGPU on this PC (Intel Xe LPG): `requestDevice=OK`, 24 features
   including subgroups, subgroup-size-control, timestamp-query, depth-clip-control,
   dual-source-blending, texture-compression-bc, maxImmediateSize=64; limits captured in
   `web/c0/gpu_probe.html` output (`maxBufferSize` 2 GiB, `maxBindGroups` 4, etc.).
 - `subsdk2` scale probe: 131,391 instructions → 2.3 MB wasm objects, 36.6 s single-process compile,
   linked wasm ~1.98 MB ⇒ rough projection **150–160 MB wasm** for all ~9.8M instructions before
-  runtime/JS (estimate only).
+  runtime/JS (estimate only; main is currently compiling to refine it).
 - Growable pthreads memory works in Chrome for wasm32 and wasm64 at 256 MiB; real game ceiling not
   yet measured.
 
-### Memory-model decision (open)
+### Memory-model status
 
 The shipping runtime is **identity mapped**: guest pointers are host pointers, with `kMainBase =
-0x7100000000`, heap at `0x7800000000` (12 GiB reservation/6 GiB default), stacks/kernel up to
-`0x7E00000000`, plus alias views. `recomp/include/nxrecomp/ctx.h` dereferences guest addresses
-directly. WebAssembly linear memory is a flat, zero-based address space; wasm32 caps at 4 GiB and
-wasm64 (Chrome) is practically capped well below the 480+ GiB needed to place `0x7100000000`
-identity-mapped. A high guest base cannot be mapped directly.
+0x7100000000`, heap at `0x7800000000` (12 GiB reservation/6 GiB default for Switch2), stacks/kernel
+up to `0x7E00000000`, plus alias views. `ctx.h` dereferenced guest addresses directly. WebAssembly linear
+memory is zero-based; wasm32 caps at 4 GiB and Chrome memory64 cannot practically place a base at
+`0x7100000000` (hundreds of GiB). A high guest base cannot be mapped directly.
 
-Candidate models to decide in C0:
-1. **Low rebased guest address space**: lift modules with low bases (as in the spike) and reserve a
-   compact guest layout inside wasm linear memory; runtime HLE keeps direct pointer casts. Requires
-   rebasing every guest-address constant, hook/site address, hard-coded patch/HLE address and
-   memory-subsystem API; must keep the Emscripten host heap and guest arena from colliding (custom
-   allocator/split layout). Could use wasm32 if committed guest memory fits 4 GiB, otherwise wasm64
-   (~16 GiB Chrome practical limit to verify).
-2. **Translated guest addresses**: keep 64-bit logical guest addresses and route all guest memory
-   accesses through accessors (generated code already uses `rd*`/`wr*`/atomics helpers, but runtime
-   HLE/services dereference pointers directly in many places). Costs a translation step per access
-   and a large runtime refactor, but decouples guest layout from wasm offsets and supports sparse
-   regions without rebasing hook/patch addresses.
-3. **Alias/mapping emulation**: `MapMemory`/heap aliases and GPU pool imports currently rely on OS
-   virtual-memory aliasing and `VK_EXT_external_memory_host`. WebGPU has no external host-memory
-   import; pool/texture resources need staging copies or logical-copy mappings under either model.
+C0 has now prototyped two candidate models on real lifted code:
+1. **Low rebased guest address space**: works for generated code (rtld at `0x04000000`), but the host
+   allocator/guest arena collision in Emscripten linear memory and runtime constants/hooks still need
+   solving.
+2. **Translated guest accesses (`NX_GUEST_TRANSLATED`)**: `ctx.h` sends generated loads, stores,
+   vector moves and atomics through `nx_guest_host(a) -> nx_guest_ram + (a - nx_guest_ram_bias)`,
+   keeping original guest addresses and a separately allocated arena; verified on rtld with base
+   `0x7700000000` in Chrome (wasm32/wasm64, pthreads). This is the **current leading candidate**
+   because it avoids mapping at high addresses and keeps hooks/site/game addresses unchanged. Its
+   open cost is porting runtime HLE/services that dereference guest pointers directly (e.g.
+   `mem/memory.cpp`, `kernel/svc_memory.cpp`, `gfx/nvn/nvn_cmdq.cpp`, media/services) to guest
+   accessors, and emulating `heap_alias`, `MapMemory` and GPU external-memory imports (WebGPU has no
+   host-memory import; pools need staging copies / logical mappings).
+3. `MapMemory`/alias behavior still needs a copy or page-table design under either model.
 
-This model must be proved on a module that uses `.rodata`/`.data` and with runtime allocators active
-before C1 begins; it is the main G1 gate.
+The choice must be locked with a runtime-wide accessor audit before C1; G1 remains open on that
+audit, `.rodata`/`.data` mapping through the chosen model, and the real committed guest-memory
+ceiling.
 
 ## 3. Workstreams
 
