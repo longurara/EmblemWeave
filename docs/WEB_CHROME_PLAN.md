@@ -1,6 +1,6 @@
 # Chrome-native port plan (WebAssembly + WebGPU)
 
-Status: **C0 spike complete; C1 platform/runtime slice runs the lifted six-module game boot to its main loop in Chrome with audio; WebGPU rendering (C2) is next** (branch `web/chrome-wasm`). This page records the
+Status: **C0 spike complete; C1 platform/runtime slice runs the lifted six-module game boot to its main loop in Chrome with audio; C2 WebGPU foundation verified inside the Emscripten pthread worker** (branch `web/chrome-wasm`). This page records the
 agreed architecture for running *Fire Emblem: Fortune's Weave* inside desktop Chrome, with the game's own
 lifted code executing in the page rather than a video stream from a native process. See
 [`web/c0/README.md`](../web/c0/README.md) and [`web/c1/README.md`](../web/c1/README.md) for evidence.
@@ -196,6 +196,19 @@ ceiling.
 - Next (C2): implement the real `be::gpu` WebGPU backend over the recorded `CmdList` commands, shader
   translation path (Maxwell -> SPIR-V cache -> WGSL), texture upload/de-tiling (BC/ASTC), canvas
   present/input; then video decode and save persistence.
+
+### 2d. C2 WebGPU foundation (2026-12-26)
+
+`web/c2/run_webgpu_probe.ps1` compiles `web/c2/wg_probe.cpp` with Emscripten `--use-port=emdawnwebgpu`
+(Dawn C API, wasm64) and runs it in Chrome 159 with `-pthread -sPROXY_TO_PTHREAD=1
+-sOFFSCREENCANVAS_SUPPORT=1 -sOFFSCREENCANVASES_TO_PTHREAD=#canvas`. The shell sets
+`Module.canvas = document.getElementById('canvas')`; Emscripten transfers it to the main pthread worker
+as an `OffscreenCanvas`, the probe creates instance/adapter/device/surface, clears the canvas in a WebGPU
+render pass and presents. The page samples the presented frame (`drawImage` + `getImageData`) and the
+probe passes with `canvas pixel(40,30)=[25,140,64,255]` (`clearValue 0.10,0.55,0.25,1.0`). This proves
+the C++ WebGPU/C++ runtime path the NVN `be::gpu` back end needs; the back end itself, Maxwell→WGSL shader
+cache, texture upload/de-tiling and canvas integration remain to be implemented (details in
+`web/c2/README.md`).
 
 ## 3. Workstreams
 

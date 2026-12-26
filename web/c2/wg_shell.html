@@ -1,0 +1,41 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>EmblemWeave C2 WebGPU C API probe</title>
+<style>
+  body { margin: 12px; font-family: monospace; background: #111; color: #eee; }
+  canvas { border: 1px solid #555; image-rendering: pixelated; }
+  pre { white-space: pre-wrap; }
+</style>
+<canvas id="canvas" width="320" height="240"></canvas>
+<pre id="output"></pre>
+<pre id="status"></pre>
+<script>
+const timer = setInterval(() => {
+  const out = document.getElementById('output');
+  if (!out) return;
+  const txt = out.textContent;
+  if (txt.includes('C2 WEBGPU CLEAR: FRAME')) {
+    clearInterval(timer);
+    try {
+      const src = document.getElementById('canvas');
+      const c2 = document.createElement('canvas');
+      c2.width = src.width; c2.height = src.height;
+      const ctx = c2.getContext('2d');
+      ctx.drawImage(src, 0, 0);
+      const p = Array.from(ctx.getImageData(40, 30, 1, 1).data);
+      out.textContent += 'C2 WEBGPU CLEAR: DONE canvas pixel(40,30)=[' + p.join(',') + ']\n';
+    } catch (e) {
+      out.textContent += 'C2 WEBGPU CLEAR: DONE canvas read failed: ' + e + '\n';
+    }
+  }
+}, 25);
+</script>
+<script>
+var Module = {
+  canvas: document.getElementById('canvas'),
+  print: function (t) { var o = document.getElementById('output'); if (o) o.textContent += t + '\n'; },
+  printErr: function (t) { var o = document.getElementById('output'); if (o) o.textContent += 'ERR ' + t + '\n'; }
+};
+window.addEventListener('error', function (e) { var o = document.getElementById('output'); if (o) o.textContent += 'JSERR ' + e.message + '\n'; });
+</script>
+{{{ SCRIPT }}}
