@@ -141,14 +141,18 @@ ceiling.
   (`slot[0x4198]=0x10048`) and the host relocation write path (`slot[0x4198]=0x7700010048` with `rtld-probe`), unloads
   and shuts down → `NXRT LOADER SMOKE: PASS`.
 - Runtime init smoke: `web/c1/run_nxrt_runtime_smoke.ps1` links `libnxrt.a` + zstd + SDL3 static libs and runs
-  `nxrt::init` with `services=true` (service registration + 5 HLE thunks), loads/links `rtld` NSO on the paged backend,
-  prints the runtime summary and calls `nxrt::shutdown()` → `runtime::init=1`, `rtld load ... link=1 linked=1 relocs=10`,
-  `NXRT RUNTIME SMOKE: PASS`. `platform_web` supplies a no-op `pthread_setname_np` for the log thread.
-- Still missing/next: call guest service/HLE handlers and load main/sdk/subsdk modules; convert remaining runtime
-  HLE/services from direct casts to `nxrt::guest::*` (106 files / 498 candidate lines in `RUNTIME_ACCESSOR_AUDIT.md`
-  snapshot; `loader/module.cpp` and `kernel/svc_memory.cpp` copies already converted), integrate GPU/audio/video/FS
-  backends. WebAssembly page protections/write-watch are unavailable: `write_watch_web` is inert and `heap_decommit`
-  protection is bookkeeping only.
+  `nxrt::init` with `services=true` (service registration + 5 HLE thunks), invokes **SVC QueryMemory (0x06)** via
+  `svc_dispatch` on a committed guest stack page (`rc=0`, guest `MemoryInfo` written through the converted
+  `svc_memory.cpp` accessor path; summary `svc: 1 calls ... QueryMemory x1`), loads/links `rtld` NSO on the paged
+  backend, prints the runtime summary and calls `nxrt::shutdown()` → `NXRT RUNTIME SMOKE: PASS`. `platform_web`
+  supplies a no-op `pthread_setname_np` for the log thread.
+- Service buffer conversion: `services.h` `buf_write`/`buf_read` use `nxrt::guest::write/read` and
+  `buf_ptr`/`buf_mut` use `nxrt::guest::host`; `services/misc.cpp`, `services/fs.cpp`, `core/switch2.cpp` guest
+  buffer operations were converted (audit snapshot now 103 candidate files / 469 lines).
+- Still missing/next: load/run main/sdk/subsdk* guest code and call more HLE/service handlers; convert remaining
+  runtime HLE/services from direct casts to `nxrt::guest::*` (103 files / 469 candidate lines in
+  `RUNTIME_ACCESSOR_AUDIT.md`); integrate GPU/audio/video/FS backends. WebAssembly page protections/write-watch are
+  unavailable: `write_watch_web` is inert and `heap_decommit` protection is bookkeeping only.
 
 ## 3. Workstreams
 

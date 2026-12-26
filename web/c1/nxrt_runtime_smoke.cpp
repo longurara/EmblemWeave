@@ -2,13 +2,29 @@
 // load/link the raw rtld NSO on the wasm64 paged guest memory backend, all in Chrome.
 #include <nxrt/guest_memory.h>
 #include <nxrt/module.h>
+#include <nxrt/platform.h>
 #include <nxrt/runtime.h>
+#include <nxrt/svc.h>
 
 #include <cstdint>
 #include <cstdio>
 #include <string>
 
 #include "rtld_nso.inc"
+
+namespace {
+struct MemoryInfo {
+    uint64_t base_address;
+    uint64_t size;
+    uint32_t type;
+    uint32_t attribute;
+    uint32_t permission;
+    uint32_t ipc_refcount;
+    uint32_t device_refcount;
+    uint32_t padding;
+};
+static_assert(sizeof(MemoryInfo) == 0x28);
+}  // namespace
 
 int main() {
     std::printf("nxrt runtime smoke: start\n");
@@ -25,7 +41,27 @@ int main() {
     const bool ok = nxrt::init(opt);
     std::printf("runtime::init=%d initialised=%d abi=%s\n", ok ? 1 : 0, nxrt::initialised() ? 1 : 0, nxrt::abi_source());
     bool loader_ok = false;
+    bool svc_ok = false;
     if (ok) {
+        // Invoke the real QueryMemory SVC (0x06) via svc_dispatch on a guest buffer mapped in the reserved stack region.
+        const uint64_t out_addr = 0x7C00001000ULL;
+        if (nxrt::platform::commit(reinterpret_cast<void*>(static_cast<uintptr_t>(out_addr)), 0x1000)) {
+            nxrt::guest::fill(out_addr, 0xA5, 0x28);
+            Ctx ctx{};
+            ctx.x[0] = out_addr;
+            ctx.x[2] = out_addr;
+            nxrt::svc_dispatch(&ctx, 0x06);
+            MemoryInfo mi{};
+            nxrt::guest::read(out_addr, &mi, sizeof mi);
+            svc_ok = static_cast<uint32_t>(ctx.x[0]) == 0 && mi.size > 0 && mi.base_address <= out_addr &&
+                     out_addr < mi.base_address + mi.size;
+            std::printf("svc QueryMemory: rc=0x%x base=0x%llx size=0x%llx type=%u perm=%u\n",
+                        static_cast<uint32_t>(ctx.x[0]), (unsigned long long)mi.base_address,
+                        (unsigned long long)mi.size, mi.type, mi.permission);
+        } else {
+            std::printf("svc QueryMemory: guest stack page commit failed\n");
+        }
+
         nxrt::LoadOptions lo;
         lo.name = "rtld";
         lo.base = 0x7700000000ULL;
@@ -48,7 +84,7 @@ int main() {
         std::printf("summary:\n%s\n", s.c_str());
     }
     nxrt::shutdown();
-    const bool pass = ok && loader_ok;
+    const bool pass = ok && svc_ok && loader_ok;
     std::printf(pass ? "NXRT RUNTIME SMOKE: PASS\n" : "NXRT RUNTIME SMOKE: FAIL\n");
     std::printf("C1 NXRT RUNTIME DONE\n");
     std::fflush(stdout);
