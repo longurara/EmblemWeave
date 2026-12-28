@@ -28,6 +28,9 @@
 #include <emscripten.h>
 #include <emscripten/heap.h>
 #include <webgpu/webgpu.h>
+#if defined(__wasm_simd128__)
+#include <wasm_simd128.h>
+#endif
 
 #include "api_dlss.h"
 #include "nxrt/config.h"
@@ -2503,6 +2506,41 @@ bool detail_stats_on() {
     return v;
 }
 
+// Min/max of a newly seen uint16/uint32 index buffer. The scalar per-index loop showed up in the draw replay cost on
+// heavy scenes; on wasm SIMD this reduces 8 uint16 / 4 uint32 lanes per vector operation.
+inline void scan_index_minmax(const uint8_t* raw, uint32_t count, int isz, uint32_t& mn, uint32_t& mx) {
+    uint32_t lmin = UINT32_MAX, lmax = 0, k = 0;
+#if defined(__wasm_simd128__)
+    if (isz == 2 && count >= 8) {
+        v128_t vmin = wasm_u16x8_splat(0xFFFFu), vmax = wasm_u16x8_splat(0u);
+        for (; k + 8 <= count; k += 8) {
+            v128_t v = wasm_v128_load(raw + static_cast<size_t>(k) * 2);
+            vmin = wasm_u16x8_min(vmin, v);
+            vmax = wasm_u16x8_max(vmax, v);
+        }
+        alignas(16) uint16_t lo[8], hi[8];
+        wasm_v128_store(lo, vmin); wasm_v128_store(hi, vmax);
+        for (int q = 0; q < 8; ++q) { if (lo[q] < lmin) lmin = lo[q]; if (hi[q] > lmax) lmax = hi[q]; }
+    } else if (isz == 4 && count >= 4) {
+        v128_t vmin = wasm_u32x4_splat(0xFFFFFFFFu), vmax = wasm_u32x4_splat(0u);
+        for (; k + 4 <= count; k += 4) {
+            v128_t v = wasm_v128_load(raw + static_cast<size_t>(k) * 4);
+            vmin = wasm_u32x4_min(vmin, v);
+            vmax = wasm_u32x4_max(vmax, v);
+        }
+        alignas(16) uint32_t lo[4], hi[4];
+        wasm_v128_store(lo, vmin); wasm_v128_store(hi, vmax);
+        for (int q = 0; q < 4; ++q) { if (lo[q] < lmin) lmin = lo[q]; if (hi[q] > lmax) lmax = hi[q]; }
+    }
+#endif
+    if (isz == 2) {
+        for (; k < count; ++k) { uint16_t v; std::memcpy(&v, raw + static_cast<size_t>(k) * 2, 2); if (v < lmin) lmin = v; if (v > lmax) lmax = v; }
+    } else {
+        for (; k < count; ++k) { uint32_t v; std::memcpy(&v, raw + static_cast<size_t>(k) * 4, 4); if (v < lmin) lmin = v; if (v > lmax) lmax = v; }
+    }
+    mn = lmin; mx = lmax;
+}
+
 void replay_graphics_draw(GpuState& g, const DrawInput& di) {
     auto& st = g.st;
     ++st.draws;
@@ -2596,7 +2634,7 @@ void replay_graphics_draw(GpuState& g, const DrawInput& di) {
                     uint8_t* raw = g.batch.add_uninit(static_cast<size_t>(bytes), &ioff);
                     nx_guest_read(di.index_address, raw, static_cast<size_t>(bytes));
                     g.batch.cat[1] += bytes;
-                    for (uint32_t k = 0; k < di.count; ++k) { uint16_t v; std::memcpy(&v, raw + k * 2, 2); if (v > mx) mx = v; if (v < mn) mn = v; }
+                    scan_index_minmax(raw, di.count, 2, mn, mx);
                     indexOff = ioff;
                     indexLen = static_cast<uint32_t>(bytes);
                 } else {
@@ -2604,7 +2642,7 @@ void replay_graphics_draw(GpuState& g, const DrawInput& di) {
                     uint8_t* raw = g.batch.add_uninit(static_cast<size_t>(bytes), &ioff);
                     nx_guest_read(di.index_address, raw, static_cast<size_t>(bytes));
                     g.batch.cat[1] += bytes;
-                    for (uint32_t k = 0; k < di.count; ++k) { uint32_t v; std::memcpy(&v, raw + k * 4, 4); if (v > mx) mx = v; if (v < mn) mn = v; }
+                    scan_index_minmax(raw, di.count, 4, mn, mx);
                     indexOff = ioff;
                     indexLen = static_cast<uint32_t>(bytes);
                 }
