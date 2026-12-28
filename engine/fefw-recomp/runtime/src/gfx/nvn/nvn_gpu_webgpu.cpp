@@ -5448,7 +5448,7 @@ void flush_batch(GpuState& g) {
     g.batch.blob.clear();
     if (g_batch_ring_base) {
         // The next batch writes into the ring slot of seq+1; wait until the batch that previously owned that slot has
-        // been acknowledged (the page acked it after reading the shared memory and finishing its GPU work).
+        // been acknowledged (the page acks once it has decoded/copied the ring text and blob into its submission).
         const uint32_t nextSeq = g_batch_post_seq + 1;
         const uint32_t needAck = nextSeq > static_cast<uint32_t>(kBatchRingSlots) ? nextSeq - static_cast<uint32_t>(kBatchRingSlots) : 0;
         double w2t0 = 0;

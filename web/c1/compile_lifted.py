@@ -66,7 +66,7 @@ def main():
         if o.exists() and o.stat().st_size > 0 and not force:
             return (f.name, 0.0, True, o.stat().st_size, "")
         cmd = [
-            emxx, "-std=c++20", "-O2", "-msimd128", "-fno-exceptions", "-fno-rtti", "-fno-strict-aliasing", "-ffp-contract=off",
+            emxx, "-std=c++20", "-O3", "-msimd128", "-fno-exceptions", "-fno-rtti", "-fno-strict-aliasing", "-ffp-contract=off",
             "-sMEMORY64=1", "-pthread", "-DNX_GUEST_PAGED", *extra_flags,
             f"-I{inc}", "-c", str(f), "-o", str(o),
         ]
@@ -74,15 +74,20 @@ def main():
         p = subprocess.run(cmd, capture_output=True, text=True, env=env)
         err = (p.stdout + p.stderr)[-1200:]
         if p.returncode != 0 and "-msimd128" in cmd:
-            # LLVM/WebAssembly backend bug (e.g. "Cannot select ... CONVERT_LOW_S" in auto-vectorized code): fall back to
-            # the scalar build of just this shard; the SIMD intrinsics in neon.h are behind __wasm_simd128__ and link fine
-            # next to SIMD shards.
-            cmd2 = [a for a in cmd if a != "-msimd128"]
-            p2 = subprocess.run(cmd2, capture_output=True, text=True, env=env)
+            # LLVM/WebAssembly backend bug (e.g. "Cannot select ... CONVERT_LOW_S" in auto-vectorized code): first retry
+            # with the auto-vectorizers off (keeps the explicit SIMD intrinsics in neon.h), then fall back to a scalar
+            # build without SIMD if that still fails. Either way the shard links with the SIMD ones.
+            note = err.splitlines()[-1][:120] if err else ""
+            p2 = subprocess.run(cmd + ["-fno-vectorize", "-fno-slp-vectorize"], capture_output=True, text=True, env=env)
             if p2.returncode == 0 and o.exists():
-                print(f"scalar-fallback {f.name}: {err.splitlines()[-1][:120] if err else ''}", flush=True)
-                p = p2
-                err = (p2.stdout + p2.stderr)[-1200:]
+                print(f"no-vectorize-fallback {f.name}: {note}", flush=True)
+            else:
+                cmd3 = [a for a in cmd if a != "-msimd128"]
+                p2 = subprocess.run(cmd3, capture_output=True, text=True, env=env)
+                if p2.returncode == 0 and o.exists():
+                    print(f"scalar-fallback {f.name}: {note}", flush=True)
+            p = p2
+            err = (p2.stdout + p2.stderr)[-1200:]
         if p.returncode == 0 and o.exists():
             o.touch()
         return (f.name, time.time() - t0, p.returncode == 0, o.stat().st_size if o.exists() else 0, err)

@@ -3212,8 +3212,8 @@ struct VsOut { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
           arenaSlotIdx = (arenaSlotIdx + 1) & 3;
           let scheduled = false;
           try {
-            // Double-buffered arenas: wait for the batch that previously used this slot to finish on the GPU, then encode
-            // this batch while the other slot's batch is still executing.  Acks are posted on GPU completion (non-blocking).
+            // Four-buffered arenas: wait for the batch that previously used this slot to finish on the GPU, then encode
+            // this batch while earlier slots' batches are still executing.
             const tw0 = performance.now();
             await arenaDone[slot];
             const tw1 = performance.now();
