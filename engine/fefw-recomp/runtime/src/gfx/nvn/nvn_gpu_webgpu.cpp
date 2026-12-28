@@ -1,10 +1,11 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+﻿// SPDX-License-Identifier: GPL-3.0-or-later
 // C2 WebGPU back end of the NVN boundary for the paged wasm64 runtime.
 //
 // The game's wasm runs in a pthread worker whose synchronous main() never returns to the JS event loop, so
 // this back end records and resolves NVN work into a compact stream (JSON metadata + one binary blob) posted
 // over BroadcastChannel to web/c2/presenter.js, which owns the WebGPU device and the visible canvas.
 // Every texture upload / draw / clear / copy is executed there in order; `present` blits a display texture.
+#include <array>
 #include <set>
 #include <algorithm>
 #include <atomic>
@@ -12,8 +13,10 @@
 #include <cmath>
 #include <cstdarg>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <shared_mutex>
 #include <string>
@@ -26,6 +29,7 @@
 #include <emscripten/heap.h>
 #include <webgpu/webgpu.h>
 
+#include "api_dlss.h"
 #include "nxrt/config.h"
 #include "nxrt/guest_memory.h"
 #include "nxrt/log.h"
@@ -65,7 +69,27 @@ alignas(64) uint32_t g_batch_ack_word = 0;
 uint32_t g_batch_post_seq = 0, g_batch_ack_seen = 0;
 uint64_t g_batch_out_bytes = 0, g_batch_pending_bytes[256] = {};
 constexpr uint32_t kMaxInflightBatches = 8;
-constexpr uint64_t kMaxInflightBytes = 64ull << 20;
+constexpr uint64_t kMaxInflightBytes = 96ull << 20;
+
+// Small persistent storage buffers (compute-written, e.g. the auto-exposure histogram) live in page-side GPU buffers.
+// To stay coherent with the guest's memory (the game zeroes/reuses those NVN buffers on the CPU), the page writes small
+// readbacks of GPU-written buffers back into guest memory through this ring; the C++ side notices later CPU writes by
+// comparing guest bytes against the last synced snapshot.
+constexpr int kGpuSyncSlots = 32;
+constexpr uint32_t kGpuSyncMax = 1024;
+struct GpuSyncRecord {
+    volatile uint32_t seq;
+    volatile uint32_t addrLo;
+    volatile uint32_t addrHi;
+    volatile uint32_t size;
+    uint8_t data[kGpuSyncMax];
+};
+struct GpuSyncBlock {
+    volatile uint32_t written;      // highest record sequence published (page writes with Atomics.store)
+    uint32_t pad[3];
+    GpuSyncRecord rec[kGpuSyncSlots];
+};
+static GpuSyncBlock g_gpu_sync = {};
 
 EM_JS(void, nx_wgpu_post_batch, (const char* js, int js_len, const void* bin_ptr, int bin_len, uint32_t seq,
                                  const void* ack_ptr), {
@@ -73,7 +97,6 @@ EM_JS(void, nx_wgpu_post_batch, (const char* js, int js_len, const void* bin_ptr
         if (typeof BroadcastChannel === 'undefined') return;
         if (!self.__nxNvnBc) self.__nxNvnBc = new BroadcastChannel('nxrt-nvn-webgpu');
         const text = UTF8ToString(Number(js), js_len);
-        const cmds = JSON.parse(text);
         // NB: do not name the local buffer `bin`: it would shadow the wasm pointer parameter (which arrives as a BigInt),
         // making the read address Number(null) == 0 and silently copying bytes from the start of linear memory.
         let payload = null;
@@ -81,7 +104,8 @@ EM_JS(void, nx_wgpu_post_batch, (const char* js, int js_len, const void* bin_ptr
             const base = Number(bin_ptr);
             payload = HEAPU8.slice(base, base + bin_len).buffer;
         }
-        self.__nxNvnBc.postMessage({ type: 'batch', cmds: cmds, bin: payload, seq: seq >>> 0, ackAddr: Number(ack_ptr) },
+        // Keep the worker thread light: the page parses the JSON command list inside its ordered task queue.
+        self.__nxNvnBc.postMessage({ type: 'batch', text: text, bin: payload, seq: seq >>> 0, ackAddr: Number(ack_ptr) },
                                    payload ? [payload] : []);
     } catch (e) {
         console.error('nx_wgpu_post_batch failed: ' + (e && e.stack || e));
@@ -97,14 +121,15 @@ extern "C" uint8_t g_web_movie_pkt[];
 extern "C" uint8_t g_web_movie_slots[][6u << 20];
 #endif
 EM_JS(void, nx_wgpu_post_present, (int id, int w, int h, int cx, int cy, int cw, int ch, const void* input_addr,
-                                  const void* movie_ctrl, const void* movie_cfg, const void* movie_pkt, const void* movie_slots), {
+                                  const void* movie_ctrl, const void* movie_cfg, const void* movie_pkt, const void* movie_slots,
+                                  const void* sync_block), {
     try {
         if (typeof BroadcastChannel === 'undefined') return;
         if (!self.__nxNvnBc) self.__nxNvnBc = new BroadcastChannel('nxrt-nvn-webgpu');
         // The page holds the shared WebAssembly.Memory object; publishing the input state address lets it write state via Atomics.
         self.__nxNvnBc.postMessage({ type: 'present', id: id, w: w, h: h, cx: cx, cy: cy, cw: cw, ch: ch,
             inputAddr: Number(input_addr), movieCtrl: Number(movie_ctrl), movieCfg: Number(movie_cfg),
-            moviePkt: Number(movie_pkt), movieSlots: Number(movie_slots) });
+            moviePkt: Number(movie_pkt), movieSlots: Number(movie_slots), syncAddr: Number(sync_block) });
     } catch (e) {
         console.error('nx_wgpu_post_present failed: ' + (e && e));
     }
@@ -137,6 +162,7 @@ struct Batch {
     std::string js;
     std::vector<uint8_t> blob;
     int cmds = 0;
+    Batch() { js.reserve(1 << 20); blob.reserve(32 << 20); }
 
     void open(const char* op) {
         if (cmds++) js += ',';
@@ -177,6 +203,8 @@ struct Batch {
         }
         return off;
     }
+    uint64_t cat[8] = {};
+    size_t add_cat(int c, const void* p, size_t n) { cat[c] += n; return add(p, n); }
 };
 
 // ---- WebGPU format mapping (from Vulkan formats, which FormatInfo / prepare_texture produce) -------------------
@@ -330,10 +358,94 @@ struct AttrState {
     ptrdiff_t offset = 0;
 };
 
+struct BatchDedupeKey {
+    uint64_t a = 0, b = 0, c = 0, d = 0;
+    bool operator==(const BatchDedupeKey& o) const { return a == o.a && b == o.b && c == o.c && d == o.d; }
+};
+struct BatchDedupeHash {
+    size_t operator()(const BatchDedupeKey& k) const {
+        uint64_t h = k.a * 0x9E3779B97F4A7C15ull;
+        h ^= k.b + 0x9E3779B97F4A7C15ull + (h << 6) + (h >> 2);
+        h ^= k.c + 0x9E3779B97F4A7C15ull + (h << 6) + (h >> 2);
+        h ^= k.d + 0x9E3779B97F4A7C15ull + (h << 6) + (h >> 2);
+        return static_cast<size_t>(h ^ (h >> 32));
+    }
+};
+struct IbDedupeVal { size_t off = 0; uint32_t len = 0, maxIdx = 0; };
+
+// ---- WGSL variable declarations (Tint output is one global per line) --------------------------------------------
+struct WgslVar {
+    uint32_t group = 0, binding = 0;
+    std::string name;
+    std::string space;   // "", "uniform", "storage" / "storage, read" / "storage, read_write"
+    std::string type;    // "tint_symbol_10", "texture_2d<f32>", "sampler", ...
+    // static classification (filled once by wgsl_info)
+    uint8_t kind = 0;    // 0 unknown, 1 uniform, 2 storage, 3 sampler, 4 sampler_comparison, 5 stx, 6 tex
+    uint8_t scalar = 0;  // 0 float, 1 sint, 2 uint
+    bool rw = false;     // storage read_write space
+    bool isDepth = false;
+    bool isFloat32Tex = false;   // texture_*<f32>
+    bool usesTextureSample = true;
+    std::string dim;     // view dimension string ("2d", "cube", ...)
+    std::string tyn;     // whitespace-stripped type
+    std::string base;    // name without _image/_texture/_tex or _sampler/_smp suffix
+    std::string stxFmt, stxAcc;   // storage texture format / access
+};
+
+// Shader pair (VS, FS) -> merged binding plan, cached across draws.
+struct LBind {
+    uint32_t g = 0, b = 0;
+    const WgslVar* var = nullptr;
+    const ShaderInfo* sh = nullptr;
+    int stageId = 0;
+    const DescriptorBinding* refl = nullptr;
+    int vis = 0;
+    uint8_t* loggedFlag = nullptr;   // bit0: TEX/SAMPLER log emitted, bit1: depth/int-as-float log emitted
+};
+struct BindUniConv { uint32_t g, b; };
+struct BindPlan {
+    const void* vs = nullptr;
+    const void* fs = nullptr;
+    std::string vsHash, fsHash;
+    std::vector<LBind> binds;
+    std::vector<BindUniConv> uniConvs;
+};
+struct ShaderPairKey { const void* a; const void* b; bool operator==(const ShaderPairKey& o) const { return a == o.a && b == o.b; } };
+struct ShaderPairHash {
+    size_t operator()(const ShaderPairKey& k) const {
+        uint64_t x = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(k.a)), y = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(k.b));
+        uint64_t h = x * 0x9E3779B97F4A7C15ull ^ (y + 0x9E3779B97F4A7C15ull + (x << 6) + (x >> 2));
+        return static_cast<size_t>(h ^ (h >> 32));
+    }
+};
+
 struct GpuState {
     std::mutex mu;
     Batch batch;
+    struct SpecEntry { std::string hash; std::string code; bool changed = false; };
+    std::unordered_map<std::string, SpecEntry> spec_cache;   // shader specialization variants keyed by base hash + specialization keys
+    std::unordered_map<ShaderPairKey, BindPlan, ShaderPairHash> bind_plans;   // (vs, fs) -> merged bindings + uniform conversions
+    std::uint8_t* tmp_bytes(size_t n) {
+        if (tmpcap < n) { tmpbuf.reset(new uint8_t[n]); tmpcap = n; }
+        return tmpbuf.get();
+    }
+    std::unique_ptr<uint8_t[]> tmpbuf;
+    size_t tmpcap = 0;
+    std::unordered_map<BatchDedupeKey, std::pair<size_t, uint32_t>, BatchDedupeHash> vb_dedupe;
+    std::unordered_map<BatchDedupeKey, IbDedupeVal, BatchDedupeHash> ib_dedupe;
     uint64_t last_flush_ms = 0;
+    double prof_submit = 0, prof_walk = 0, prof_flush_wait = 0, prof_flush = 0, prof_present = 0, prof_blob_bytes = 0;
+    double prof_d_ib = 0, prof_d_vb = 0, prof_d_rt = 0, prof_d_bind = 0, prof_d_pipe = 0, prof_d_emit = 0;
+    uint64_t prof_d_n = 0;
+    uint64_t prof_batches = 0, prof_cat[8] = {};
+    uint64_t vb_frame_total = 0, vb_frame_unique = 0, vb_total = 0, vb_unique = 0, vb_frames = 0;
+    std::unordered_set<uint64_t> vb_frame_keys;
+    std::unique_ptr<uint8_t[]> scratch;
+    size_t scratch_cap = 0;
+    uint8_t* scratch_bytes(size_t n) {
+        if (scratch_cap < n) { scratch.reset(new uint8_t[n]); scratch_cap = n; }
+        return scratch.get();
+    }
     bool warned_no_bc = false;
     std::atomic<uint64_t> serial{0}, submits{0}, presents{0}, clears{0}, draws{0}, ops{0};
 
@@ -393,6 +505,12 @@ struct GpuState {
     std::unordered_map<std::string, uint32_t> pipelines;
     std::unordered_set<std::string> shaders_sent;
     std::unordered_set<std::string> gpu_buf_dirty;   // storage buffer ranges the GPU wrote (persistent page-side buffers hold the data)
+    std::unordered_map<std::string, std::vector<uint8_t>> small_shadow;   // guest bytes of small persistent storage buffers as last uploaded/synced
+    std::unordered_set<std::string> buf_batch_used;   // small coherent storage buffers already bound in the current batch
+    struct SmallDbg { uint64_t first = 0, reuse = 0, midchg = 0, guestchg = 0; uint32_t cur0 = 0, prev0 = 0; };
+    std::map<std::string, SmallDbg> small_dbg;
+    uint64_t gsync_records = 0, gsync_applied = 0, gsync_discarded = 0;
+    uint32_t gpu_sync_seen = 0;
     std::unordered_set<uint32_t> depth_target_ids;   // textures ever bound as a depth attachment
     uint32_t next_pipeline = 1;
     std::unordered_map<std::string, bool> logged_once;
@@ -421,6 +539,11 @@ uint64_t mono_ms() {
                                      std::chrono::steady_clock::now().time_since_epoch())
                                      .count());
 }
+double prof_ms() {
+    return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
+bool once_known(GpuState& g, const std::string& key) { return g.logged_once.find(key) != g.logged_once.end(); }
 
 void once_log(GpuState& g, const std::string& key, const char* fmt, ...) {
     if (g.logged_once.count(key)) return;
@@ -453,13 +576,96 @@ void guest_write_logged(GpuState& g, int line, uint64_t addr, const void* src, s
 }
 #define GWRITE(g, a, s, n) guest_write_logged(g, __LINE__, (a), (s), (n))
 
-// ---- WGSL variable declarations (Tint output is one global per line) --------------------------------------------
-struct WgslVar {
-    uint32_t group = 0, binding = 0;
-    std::string name;
-    std::string space;   // "", "uniform", "storage" / "storage, read" / "storage, read_write"
-    std::string type;    // "tint_symbol_10", "texture_2d<f32>", "sampler", ...
-};
+// Apply small persistent storage-buffer readbacks published by the page into guest memory + shadow snapshots.
+// NOTE: asynchronous GPU->guest writeback is disabled for now (see buf_use_shadow): the guest frame thread runs ahead of the
+// page, so a late readback could clobber the CPU's own clear of a histogram buffer.  Records are still drained so the ring
+// never stalls if a page publishes them.
+void poll_gpu_sync(GpuState& g) {
+    const uint32_t written = __atomic_load_n(&g_gpu_sync.written, __ATOMIC_ACQUIRE);
+    int guard = 0;
+    while (g.gpu_sync_seen != written && guard++ < kGpuSyncSlots * 2) {
+        const uint32_t next = g.gpu_sync_seen + 1;
+        GpuSyncRecord& r = g_gpu_sync.rec[(next - 1) % kGpuSyncSlots];
+        const uint32_t s = __atomic_load_n(&r.seq, __ATOMIC_ACQUIRE);
+        if (s == 0) break;
+        if (s != next) { g.gpu_sync_seen = (s > next) ? (s - 1) : next; continue; }
+        const uint32_t sz = r.size;
+        if (sz && sz <= kGpuSyncMax) {
+            const uint64_t addr = static_cast<uint64_t>(r.addrLo) | (static_cast<uint64_t>(r.addrHi) << 32);
+            if (addr >= 0x100000000ull) {
+                char kb[48];
+                std::snprintf(kb, sizeof kb, "0x%llx/%u", static_cast<unsigned long long>(addr), sz);
+                if (const char* wb = getenv("NX_GPU_SYNC_WB"); wb && wb[0] == '1') {
+                    nx_guest_write(addr, r.data, sz);
+                    g.small_shadow[kb].assign(r.data, r.data + sz);
+                    g.gsync_applied++;
+                    once_log(g, "gpusync:" + std::string(kb), "gpu sync: wrote %u bytes to guest %s (first u32=%u)", sz, kb,
+                             sz >= 4 ? *reinterpret_cast<const uint32_t*>(r.data) : 0u);
+                } else {
+                    g.gsync_discarded++;
+                    once_log(g, "gpusyncskip:" + std::string(kb), "gpu sync: discarding %u-byte readback for %s (first u32=%u)", sz, kb,
+                             sz >= 4 ? *reinterpret_cast<const uint32_t*>(r.data) : 0u);
+                }
+            }
+        }
+        __atomic_store_n(&r.seq, 0u, __ATOMIC_RELEASE);
+        g.gpu_sync_seen = next;
+    }
+}
+
+// Coherent small persistent storage buffers (<= 1 KiB, e.g. the auto-exposure histogram written by compute): the guest CPU
+// shares these NVN buffers with the GPU.  On the web backend the GPU has its own copy, so make each batch start from the
+// guest CPU's current bytes (one small upload per batch), then let the GPU work on that copy across all binds/dispatches in
+// the batch.  This guarantees guest-side clears/updates are always observed by the very next frame.
+bool buf_use_shadow(GpuState& g, const std::string& key, uint64_t addr, uint32_t n, bool& usedShadow) {
+    usedShadow = false;
+    if (n > kGpuSyncMax) {
+        if (g.gpu_buf_dirty.count(key)) { usedShadow = true; return false; }
+        return true;
+    }
+    std::vector<uint8_t> cur(n);
+    if (addr >= 0x100000000ull) GREED(g, addr, cur.data(), n);
+    GpuState::SmallDbg& dbg = g.small_dbg[key];
+    auto it = g.small_shadow.find(key);
+    if (!g.buf_batch_used.count(key)) {
+        g.buf_batch_used.insert(key);
+        dbg.first++;
+        const bool changedByGuest = (it != g.small_shadow.end() && it->second.size() == cur.size() && it->second != cur);
+        if (changedByGuest) dbg.guestchg++;
+        const uint32_t cur0 = n >= 4 ? *reinterpret_cast<const uint32_t*>(cur.data()) : 0u;
+        const uint32_t prev0 = (it != g.small_shadow.end() && it->second.size() >= 4) ? *reinterpret_cast<const uint32_t*>(it->second.data()) : 0u;
+        if (dbg.first == 1) once_log(g, "syncnew:" + key, "small storage buffer %s: initial upload (%u bytes, first u32=%u)", key.c_str(), n, cur0);
+        else if (changedByGuest) once_log(g, "syncchg:" + key, "small storage buffer %s: guest bytes changed (%u -> %u) -> upload from guest", key.c_str(), prev0, cur0);
+        dbg.prev0 = prev0; dbg.cur0 = cur0;
+        g.small_shadow[key] = cur;
+        g.gpu_buf_dirty.erase(key);
+        return true;
+    }
+    dbg.reuse++;
+    if (it == g.small_shadow.end() || it->second.size() != cur.size() || it->second != cur) {
+        // The guest CPU changed the bytes again while this batch was still being recorded: the CPU wins.
+        dbg.midchg++;
+        g.small_shadow[key] = cur;
+        g.gpu_buf_dirty.erase(key);
+        return true;
+    }
+    usedShadow = true;
+    return false;
+}
+
+// A CPU/GPU-DMA write into a guest buffer range invalidates any persistent GPU copy that overlaps it.
+void invalidate_gpu_buf_range(GpuState& g, uint64_t addr, uint64_t size) {
+    if (!size) return;
+    const uint64_t end = addr + size;
+    for (auto it = g.gpu_buf_dirty.begin(); it != g.gpu_buf_dirty.end();) {
+        unsigned long long a = 0, n = 0;
+        if (std::sscanf(it->c_str(), "0x%llx/%llu", &a, &n) == 2 && static_cast<uint64_t>(a) < end && addr < static_cast<uint64_t>(a) + n) {
+            it = g.gpu_buf_dirty.erase(it);
+            continue;
+        }
+        ++it;
+    }
+}
 
 bool parse_u32_prefix(const std::string& s, size_t& p, uint32_t& out) {
     size_t q = p;
@@ -523,11 +729,19 @@ void parse_wgsl_vars(const std::string& code, std::vector<WgslVar>& out) {
     }
 }
 
+std::string strip_ws_str(const std::string& s);
+
 struct ShaderWgslInfo {
     bool parsed = false;
     std::vector<WgslVar> vars;
     std::vector<const DescriptorBinding*> matched;
+    std::vector<uint8_t> loggedFlags;   // per var: bit0 log emitted, bit1 secondary log emitted
+    bool rtScanned = false, usesRT = false;
+    bool hoistScanned = false, hasHoist = false;
 };
+
+void classify_wgsl_var(WgslVar& v);
+static bool wgsl_call_uses_var(const std::string& code, const char* fn, const std::string& var);
 
 std::unordered_map<const ShaderInfo*, ShaderWgslInfo> g_wgsl_info;
 
@@ -590,6 +804,11 @@ const ShaderWgslInfo& wgsl_info(GpuState& g, const ShaderInfo* si) {
                      "WGSL binding %u:%u %s (%s) of stage %s has no reflection match", v.group, v.binding, v.name.c_str(),
                      v.type.c_str(), si->hash.c_str());
     }
+    info.loggedFlags.assign(info.vars.size(), 0);
+    for (WgslVar& v : info.vars) {
+        classify_wgsl_var(v);
+        if (v.kind == 6) v.usesTextureSample = wgsl_call_uses_var(si->wgsl, "textureSample", v.name);
+    }
     return info;
 }
 
@@ -624,6 +843,46 @@ std::string wgsl_texture_scalar(const std::string& type) {
     return "float";
 }
 
+void classify_wgsl_var(WgslVar& v) {
+    const std::string& ty = v.type;
+    if (v.space == "uniform") v.kind = 1;
+    else if (v.space.compare(0, 7, "storage") == 0) { v.kind = 2; v.rw = v.space.find("read_write") != std::string::npos; }
+    else if (ty == "sampler") v.kind = 3;
+    else if (ty == "sampler_comparison") v.kind = 4;
+    else if (ty.compare(0, 16, "texture_storage_") == 0) {
+        v.kind = 5;
+        const size_t lt = ty.find('<');
+        if (lt != std::string::npos) {
+            const size_t gt = ty.find('>', lt);
+            const std::string inner = ty.substr(lt + 1, gt == std::string::npos ? std::string::npos : gt - lt - 1);
+            const size_t comma = inner.find(',');
+            if (comma != std::string::npos) {
+                v.stxFmt = inner.substr(0, comma);
+                v.stxAcc = inner.substr(comma + 1);
+                while (!v.stxFmt.empty() && v.stxFmt.back() == ' ') v.stxFmt.pop_back();
+                while (!v.stxAcc.empty() && v.stxAcc.front() == ' ') v.stxAcc.erase(v.stxAcc.begin());
+            } else v.stxFmt = inner;
+        }
+        v.dim = view_dim_of_texture_type(ty);
+    } else if (ty.compare(0, 8, "texture_") == 0) {
+        v.kind = 6;
+        v.dim = view_dim_of_texture_type(ty);
+        v.isDepth = texture_type_is_depth(ty);
+        v.scalar = ty.find("<i32>") != std::string::npos ? 1 : (ty.find("<u32>") != std::string::npos ? 2 : 0);
+        v.tyn = strip_ws_str(ty);
+        v.isFloat32Tex = v.tyn.size() > 8 && v.tyn.compare(0, 8, "texture_") == 0 && v.tyn.compare(v.tyn.size() - 5, 5, "<f32>") == 0;
+    }
+    v.base = v.name;
+    if (v.kind == 3 || v.kind == 4) {
+        if (v.base.size() > 8 && v.base.compare(v.base.size() - 8, 8, "_sampler") == 0) v.base.resize(v.base.size() - 8);
+        else if (v.base.size() > 4 && v.base.compare(v.base.size() - 4, 4, "_smp") == 0) v.base.resize(v.base.size() - 4);
+    } else if (v.kind == 5 || v.kind == 6) {
+        if (v.base.size() > 6 && v.base.compare(v.base.size() - 6, 6, "_image") == 0) v.base.resize(v.base.size() - 6);
+        else if (v.base.size() > 8 && v.base.compare(v.base.size() - 8, 8, "_texture") == 0) v.base.resize(v.base.size() - 8);
+        else if (v.base.size() > 4 && v.base.compare(v.base.size() - 4, 4, "_tex") == 0) v.base.resize(v.base.size() - 4);
+    }
+}
+
 // ---- remote texture management ------------------------------------------------------------------------------------
 int wgpu_fmt_class(const std::string& f) {
     if (f.find("depth") != std::string::npos || f.find("stencil") != std::string::npos) return 3;
@@ -638,10 +897,21 @@ bool wgpu_fmt_compressed(const std::string& f) {
 
 bool ensure_remote_tex_shape(GpuState& g, Texture* t, const std::string& fmt, uint32_t w, uint32_t h, uint32_t depthOrLayers,
                              uint32_t mips, bool is3d, bool depth, bool filterable, bool fullWanted) {
-    if (wgpu_fmt_compressed(fmt)) {   // WebGPU block-compressed textures need block-aligned base size; use mip 0 only
-        w = (w + 3u) & ~3u;
-        h = (h + 3u) & ~3u;
-        mips = 1;
+    if (wgpu_fmt_compressed(fmt)) {
+        if ((w & 3u) || (h & 3u)) {   // non-block-aligned base: pad and keep only mip 0
+            w = (w + 3u) & ~3u;
+            h = (h + 3u) & ~3u;
+            mips = 1;
+        } else {
+            // keep the block-aligned mip levels (down to 4x4) so minified samples stay filtered
+            uint32_t keep = 0;
+            for (uint32_t l = 0; l < mips; ++l) {
+                const uint32_t lw = std::max(1u, w >> l), lh = std::max(1u, h >> l);
+                if ((lw & 3u) || (lh & 3u)) break;
+                keep = l + 1;
+            }
+            mips = std::max(1u, keep);
+        }
     }
     RTex& rt = g.rtex[t->id];
     const bool wantFull = rt.created ? (rt.full || fullWanted) : fullWanted;
@@ -688,7 +958,10 @@ RTex* ensure_remote_texture(GpuState& g, Texture* t, bool fullWanted) {
     auto it = g.rtex.find(t->id);
     if (it != g.rtex.end() && it->second.failed) return nullptr;
     const FormatInfo* fi = format_info(t->b.format);
-    if (!fi) return nullptr;
+    if (!fi) {
+        once_log(g, "texfmtunknown:" + std::to_string(t->b.format), "texture %u: unknown NVN format %d; skipped", t->id, t->b.format);
+        return nullptr;
+    }
     FmtInfo wi = vk_to_wgpu(fi->vk);
     if (!wi.name && fi->vk_fallback != VK_FORMAT_UNDEFINED) wi = vk_to_wgpu(fi->vk_fallback);
     if (!wi.name) {
@@ -710,9 +983,15 @@ RTex* ensure_remote_texture(GpuState& g, Texture* t, bool fullWanted) {
     return &g.rtex[t->id];
 }
 
-void upload_remote_texture(GpuState& g, Texture* t, RTex& rt) {
+void upload_remote_texture(GpuState& g, Texture* t, RTex& rt, bool fullWanted = false) {
     if (rt.depth || rt.failed) return;
     if (!t->mem && !t->vpool) return;
+    // Nothing for the CPU to upload (render target in a CPU_NO_ACCESS pool, host-backed texture, ...): the WebGPU texture is
+    // already zero-initialised, so keep the GPU image rather than copying guest storage bytes over it on first sample.
+    if (!t->cpu_dirty.load(std::memory_order_relaxed)) {
+        rt.uploadedOnce = true;
+        return;
+    }
     if (rt.uploadedOnce && !t->cpu_dirty.load(std::memory_order_relaxed)) return;
     if (reinterpret_cast<uint64_t>(t->mem) < 0x100000000ull) {
         once_log(g, "badmem:" + std::to_string(t->id), "texture %u mem pointer 0x%llx outside guest window; skipped",
@@ -723,7 +1002,17 @@ void upload_remote_texture(GpuState& g, Texture* t, RTex& rt) {
     TexCaps caps;
     caps.bc = true;
     caps.astc = false;
-    caps.bc7_transcode = false;
+    caps.bc7_transcode = true;   // ASTC textures are transcoded to BC7 (or decoded to RGBA8) by prepare_texture
+    {
+        // The web runtime has no persistent filesystem cache: decode/transcode ASTC once into the GPU texture without
+        // writing MEMFS cache files, and use the fast BC7 encoder preset (the wasm encoder is the portable C++ one).
+        static const bool cfg_once = [] {
+            nxrt::config_set("nvn", "bc7_cache", "");
+            nxrt::config_set("gfx", "astc_quality", "fast");
+            return true;
+        }();
+        (void)cfg_once;
+    }
     PreparedTexture prep;
     if (!prepare_texture(*t, caps, prep)) {
         rt.failed = true;
@@ -747,15 +1036,16 @@ void upload_remote_texture(GpuState& g, Texture* t, RTex& rt) {
     uint32_t layers = is3d ? static_cast<uint32_t>(t->b.depth > 0 ? t->b.depth : 1)
                            : static_cast<uint32_t>(prep.layers > 0 ? prep.layers : 1);
     uint32_t mips = prep.levels > 0 ? prep.levels : 1;
-    ensure_remote_tex_shape(g, t, fmt, w, h, layers, mips, is3d, false, wi.filterable, rt.full);
+    ensure_remote_tex_shape(g, t, fmt, w, h, layers, mips, is3d, false, wi.filterable, rt.full || fullWanted);
     Batch& b = g.batch;
     size_t sent = 0;
     for (uint32_t i = 0; i < prep.levels && i < prep.level.size(); ++i) {
+        if (i >= rt.mips) break;
         const PreparedLevel& lv = prep.level[i];
         if (lv.size == 0 || lv.offset > prep.data.size() || lv.offset + lv.size > prep.data.size()) continue;
         const uint32_t rows = static_cast<uint32_t>((lv.height + prep.block_h - 1) / prep.block_h);
         const uint64_t bpr = static_cast<uint64_t>(lv.row_blocks) * prep.block_bytes;
-        const size_t off = b.add(prep.data.data() + lv.offset, static_cast<size_t>(lv.size));
+        const size_t off = b.add_cat(0, prep.data.data() + lv.offset, static_cast<size_t>(lv.size));
         b.open("upload");
         b.keyu("id", t->id);
         b.keyu("mip", i);
@@ -784,9 +1074,13 @@ RTex* remote_texture_for_use(GpuState& g, Texture* t, bool allowUpload, bool ful
     if (!t) return nullptr;
     if (const FormatInfo* fi = format_info(t->b.format)) {
         if (fi->astc) {
+            // ASTC is not sampleable in desktop WebGPU: transcode to BC7 (or decode to RGBA8) in prepare_texture and create the
+            // GPU texture from the prepared format in upload_remote_texture.
             if (!allowUpload) return nullptr;
-            once_log(g, "astc:" + std::to_string(t->b.format), "ASTC texture format %s (id %u) needs CPU decode", fi->name, t->id);
-            return nullptr;
+            RTex& art = g.rtex[t->id];
+            if (!art.created || (fullWanted && !art.full) || t->cpu_dirty.load(std::memory_order_relaxed))
+                upload_remote_texture(g, t, art, fullWanted);
+            return art.failed ? nullptr : &art;
         }
     }
     RTex* rt = ensure_remote_texture(g, t, fullWanted);
@@ -1079,36 +1373,85 @@ std::vector<uint32_t> convert_prim_indices(int conv, const std::vector<uint32_t>
     return out;
 }
 
-struct LBind {
-    uint32_t g = 0, b = 0;
-    WgslVar var;
-    const ShaderInfo* sh = nullptr;
-    int stageId = 0;
-    const DescriptorBinding* refl = nullptr;
-    int vis = 0;
-};
-
-void add_stage_binds(GpuState& g, const ShaderInfo* sh, int stageId, int visBit,
-                     std::map<std::pair<uint32_t, uint32_t>, LBind>& merged) {
-    const ShaderWgslInfo& wi = wgsl_info(g, sh);
-    for (size_t i = 0; i < wi.vars.size(); ++i) {
-        const WgslVar& v = wi.vars[i];
-        auto key = std::make_pair(v.group, v.binding);
-        auto it = merged.find(key);
-        if (it == merged.end()) {
+bool uniform_type_storage_safe(const ShaderInfo* si, const std::string& type);
+void build_bind_plan(GpuState& g, const ShaderInfo* vs, const ShaderInfo* fs, BindPlan& bp) {
+    bp = BindPlan{};
+    bp.vs = vs; bp.fs = fs;
+    bp.vsHash = vs ? vs->hash : std::string(); bp.fsHash = fs ? fs->hash : std::string();
+    auto add = [&](const ShaderInfo* sh, int stageId, int visBit) {
+        if (!sh) return;
+        const ShaderWgslInfo& wi = wgsl_info(g, sh);
+        for (size_t i = 0; i < wi.vars.size(); ++i) {
+            const WgslVar& v = wi.vars[i];
             LBind lb;
-            lb.g = v.group;
-            lb.b = v.binding;
-            lb.var = v;
-            lb.sh = sh;
-            lb.stageId = stageId;
-            lb.refl = wi.matched[i];
-            lb.vis = visBit;
-            merged.emplace(key, lb);
-        } else {
-            it->second.vis |= visBit;
+            lb.g = v.group; lb.b = v.binding; lb.var = &v; lb.sh = sh; lb.stageId = stageId;
+            lb.refl = wi.matched[i]; lb.vis = visBit; lb.loggedFlag = nullptr;
+            bp.binds.push_back(lb);
+        }
+    };
+    add(vs, 0, 1);
+    add(fs, 1, 2);
+    std::stable_sort(bp.binds.begin(), bp.binds.end(), [](const LBind& a, const LBind& b) {
+        return a.g != b.g ? a.g < b.g : a.b < b.b;
+    });
+    size_t w = 0;
+    for (size_t i = 0; i < bp.binds.size(); ++i) {
+        if (w > 0 && bp.binds[w - 1].g == bp.binds[i].g && bp.binds[w - 1].b == bp.binds[i].b) {
+            bp.binds[w - 1].vis |= bp.binds[i].vis;
+            continue;
+        }
+        bp.binds[w++] = bp.binds[i];
+    }
+    bp.binds.resize(w);
+    // Point each binding at its shader's logged flag vector (g_wgsl_info is stable after wgsl_info()).
+    for (LBind& lb : bp.binds) {
+        if (!lb.sh || !lb.var) continue;
+        ShaderWgslInfo& si = g_wgsl_info[lb.sh];
+        size_t idx = static_cast<size_t>(lb.var - si.vars.data());
+        if (idx < si.loggedFlags.size()) lb.loggedFlag = &si.loggedFlags[idx];
+    }
+    // WebGPU allows 12 uniform buffers per shader stage: move overflowing ones to read-only storage.
+    int cu[2] = {0, 0};
+    for (const LBind& lb : bp.binds) {
+        if (lb.var->kind != 1) continue;
+        if (lb.vis & 1) ++cu[0];
+        if (lb.vis & 2) ++cu[1];
+    }
+    auto converted = [&](const LBind& lb) {
+        for (const BindUniConv& u : bp.uniConvs) if (u.g == lb.g && u.b == lb.b) return true;
+        return false;
+    };
+    auto convert = [&](const LBind& lb, int bit) {
+        if (!(lb.vis & bit) || lb.var->kind != 1 || converted(lb)) return false;
+        bp.uniConvs.push_back({lb.g, lb.b});
+        if (lb.vis & 1) --cu[0];
+        if (lb.vis & 2) --cu[1];
+        return true;
+    };
+    for (int st = 0; st < 2; ++st) {
+        const int bit = 1 << st;
+        for (const LBind& lb : bp.binds) {
+            if (cu[st] <= 12) break;
+            if ((lb.vis & bit) && lb.var->kind == 1 && lb.var->name == "nxrt_sids") convert(lb, bit);
+        }
+        for (int pass = 0; pass < 2 && cu[st] > 12; ++pass) {
+            for (const LBind& lb : bp.binds) {
+                if (cu[st] <= 12) break;
+                if (!(lb.vis & bit) || lb.var->kind != 1) continue;
+                if (pass == 0 && lb.vis != bit) continue;
+                if (lb.refl && (lb.refl->nvn.source == NvnSource::SupportBuffer || lb.refl->nvn.source == NvnSource::DriverConstants)) continue;
+                if (!uniform_type_storage_safe(lb.sh, lb.var->type)) continue;
+                convert(lb, bit);
+            }
         }
     }
+    if (!bp.uniConvs.empty())
+        once_log(g, "uconv:" + (vs ? vs->hash : std::string()) + ":" + (fs ? fs->hash : std::string()),
+                 "uniform overflow: converted %zu binding(s) to storage-read for %s/%s (v=%d f=%d)",
+                 bp.uniConvs.size(), vs ? vs->hash.c_str() : "", fs ? fs->hash.c_str() : "", cu[0], cu[1]);
+    if (cu[0] > 12 || cu[1] > 12)
+        once_log(g, "uconvfail:" + (vs ? vs->hash : std::string()) + ":" + (fs ? fs->hash : std::string()),
+                 "uniform limit still exceeded for %s/%s (v=%d f=%d)", vs ? vs->hash.c_str() : "", fs ? fs->hash.c_str() : "", cu[0], cu[1]);
 }
 
 void skip_draw(GpuState& g, const std::string& reason) {
@@ -1128,15 +1471,21 @@ const char* cull_name(int face) {
     }
 }
 
-bool program_uses_resource_table(const Program* prog) {
+bool program_uses_resource_table(GpuState& g, const Program* prog) {
     if (!prog) return false;
     for (int k = 0; k < 2; ++k) {
         const ShaderInfo* si = prog->stage[k];
         if (!si) continue;
-        if (si->wgsl.find("getResource<") != std::string::npos) return true;
-        for (const DescriptorBinding& b : si->refl.bindings) {
-            if (b.nvn.source == NvnSource::TexturePoolArray || b.nvn.source == NvnSource::SamplerPoolArray) return true;
+        ShaderWgslInfo& wi = g_wgsl_info[si];
+        if (!wi.rtScanned) {
+            wi.rtScanned = true;
+            bool u = si->wgsl.find("getResource<") != std::string::npos;
+            if (!u)
+                for (const DescriptorBinding& b : si->refl.bindings)
+                    if (b.nvn.source == NvnSource::TexturePoolArray || b.nvn.source == NvnSource::SamplerPoolArray) { u = true; break; }
+            wi.usesRT = u;
         }
+        if (wi.usesRT) return true;
     }
     return false;
 }
@@ -1423,6 +1772,99 @@ std::string rewrite_depth_sample_calls(const std::string& code, const std::set<s
 }
 
 static bool wgsl_call_uses_var(const std::string& code, const char* fn, const std::string& var);
+static void insert_wgsl_helpers(std::string& code, const std::string& helper);
+
+static bool swz_identity(const std::array<int, 4>& s) {
+    return s[0] == NVN_TEXTURE_SWIZZLE_R && s[1] == NVN_TEXTURE_SWIZZLE_G && s[2] == NVN_TEXTURE_SWIZZLE_B && s[3] == NVN_TEXTURE_SWIZZLE_A;
+}
+
+static std::array<int, 4> effective_tex_swizzle(const Texture* t, const TexHandleRes& res) {
+    std::array<int, 4> s = {NVN_TEXTURE_SWIZZLE_R, NVN_TEXTURE_SWIZZLE_G, NVN_TEXTURE_SWIZZLE_B, NVN_TEXTURE_SWIZZLE_A};
+    if (t) for (int k = 0; k < 4; ++k) s[k] = t->b.swizzle[k];
+    if (res.has_view && res.view.has_swizzle) for (int k = 0; k < 4; ++k) s[k] = res.view.swizzle[k];
+    return s;
+}
+
+static std::string swz_helper_name(const std::array<int, 4>& s) {
+    std::string n = "nxrt_swz";
+    for (int k = 0; k < 4; ++k) n += std::to_string(s[k]);
+    return n;
+}
+
+static std::string swz_helper_src(const std::array<int, 4>& s) {
+    const char* comp[6] = {"0.0", "1.0", "v.x", "v.y", "v.z", "v.w"};
+    const std::string name = swz_helper_name(s);
+    std::string src = "\nfn " + name + "(v: vec4<f32>) -> vec4<f32> { return vec4<f32>(";
+    for (int k = 0; k < 4; ++k) {
+        if (k) src += ", ";
+        const int c = s[k];
+        src += (c >= 0 && c < 6) ? comp[c] : (k == 3 ? "1.0" : "0.0");
+    }
+    src += "); }\n";
+    return src;
+}
+
+// Apply the NVN texture/view component swizzle to every sample/gather/load of the mapped WGSL texture variables.
+// WebGPU texture views have no component swizzle, so the shader variant materialises it on the sampled vector.
+static std::string rewrite_swizzled_samples(const std::string& codeIn, const std::map<std::string, std::array<int, 4>>& swzNames) {
+    if (swzNames.empty()) return codeIn;
+    const size_t npos = std::string::npos;
+    std::string out;
+    out.reserve(codeIn.size() + 1024);
+    size_t i = 0;
+    const auto ident = [](char c) { return std::isalnum(static_cast<unsigned char>(c)) || c == '_'; };
+    while (i < codeIn.size()) {
+        size_t p = npos;
+        for (const char* pat : {"textureSample", "textureGather", "textureLoad"}) {
+            size_t q = codeIn.find(pat, i);
+            if (q != npos && q < p) p = q;
+        }
+        if (p == npos) { out.append(codeIn, i, npos); break; }
+        size_t e = p;
+        while (e < codeIn.size() && ident(codeIn[e])) ++e;
+        const std::string fn = codeIn.substr(p, e - p);
+        if (fn.compare(0, 18, "textureSampleCompare") == 0 || fn == "textureSampleCompareLevel" ||
+            (p > 0 && ident(codeIn[p - 1]))) {
+            out.append(codeIn, i, e - i); i = e; continue;
+        }
+        size_t q = e;
+        while (q < codeIn.size() && std::isspace(static_cast<unsigned char>(codeIn[q]))) ++q;
+        if (q >= codeIn.size() || codeIn[q] != '(') { out.append(codeIn, i, e - i); i = e; continue; }
+        size_t a = q + 1;
+        while (a < codeIn.size() && std::isspace(static_cast<unsigned char>(codeIn[a]))) ++a;
+        size_t ae = a;
+        while (ae < codeIn.size() && ident(codeIn[ae])) ++ae;
+        const std::string vname = codeIn.substr(a, ae - a);
+        auto si = swzNames.find(vname);
+        if (si == swzNames.end()) { out.append(codeIn, i, e - i); i = e; continue; }
+        int depth = 0; size_t j = q + 1;
+        for (; j < codeIn.size(); ++j) {
+            if (codeIn[j] == '(') ++depth;
+            else if (codeIn[j] == ')') { if (depth == 0) break; --depth; }
+        }
+        if (j >= codeIn.size()) { out.append(codeIn, i, npos); break; }
+        out.append(codeIn, i, p - i);
+        out += swz_helper_name(si->second) + "(";
+        out.append(codeIn, p, j + 1 - p);
+        out += ")";
+        i = j + 1;
+    }
+    return out;
+}
+
+static bool var_is_integer_texture(const std::string& code, const std::string& name) {
+    size_t vp = code.find("var " + name);
+    if (vp == std::string::npos) return false;
+    size_t semi = code.find(';', vp);
+    if (semi == std::string::npos) return false;
+    std::string decl = code.substr(vp, semi - vp);
+    return decl.find("<u32>") != std::string::npos || decl.find("<i32>") != std::string::npos;
+}
+
+static std::string rewrite_swizzled_samples_u32(const std::string& codeIn, const std::map<std::string, std::array<int, 4>>& swzNames) {
+    // (integer-backed texture variables use a u32-vector helper; not yet needed for the float-sampled font/UI cases)
+    return rewrite_swizzled_samples(codeIn, swzNames);
+}
 
 // Chrome's Tint crashes in the GPU process when getResource<sampler>(...) is passed directly to textureSample or another
 // function. Hoisting each call into a local `let v: sampler = ...;` statement right before the line compiles and runs.
@@ -1491,14 +1933,17 @@ static bool hoist_resource_samplers(std::string& code, int& count) {
 static std::string wgpu_storage_format(const std::string& actual);
 
 std::string specialize_shader_wgsl(const ShaderInfo* si, const std::set<std::pair<uint32_t, uint32_t>>& depthKeys,
-                                   const std::map<std::pair<uint32_t, uint32_t>, std::string>& intKeys, bool& changed, int& callsOut) {
+                                   const std::map<std::pair<uint32_t, uint32_t>, std::string>& intKeys,
+                                   const std::map<std::pair<uint32_t, uint32_t>, std::array<int, 4>>& swzKeys,
+                                   bool& changed, int& callsOut) {
     changed = false;
     callsOut = 0;
-    if (!si || (depthKeys.empty() && intKeys.empty()) || si->wgsl.empty()) return si ? si->wgsl : std::string();
+    if (!si || (depthKeys.empty() && intKeys.empty() && swzKeys.empty()) || si->wgsl.empty()) return si ? si->wgsl : std::string();
     std::vector<WgslVar> vars;
     parse_wgsl_vars(si->wgsl, vars);
     std::set<std::string> names, intNames;
     std::map<std::string, std::string> intScalar;
+    std::map<std::string, std::array<int, 4>> swzNames;
     for (const WgslVar& v : vars) {
         if (depthKeys.count({v.group, v.binding}) && strip_ws_str(v.type) == "texture_2d<f32>") names.insert(v.name);
         auto ii = intKeys.find({v.group, v.binding});
@@ -1509,8 +1954,10 @@ std::string specialize_shader_wgsl(const ShaderInfo* si, const std::set<std::pai
                 intScalar[v.name] = ii->second;
             }
         }
+        auto sii = swzKeys.find({v.group, v.binding});
+        if (sii != swzKeys.end() && !swz_identity(sii->second)) swzNames[v.name] = sii->second;
     }
-    if (names.empty() && intNames.empty()) return si->wgsl;
+    if (names.empty() && intNames.empty() && swzNames.empty()) return si->wgsl;
     std::string code = si->wgsl;
     for (const std::string& n : intNames) {
         size_t vp = code.find("var " + n);
@@ -1542,10 +1989,10 @@ std::string specialize_shader_wgsl(const ShaderInfo* si, const std::set<std::pai
             changed = true;
         }
     }
-    if (!depthChanged) return code;
-    bool unsupported = false;
-    code = rewrite_depth_sample_calls(code, names, callsOut, unsupported);
-    static const char* helper = R"WGSL(
+    if (depthChanged) {
+        bool unsupported = false;
+        code = rewrite_depth_sample_calls(code, names, callsOut, unsupported);
+        static const char* helper = R"WGSL(
 fn nxrt_depth_sample(t: texture_depth_2d, uv: vec2<f32>, lvl: i32) -> vec4<f32> {
   let lv = max(lvl, 0);
   let dims = vec2<i32>(textureDimensions(t, lv));
@@ -1562,18 +2009,20 @@ fn nxrt_depth_sample(t: texture_depth_2d, uv: vec2<f32>, lvl: i32) -> vec4<f32> 
   return vec4<f32>(v, v, v, v);
 }
 )WGSL";
-    size_t ins = 0, pos = 0;
-    while (pos < code.size()) {
-        size_t eol = code.find('\n', pos);
-        if (eol == std::string::npos) break;
-        const std::string line = trim_copy_str(code.substr(pos, eol - pos));
-        if (line.empty() || line.rfind("//", 0) == 0 || line.rfind("enable ", 0) == 0 || line.rfind("diagnostic(", 0) == 0 || line.rfind("requires ", 0) == 0) {
-            pos = eol + 1; ins = pos; continue;
-        }
-        break;
+        insert_wgsl_helpers(code, helper);
+        if (unsupported) callsOut = -callsOut - 1;
     }
-    code.insert(ins, helper);
-    if (unsupported) callsOut = -callsOut - 1;
+    if (!swzNames.empty()) {
+        code = rewrite_swizzled_samples(code, swzNames);
+        std::set<std::string> emitted;
+        std::string helpers;
+        for (const auto& kv : swzNames) {
+            const std::string hn = swz_helper_name(kv.second);
+            if (emitted.insert(hn).second) helpers += swz_helper_src(kv.second);
+        }
+        if (!helpers.empty()) insert_wgsl_helpers(code, helpers);
+    }
+    changed = code != si->wgsl;
     return code;
 }
 
@@ -1591,9 +2040,12 @@ void replay_graphics_draw(GpuState& g, const DrawInput& di) {
         skip_draw(g, vs->wgsl.empty() ? ("no-vs-wgsl:" + vs->hash) : ("no-fs-wgsl:" + fs->hash));
         return;
     }
+    const double d_t0 = prof_ms();
+    double d_mark = d_t0;
+    ++g.prof_d_n;
     const std::string pairKey = vs->hash + "/" + fs->hash;
     ++st.draws_by_shaders[pairKey];
-    const bool usesRT = program_uses_resource_table(prog);
+    const bool usesRT = program_uses_resource_table(g, prog);
 
     // topology
     const char* topo = nullptr;
@@ -1624,33 +2076,85 @@ void replay_graphics_draw(GpuState& g, const DrawInput& di) {
     uint32_t firstVertex = 0;
     uint32_t maxIndexUsed = 0;
     if (indexed) {
-        std::vector<uint32_t> idx;
-        if (di.indexed) {
-            const uint32_t isz = di.index_type == NVN_INDEX_TYPE_UNSIGNED_BYTE ? 1
-                                 : di.index_type == NVN_INDEX_TYPE_UNSIGNED_INT ? 4 : 2;
-            const uint64_t bytes = static_cast<uint64_t>(di.count) * isz;
+        const uint32_t isz = di.index_type == NVN_INDEX_TYPE_UNSIGNED_BYTE ? 1
+                             : di.index_type == NVN_INDEX_TYPE_UNSIGNED_INT ? 4 : 2;
+        if (di.indexed && conv == 0) {
+            // Direct index copy (no primitive conversion): preserve uint16/uint32 buffers as-is and convert the rare
+            // uint8 buffers to uint16 instead of widening everything to uint32.
             if (!di.index_address) { skip_draw(g, "zero-index-address"); return; }
-            std::vector<uint8_t> raw(static_cast<size_t>(bytes));
-            GREED(g, di.index_address, raw.data(), static_cast<size_t>(bytes));
-            idx.resize(di.count);
-            for (uint32_t k = 0; k < di.count; ++k) {
-                if (isz == 1) idx[k] = raw[k];
-                else if (isz == 2) { uint16_t v; std::memcpy(&v, raw.data() + k * 2, 2); idx[k] = v; }
-                else { uint32_t v; std::memcpy(&v, raw.data() + k * 4, 4); idx[k] = v; }
+            const BatchDedupeKey ikey{di.index_address, di.count, static_cast<uint64_t>(di.index_type), 0};
+            const std::string fmt = isz == 4 ? "uint32" : "uint16";
+            auto hit = g.ib_dedupe.find(ikey);
+            if (hit != g.ib_dedupe.end()) {
+                indexOff = hit->second.off; indexLen = hit->second.len; maxIndexUsed = hit->second.maxIdx;
+                indexFmt = fmt; drawCount = di.count;
+            } else {
+                const uint64_t bytes = static_cast<uint64_t>(di.count) * isz;
+                if (bytes > (64ull << 20)) { skip_draw(g, "ib-huge"); return; }
+                uint32_t mx = 0;
+                if (isz == 1) {
+                    uint8_t* raw = g.scratch_bytes(static_cast<size_t>(bytes));
+                    GREED(g, di.index_address, raw, static_cast<size_t>(bytes));
+                    std::vector<uint16_t> out(di.count);
+                    for (uint32_t k = 0; k < di.count; ++k) { out[k] = raw[k]; if (raw[k] > mx) mx = raw[k]; }
+                    indexOff = g.batch.add_cat(1, out.data(), out.size() * 2);
+                    indexLen = static_cast<uint32_t>(out.size() * 2);
+                } else if (isz == 2) {
+                    uint8_t* raw = g.scratch_bytes(static_cast<size_t>(bytes));
+                    GREED(g, di.index_address, raw, static_cast<size_t>(bytes));
+                    for (uint32_t k = 0; k < di.count; ++k) { uint16_t v; std::memcpy(&v, raw + k * 2, 2); if (v > mx) mx = v; }
+                    indexOff = g.batch.add_cat(1, raw, static_cast<size_t>(bytes));
+                    indexLen = static_cast<uint32_t>(bytes);
+                } else {
+                    uint8_t* raw = g.scratch_bytes(static_cast<size_t>(bytes));
+                    GREED(g, di.index_address, raw, static_cast<size_t>(bytes));
+                    for (uint32_t k = 0; k < di.count; ++k) { uint32_t v; std::memcpy(&v, raw + k * 4, 4); if (v > mx) mx = v; }
+                    indexOff = g.batch.add_cat(1, raw, static_cast<size_t>(bytes));
+                    indexLen = static_cast<uint32_t>(bytes);
+                }
+                maxIndexUsed = mx;
+                indexFmt = fmt; drawCount = di.count;
+                g.ib_dedupe[ikey] = {indexOff, indexLen, mx};
             }
         } else {
-            idx.resize(di.count);
-            for (uint32_t k = 0; k < di.count; ++k) idx[k] = di.first + k;
+            const BatchDedupeKey ikey{di.indexed ? di.index_address : static_cast<uint64_t>(di.first), di.count,
+                                      di.indexed ? static_cast<uint64_t>(di.index_type) : 0ull,
+                                      static_cast<uint64_t>(conv) | (di.indexed ? 4ull : 0ull)};
+            auto hit = g.ib_dedupe.find(ikey);
+            if (hit != g.ib_dedupe.end()) {
+                indexOff = hit->second.off; indexLen = hit->second.len; maxIndexUsed = hit->second.maxIdx;
+                indexFmt = "uint32"; drawCount = hit->second.len / 4;
+            } else {
+                std::vector<uint32_t> idx;
+                if (di.indexed) {
+                    const uint64_t bytes = static_cast<uint64_t>(di.count) * isz;
+                    if (!di.index_address) { skip_draw(g, "zero-index-address"); return; }
+                    std::vector<uint8_t> raw(static_cast<size_t>(bytes));
+                    GREED(g, di.index_address, raw.data(), static_cast<size_t>(bytes));
+                    idx.resize(di.count);
+                    for (uint32_t k = 0; k < di.count; ++k) {
+                        if (isz == 1) idx[k] = raw[k];
+                        else if (isz == 2) { uint16_t v; std::memcpy(&v, raw.data() + k * 2, 2); idx[k] = v; }
+                        else { uint32_t v; std::memcpy(&v, raw.data() + k * 4, 4); idx[k] = v; }
+                    }
+                } else {
+                    idx.resize(di.count);
+                    for (uint32_t k = 0; k < di.count; ++k) idx[k] = di.first + k;
+                }
+                if (conv) {
+                    idx = convert_prim_indices(conv, idx);
+                    if (idx.empty()) { skip_draw(g, "empty-conv"); return; }
+                }
+                uint32_t mx = 0;
+                for (uint32_t v : idx) if (v > mx) mx = v;
+                indexOff = g.batch.add_cat(1, idx.data(), idx.size() * 4);
+                indexLen = static_cast<uint32_t>(idx.size() * 4);
+                maxIndexUsed = mx;
+                indexFmt = "uint32";
+                drawCount = static_cast<uint32_t>(idx.size());
+                g.ib_dedupe[ikey] = {indexOff, indexLen, mx};
+            }
         }
-        if (conv) {
-            idx = convert_prim_indices(conv, idx);
-            if (idx.empty()) { skip_draw(g, "empty-conv"); return; }
-        }
-        for (uint32_t v : idx) if (v > maxIndexUsed) maxIndexUsed = v;
-        indexOff = g.batch.add(idx.data(), idx.size() * 4);
-        indexLen = static_cast<uint32_t>(idx.size() * 4);
-        indexFmt = "uint32";
-        drawCount = static_cast<uint32_t>(idx.size());
         baseVertex = di.indexed ? di.base_vertex : 0;
         firstVertex = 0;
     } else {
@@ -1658,8 +2162,10 @@ void replay_graphics_draw(GpuState& g, const DrawInput& di) {
         baseVertex = 0;
     }
 
+    { const double t = prof_ms(); g.prof_d_ib += t - d_mark; d_mark = t; }
     // vertex streams / attributes of the shader
-    struct VBB { int nvnSlot; bool dummy; uint32_t stride; bool inst; };
+    struct VBBComp { int nvnSlot; uint32_t stride; uint32_t off; };
+    struct VBB { int nvnSlot; bool dummy; uint32_t stride; bool inst; std::vector<VBBComp> extra; };
     struct VBA { int loc; int slot; uint32_t off; const char* fmt; };
     std::vector<VBB> vbs;
     std::vector<VBA> vattrs;
@@ -1715,6 +2221,33 @@ void replay_graphics_draw(GpuState& g, const DrawInput& di) {
             }
         }
     }
+    // WebGPU exposes at most 8 vertex buffer slots, but NVN shaders can consume more vertex streams (some FFW meshes
+    // use 9).  Interleave two same-step streams into one wider stream and shift the second stream's attribute offsets.
+    while (static_cast<int>(vbs.size()) + (needDummy ? 1 : 0) > 8) {
+        int mi = -1, mj = -1;
+        for (int i = 0; i < static_cast<int>(vbs.size()) && mi < 0; ++i) {
+            if (vbs[i].dummy) continue;
+            for (int j = i + 1; j < static_cast<int>(vbs.size()); ++j) {
+                if (vbs[j].dummy || vbs[j].inst != vbs[i].inst) continue;
+                if (static_cast<uint64_t>(vbs[i].stride) + vbs[j].stride > 2048) continue;
+                mi = i; mj = j; break;
+            }
+        }
+        if (mi < 0) break;
+        const int slotA = vbs[mi].nvnSlot, slotB = vbs[mj].nvnSlot;
+        const uint32_t oldStride = vbs[mi].stride;
+        const uint32_t addStride = vbs[mj].stride;
+        vbs[mi].extra.push_back({vbs[mj].nvnSlot, addStride, oldStride});
+        for (const VBBComp& c : vbs[mj].extra) vbs[mi].extra.push_back({c.nvnSlot, c.stride, oldStride + c.off});
+        vbs[mi].stride = oldStride + addStride;
+        for (VBA& a : vattrs) {
+            if (a.slot == mj) { a.slot = mi; a.off += oldStride; }
+            else if (a.slot > mj) --a.slot;
+        }
+        vbs.erase(vbs.begin() + mj);
+        once_log(g, "vbmerge:" + vs->hash, "merged NVN vertex streams %d+%d into one slot (stride %u+%u=%u) for %s",
+                 slotA, slotB, oldStride, addStride, vbs[mi].stride, vs->hash.c_str());
+    }
     int dummySlot = -1;
     if (needDummy) {
         if (vbs.size() >= 8) {
@@ -1739,6 +2272,7 @@ void replay_graphics_draw(GpuState& g, const DrawInput& di) {
         return;
     }
 
+    { const double t = prof_ms(); g.prof_d_vb += t - d_mark; d_mark = t; }
     // render targets
     struct RTarget { uint32_t id = 0, mip = 0, layer = 0; std::string fmt; };
     std::vector<RTarget> rts;
@@ -1808,72 +2342,38 @@ void replay_graphics_draw(GpuState& g, const DrawInput& di) {
     for (uint32_t i = 0; i < rts.size(); ++i) if (rts[i].id) nonNullColors = i + 1;
     const uint32_t targetCount = std::min<uint32_t>(8, std::max(nonNullColors, maxOut));
 
-    // bindings
-    std::map<std::pair<uint32_t, uint32_t>, LBind> merged;
-    add_stage_binds(g, vs, 0, 1, merged);
-    add_stage_binds(g, fs, 1, 2, merged);
+    { const double t = prof_ms(); g.prof_d_rt += t - d_mark; d_mark = t; }
+    // bindings: merged VS/FS binding list + uniform overflow conversions only depend on the shader pair
+    const BindPlan* bpPtr = nullptr;
+    {
+        ShaderPairKey spk{vs, fs};
+        auto bit = g.bind_plans.find(spk);
+        if (bit != g.bind_plans.end() && bit->second.vsHash == vs->hash && bit->second.fsHash == fs->hash) {
+            bpPtr = &bit->second;
+        } else {
+            BindPlan fresh;
+            build_bind_plan(g, vs, fs, fresh);
+            bpPtr = &(g.bind_plans[spk] = std::move(fresh));
+        }
+    }
+    const BindPlan& bp = *bpPtr;
+    const std::vector<BindUniConv>& uniConvs = bp.uniConvs;
     std::set<std::pair<uint32_t, uint32_t>> depthFloatKeys;
     std::map<std::pair<uint32_t, uint32_t>, std::string> intFloatKeys;
+    std::map<std::pair<uint32_t, uint32_t>, std::array<int, 4>> swizzleKeys;
     struct StxVarRewrite { int stageId; std::string name, fmt; };
     std::vector<StxVarRewrite> stxVarRewrites;   // storage texture declarations whose WGSL format/access must change
-    struct UniConv { uint32_t g, b; };
-    std::vector<UniConv> uniConvs;               // uniform bindings moved to read-only storage (WebGPU allows 12 per stage)
-    {
-        int cu[2] = {0, 0};
-        for (const auto& kv : merged) {
-            const LBind& lb = kv.second;
-            if (lb.var.space != "uniform") continue;
-            if (lb.vis & 1) ++cu[0];
-            if (lb.vis & 2) ++cu[1];
-        }
-        auto converted = [&](const LBind& lb) {
-            for (const UniConv& u : uniConvs) if (u.g == lb.g && u.b == lb.b) return true;
-            return false;
-        };
-        auto convert = [&](const LBind& lb, int bit) {
-            if (!(lb.vis & bit) || lb.var.space != "uniform" || converted(lb)) return false;
-            uniConvs.push_back({lb.g, lb.b});
-            if (lb.vis & 1) --cu[0];
-            if (lb.vis & 2) --cu[1];
-            return true;
-        };
-        for (int st = 0; st < 2; ++st) {
-            const int bit = 1 << st;
-            for (const auto& kv : merged) {
-                const LBind& lb = kv.second;
-                if (cu[st] <= 12) break;
-                if ((lb.vis & bit) && lb.var.space == "uniform" && lb.var.name == "nxrt_sids") convert(lb, bit);
-            }
-            for (int pass = 0; pass < 2 && cu[st] > 12; ++pass) {
-                for (const auto& kv : merged) {
-                    if (cu[st] <= 12) break;
-                    const LBind& lb = kv.second;
-                    if (!(lb.vis & bit) || lb.var.space != "uniform") continue;
-                    if (pass == 0 && lb.vis != bit) continue;
-                    if (lb.refl && (lb.refl->nvn.source == NvnSource::SupportBuffer || lb.refl->nvn.source == NvnSource::DriverConstants)) continue;
-                    if (!uniform_type_storage_safe(lb.sh, lb.var.type)) continue;
-                    convert(lb, bit);
-                }
-            }
-        }
-        if (!uniConvs.empty())
-            once_log(g, "uconv:" + vs->hash + ":" + fs->hash, "uniform overflow: converted %zu binding(s) to storage-read for %s/%s (v=%d f=%d)",
-                     uniConvs.size(), vs->hash.c_str(), fs->hash.c_str(), cu[0], cu[1]);
-        if (cu[0] > 12 || cu[1] > 12)
-            once_log(g, "uconvfail:" + vs->hash + ":" + fs->hash, "uniform limit still exceeded for %s/%s (v=%d f=%d)",
-                     vs->hash.c_str(), fs->hash.c_str(), cu[0], cu[1]);
-    }
 
     Batch& b = g.batch;
     std::string layoutJson, bindsJson, pkey = "v4|" + vs->hash + "|" + fs->hash + "|" + topo + "|";
-    std::map<std::string, std::string> varSampleType;   // WGSL texture var base name -> sample type (for paired samplers)
+    layoutJson.reserve(384); bindsJson.reserve(512); pkey.reserve(1024);
+    std::vector<std::pair<const std::string*, const char*>> varSampleType;   // WGSL texture var base -> sample type name (for paired samplers)
     if (indexed && std::strcmp(topo, "triangle-strip") == 0) pkey += "s" + indexFmt;
     auto addLayout = [&](const std::string& s) { if (!layoutJson.empty()) layoutJson += ','; layoutJson += s; };
     auto addBind = [&](const std::string& s) { if (!bindsJson.empty()) bindsJson += ','; bindsJson += s; };
 
-    for (const auto& kv : merged) {
-        const LBind& lb = kv.second;
-        const WgslVar& v = lb.var;
+    for (const LBind& lb : bp.binds) {
+        const WgslVar& v = *lb.var;
         const std::string& ty = v.type;
         const DescriptorBinding* rb = lb.refl;
         if (v.space == "uniform") {
@@ -1896,14 +2396,14 @@ void replay_graphics_draw(GpuState& g, const DrawInput& di) {
                             }
                         }
                     }
-                    off = b.add(sv.data(), sv.size() * 4);
+                    off = b.add_cat(2, sv.data(), sv.size() * 4);
                     len = static_cast<uint32_t>(sv.size() * 4);
                 } else zero = true;
             } else if (rb && rb->nvn.source == NvnSource::SupportBuffer) marker = 1;
             else if (rb && rb->nvn.source == NvnSource::DriverConstants) marker = 2;
             else if (rb && rb->nvn.source == NvnSource::ConstantData) {
                 if (!lb.sh->constants.empty()) {
-                    off = b.add(lb.sh->constants.data(), lb.sh->constants.size());
+                    off = b.add_cat(2, lb.sh->constants.data(), lb.sh->constants.size());
                     len = static_cast<uint32_t>(lb.sh->constants.size());
                 } else zero = true;
             } else if (rb && rb->nvn.source == NvnSource::UniformBlock) {
@@ -1911,20 +2411,20 @@ void replay_graphics_draw(GpuState& g, const DrawInput& di) {
                 if (idx >= 0 && idx < 16 && lb.stageId >= 0 && lb.stageId < 6 && g.ubo[lb.stageId][idx].addr &&
                     g.ubo[lb.stageId][idx].size) {
                     const uint32_t n = static_cast<uint32_t>(std::min<uint64_t>(g.ubo[lb.stageId][idx].size, 65536));
-                    std::vector<uint8_t> tmp(n);
-                    GREED(g, g.ubo[lb.stageId][idx].addr, tmp.data(), n);
-                    off = b.add(tmp.data(), n);
+                    uint8_t* tmp = g.tmp_bytes(n);
+                    GREED(g, g.ubo[lb.stageId][idx].addr, tmp, n);
+                    off = b.add_cat(2, tmp, n);
                     len = n;
                 } else zero = true;
             } else if (rb && rb->nvn.source == NvnSource::PushConstants) {
                 const int slot = rb->nvn.index;
                 if (slot >= 0 && slot < 8) {
-                    off = b.add(g.push_gfx[slot], 256);
+                    off = b.add_cat(2, g.push_gfx[slot], 256);
                     len = 256;
                 } else zero = true;
             } else zero = true;
             const bool uniConv = [&] {
-                for (const UniConv& u : uniConvs) if (u.g == lb.g && u.b == lb.b) return true;
+                for (const BindUniConv& u : uniConvs) if (u.g == lb.g && u.b == lb.b) return true;
                 return false;
             }();
             Frag lf;
@@ -1951,34 +2451,38 @@ void replay_graphics_draw(GpuState& g, const DrawInput& di) {
             const int idx = rb ? rb->nvn.index : -1;
             std::string dirtyAddr;
             uint32_t dirtySize = 0;
+            std::string uploadAddr;
+            uint32_t uploadAddrSize = 0;
+            auto resolveBuf = [&](uint64_t addr, uint64_t size) {
+                const uint64_t want = std::min<uint64_t>(size, 64ull << 20);
+                const uint32_t n = static_cast<uint32_t>((want + 3) & ~3ull);
+                if (n == 0) { zero = true; return; }
+                const std::string key = storage_buf_key(addr, n);
+                if (g.gpu_buf_dirty.count(key) || (n <= kGpuSyncMax && g.small_shadow.count(key))) {
+                    bool usedShadow = false;
+                    buf_use_shadow(g, key, addr, n, usedShadow);
+                    if (usedShadow) { dirtyAddr = key; dirtySize = n; return; }
+                    uint8_t* tmp = g.tmp_bytes(n);
+                    std::memset(tmp, 0, n);
+                    GREED(g, addr, tmp, static_cast<size_t>(want));
+                    off = b.add_cat(3, tmp, n); len = n;
+                    uploadAddr = key; uploadAddrSize = n;
+                    return;
+                }
+                uint8_t* tmp = g.tmp_bytes(n);
+                std::memset(tmp, 0, n);
+                GREED(g, addr, tmp, static_cast<size_t>(want));
+                off = b.add_cat(3, tmp, n); len = n;
+            };
             if (rb && rb->nvn.source == NvnSource::UniformAsStorage && idx >= 0 && idx < 16 && lb.stageId >= 0 && lb.stageId < 6 &&
                 g.ubo[lb.stageId][idx].addr && g.ubo[lb.stageId][idx].size) {
-                const uint64_t want = std::min<uint64_t>(g.ubo[lb.stageId][idx].size, 64ull << 20);
-                const uint32_t n = static_cast<uint32_t>((want + 3) & ~3ull);
-                const std::string key = storage_buf_key(g.ubo[lb.stageId][idx].addr, n);
-                if (g.gpu_buf_dirty.count(key)) { dirtyAddr = key; dirtySize = n; }
-                else {
-                    std::vector<uint8_t> tmp(n, 0);
-                    GREED(g, g.ubo[lb.stageId][idx].addr, tmp.data(), static_cast<size_t>(want));
-                    off = b.add(tmp.data(), n); len = n;
-                }
-                if (n == 0) zero = true;
+                resolveBuf(g.ubo[lb.stageId][idx].addr, g.ubo[lb.stageId][idx].size);
             } else if (idx >= 0 && idx < 16 && lb.stageId >= 0 && lb.stageId < 6 && g.ssbo[lb.stageId][idx].addr &&
                 g.ssbo[lb.stageId][idx].size) {
-                const uint64_t want = std::min<uint64_t>(g.ssbo[lb.stageId][idx].size, 64ull << 20);
                 if (g.ssbo[lb.stageId][idx].size > (64ull << 20))
                     once_log(g, "ssbo-cap:" + lb.sh->hash, "storage buffer of %s larger than 64 MiB (%llu) truncated", lb.sh->hash.c_str(),
                              static_cast<unsigned long long>(g.ssbo[lb.stageId][idx].size));
-                const uint32_t n = static_cast<uint32_t>((want + 3) & ~3ull);
-                const std::string key = storage_buf_key(g.ssbo[lb.stageId][idx].addr, n);
-                if (g.gpu_buf_dirty.count(key)) { dirtyAddr = key; dirtySize = n; }
-                else {
-                    std::vector<uint8_t> tmp(n, 0);
-                    GREED(g, g.ssbo[lb.stageId][idx].addr, tmp.data(), static_cast<size_t>(want));
-                    off = b.add(tmp.data(), n);
-                    len = n;
-                    if (n == 0) zero = true;
-                }
+                resolveBuf(g.ssbo[lb.stageId][idx].addr, g.ssbo[lb.stageId][idx].size);
             } else zero = true;
             Frag lf;
             lf.num("g", lb.g).num("b", lb.b).str("k", "s").boolean("ro", ro).num("vis", lb.vis);
@@ -1987,7 +2491,10 @@ void replay_graphics_draw(GpuState& g, const DrawInput& di) {
             bf.num("g", lb.g).num("b", lb.b);
             if (zero) bf.boolean("z", true);
             else if (!dirtyAddr.empty()) bf.str("addr", dirtyAddr).num("size", dirtySize);
-            else bf.num("off", off).num("len", len);
+            else {
+                if (!uploadAddr.empty()) bf.str("addr", uploadAddr).num("size", uploadAddrSize);
+                bf.num("off", off).num("len", len);
+            }
             addBind(bf.done());
             pkey += ro ? "|sr" : "|sw";
             continue;
@@ -2000,30 +2507,31 @@ void replay_graphics_draw(GpuState& g, const DrawInput& di) {
             if (rb) resolve_tex_handle(g, lb.stageId, *rb, res);
             const bool cmp = ty == "sampler_comparison";
             bool nonFiltering = false;
-            {
-                std::string base = v.name;
-                if (base.size() > 8 && base.compare(base.size() - 8, 8, "_sampler") == 0) base.resize(base.size() - 8);
-                else if (base.size() > 4 && base.compare(base.size() - 4, 4, "_smp") == 0) base.resize(base.size() - 4);
-                auto stit = varSampleType.find(base);
-                if (stit != varSampleType.end() && (stit->second == "unfilterable-float" || stit->second == "sint" || stit->second == "uint"))
-                    nonFiltering = true;
+            for (const auto& kv : varSampleType) {
+                if (*kv.first != v.base) continue;
+                nonFiltering = kv.second[0] == 'u' || kv.second[0] == 's';   // "uint" / "unfilterable-float" / "sint"
+                break;
             }
             SamplerInfo smp{};
             bool have = res.has_smp;
+            if (!lb.loggedFlag || !(*lb.loggedFlag & 1))
             {
+                if (lb.loggedFlag) *lb.loggedFlag |= 1;
                 std::string key = "smpres:" + lb.sh->hash + ":" + std::to_string(lb.stageId) + ":" + std::to_string(lb.b);
-                const RTex* srt = nullptr;
-                if (res.hold) { auto rit = g.rtex.find(res.hold->id); if (rit != g.rtex.end()) srt = &rit->second; }
-                std::string msg = std::string("SAMPLER ") + lb.sh->hash + " " + v.name + " b" + std::to_string(lb.b) +
-                                  ": tex=" + std::to_string(res.hold ? res.hold->id : 0) + " " +
-                                  std::to_string(res.hold ? res.hold->b.width : 0) + "x" + std::to_string(res.hold ? res.hold->b.height : 0) +
-                                  " layers=" + std::to_string(res.has_view ? res.view.min_layer : -1) + "/" +
-                                  std::to_string(res.has_view ? res.view.num_layers : -1) + " mip=" +
-                                  std::to_string(res.has_view ? res.view.min_level : -1) + "/" +
-                                  std::to_string(res.has_view ? res.view.num_levels : -1) + " sid=" + std::to_string(res.sid) +
-                                  " wgslfmt=" + std::string(srt ? srt->format.c_str() : "none") + (srt ? (srt->full ? " full" : " ro") : "") +
-                                  (srt ? (srt->uploadedOnce ? " upl" : " noupl") : "");
-                once_log(g, key, "%s", msg.c_str());
+                if (!once_known(g, key)) {
+                    const RTex* srt = nullptr;
+                    if (res.hold) { auto rit = g.rtex.find(res.hold->id); if (rit != g.rtex.end()) srt = &rit->second; }
+                    std::string msg = std::string("SAMPLER ") + lb.sh->hash + " " + v.name + " b" + std::to_string(lb.b) +
+                                      ": tex=" + std::to_string(res.hold ? res.hold->id : 0) + " " +
+                                      std::to_string(res.hold ? res.hold->b.width : 0) + "x" + std::to_string(res.hold ? res.hold->b.height : 0) +
+                                      " layers=" + std::to_string(res.has_view ? res.view.min_layer : -1) + "/" +
+                                      std::to_string(res.has_view ? res.view.num_layers : -1) + " mip=" +
+                                      std::to_string(res.has_view ? res.view.min_level : -1) + "/" +
+                                      std::to_string(res.has_view ? res.view.num_levels : -1) + " sid=" + std::to_string(res.sid) +
+                                      " wgslfmt=" + std::string(srt ? srt->format.c_str() : "none") + (srt ? (srt->full ? " full" : " ro") : "") +
+                                      (srt ? (srt->uploadedOnce ? " upl" : " noupl") : "");
+                    once_log(g, key, "%s", msg.c_str());
+                }
             }
             if (have) smp = res.smp;
             else { smp.mag_filter = NVN_MAG_FILTER_LINEAR; smp.min_filter = NVN_MIN_FILTER_LINEAR; smp.wrap_s = smp.wrap_t = smp.wrap_r = NVN_WRAP_MODE_CLAMP_TO_EDGE; smp.lod_min = 0; smp.lod_max = 32; smp.max_anisotropy = 1; }
@@ -2145,25 +2653,37 @@ void replay_graphics_draw(GpuState& g, const DrawInput& di) {
                     }
                 }
             }
-            {
+            const std::array<int, 4> swz = effective_tex_swizzle(res.hold.get(), res);
+            if (!lb.loggedFlag || !(*lb.loggedFlag & 1)) {
+                if (lb.loggedFlag) *lb.loggedFlag |= 1;
                 std::string key = "texres:" + lb.sh->hash + ":" + std::to_string(lb.stageId) + ":" + std::to_string(lb.b);
-                std::string msg = std::string("TEX ") + lb.sh->hash + " " + v.name + " b" + std::to_string(lb.b) +
-                                  ": tex=" + std::to_string(res.hold ? res.hold->id : 0) + " " +
-                                  std::to_string(res.hold ? res.hold->b.width : 0) + "x" + std::to_string(res.hold ? res.hold->b.height : 0) +
-                                  " dim=" + dim + " mip=" + std::to_string(mip) + "/" + std::to_string(mips) + " layer=" +
-                                  std::to_string(layer) + "/" + std::to_string(layers) + " sid=" + std::to_string(res.sid) +
-                                  " wgslfmt=" + std::string(rt ? rt->format.c_str() : "none") + (rt ? (rt->full ? " full" : " ro") : "") +
-                                  (rt ? (rt->uploadedOnce ? " upl" : " noupl") : "");
-                once_log(g, key, "%s", msg.c_str());
+                if (!once_known(g, key)) {
+                    std::string msg = std::string("TEX ") + lb.sh->hash + " " + v.name + " b" + std::to_string(lb.b) +
+                                      ": tex=" + std::to_string(res.hold ? res.hold->id : 0) + " " +
+                                      std::to_string(res.hold ? res.hold->b.width : 0) + "x" + std::to_string(res.hold ? res.hold->b.height : 0) +
+                                      " dim=" + dim + " mip=" + std::to_string(mip) + "/" + std::to_string(mips) + " layer=" +
+                                      std::to_string(layer) + "/" + std::to_string(layers) + " sid=" + std::to_string(res.sid) +
+                                      " wgslfmt=" + std::string(rt ? rt->format.c_str() : "none") + (rt ? (rt->full ? " full" : " ro") : "") +
+                                      (rt ? (rt->uploadedOnce ? " upl" : " noupl") : "");
+                    if (!swz_identity(swz)) {
+                        msg += " swz=" + std::to_string(swz[0]) + std::to_string(swz[1]) + std::to_string(swz[2]) + std::to_string(swz[3]);
+                    }
+                    once_log(g, key, "%s", msg.c_str());
+                }
             }
-            const std::string tyn = strip_ws_str(ty);
+            const std::string& tyn = v.tyn;
             const bool depthAsFloat = rt && rt->depth && !isDepth && tyn == "texture_2d<f32>";
             bool intAsFloat = false;
             const int texCls = rt ? rt->texClass : 0;
             if (rt && !isDepth && !depthAsFloat && scalar == "float" && (texCls == 1 || texCls == 2) &&
-                tyn.compare(0, 8, "texture_") == 0 && tyn.size() > 5 && tyn.compare(tyn.size() - 5, 5, "<f32>") == 0 &&
-                !wgsl_call_uses_var(lb.sh->wgsl, "textureSample", v.name)) {
+                v.isFloat32Tex && !v.usesTextureSample) {
                 intAsFloat = true;
+            }
+            {
+                if (!swz_identity(swz) && !intAsFloat) {
+                    swizzleKeys[{lb.g, lb.b}] = swz;
+                    pkey += "|sw" + std::to_string(swz[0]) + std::to_string(swz[1]) + std::to_string(swz[2]) + std::to_string(swz[3]);
+                }
             }
             if (rt) {
                 if (depthAsFloat) {
@@ -2196,19 +2716,14 @@ void replay_graphics_draw(GpuState& g, const DrawInput& di) {
                     }
                 }
             }
-            std::string sampleType;
+            const char* sampleType;
             if (isDepth) sampleType = "depth";
             else if (depthAsFloat) sampleType = "float";
             else if (intAsFloat) sampleType = texCls == 2 ? "uint" : "sint";
             else if (scalar == "sint") sampleType = "sint";
             else if (scalar == "uint") sampleType = "uint";
             else sampleType = (rt && rt->filterable) ? "float" : (rt ? "unfilterable-float" : "float");
-            {
-                std::string base = v.name;
-                if (base.size() > 6 && base.compare(base.size() - 6, 6, "_image") == 0) base.resize(base.size() - 6);
-                varSampleType[base] = sampleType;
-                varSampleType[v.name] = sampleType;
-            }
+            varSampleType.push_back({&v.base, sampleType});
             Frag lf;
             lf.num("g", lb.g).num("b", lb.b).str("k", "t").str("st", sampleType).str("dim", dim).num("vis", lb.vis);
             addLayout(lf.done());
@@ -2216,7 +2731,7 @@ void replay_graphics_draw(GpuState& g, const DrawInput& di) {
             bf.num("g", lb.g).num("b", lb.b).num("id", id).num("mip", mip).num("mips", mips).num("layer", layer).num("layers", layers).str("dim", dim);
             if (depthAsFloat) bf.boolean("dm", true);
             addBind(bf.done());
-            pkey += "|t:" + sampleType + ":" + dim + (depthAsFloat ? ":dm" : "");
+            pkey += std::string("|t:") + sampleType + ":" + dim + (depthAsFloat ? ":dm" : "");
             continue;
         }
         // unknown WGSL binding kind (should not happen for Tint WGSL)
@@ -2225,6 +2740,7 @@ void replay_graphics_draw(GpuState& g, const DrawInput& di) {
         skip_draw(g, "unknown-binding-kind");
         return;
     }
+    { const double t = prof_ms(); g.prof_d_bind += t - d_mark; d_mark = t; }
     // pipeline color targets
     bool fsWritesLoc[8] = {};
     for (const ShaderIo& o : fs->refl.outputs) {
@@ -2271,7 +2787,9 @@ void replay_graphics_draw(GpuState& g, const DrawInput& di) {
         const bool dwrite = g.ds.depth_test && g.ds.depth_write;
         const bool stest = g.ds.stencil_test;
         pkey += "|df:" + drt.fmt;
-        if (dtest || stest) {
+        {
+            // WebGPU requires a depth-stencil state matching the render pass attachment even when depth/stencil tests are
+            // disabled (depthWriteEnabled:false, compare always); omitting it rejects the pipeline inside any pass with depth.
             bool biasOn = false;
             if (g.poly.polygon_mode == NVN_POLYGON_MODE_FILL) biasOn = (g.poly.offset_enables & NVN_POLYGON_OFFSET_ENABLE_FILL) != 0;
             else if (g.poly.polygon_mode == NVN_POLYGON_MODE_LINE) biasOn = (g.poly.offset_enables & NVN_POLYGON_OFFSET_ENABLE_LINE) != 0;
@@ -2310,8 +2828,6 @@ void replay_graphics_draw(GpuState& g, const DrawInput& di) {
                           stest ? static_cast<int>(g.stencil_ref[0] & 0xff) : 0, biasSlope, biasClamp);
             pkey += dt;
             pkey += std::to_string(biasConst) + "|";
-        } else {
-            pkey += "|nd";
         }
     }
     const char* cull = cull_name(g.poly.cull_face);
@@ -2340,54 +2856,79 @@ void replay_graphics_draw(GpuState& g, const DrawInput& di) {
 
     const std::string vsEntry = vs->refl.entry.empty() ? "main" : vs->refl.entry;
     const std::string fsEntry = fs->refl.entry.empty() ? "main" : fs->refl.entry;
-    std::string vsSendHash = vs->hash, fsSendHash = fs->hash;
-    std::string vsSendCode = vs->wgsl, fsSendCode = fs->wgsl;
+    // Shader variants (swizzle / int-as-float / storage-texture format / hoisted resource samplers / uniform->storage)
+    // depend only on the program and the per-binding specialization keys, so cache the rewritten WGSL instead of copying
+    // and rescanning the whole shader source on every draw.
+    const std::string* vsSendHash = &vs->hash;
+    const std::string* fsSendHash = &fs->hash;
     bool vsVarChanged = false, fsVarChanged = false;
-    for (const auto& rw : stxVarRewrites) {
-        std::string& code = rw.stageId == 0 ? vsSendCode : fsSendCode;
-        const size_t vp = code.find("var " + rw.name);
-        if (vp == std::string::npos) continue;
-        const size_t semi = code.find(';', vp);
-        if (semi == std::string::npos) continue;
-        const size_t ts = code.find("texture_storage_", vp);
-        if (ts == std::string::npos || ts > semi) continue;
-        const size_t lt = code.find('<', ts), gt = code.find('>', lt);
-        if (lt == std::string::npos || gt == std::string::npos || gt > semi) continue;
-        code.replace(lt + 1, gt - lt - 1, rw.fmt + ", write");
-        if (rw.stageId == 0) vsVarChanged = true; else fsVarChanged = true;
-    }
-    if (!intFloatKeys.empty()) {
-        bool vsCh = false, fsCh = false;
-        int vsCalls = 0, fsCalls = 0;
-        static const std::set<std::pair<uint32_t, uint32_t>> noDepthKeys;
-        std::string vc = specialize_shader_wgsl(vs, noDepthKeys, intFloatKeys, vsCh, vsCalls);
-        std::string fc = specialize_shader_wgsl(fs, noDepthKeys, intFloatKeys, fsCh, fsCalls);
-        if (vsCh) { vsSendCode = std::move(vc); vsVarChanged = true; }
-        if (fsCh) { fsSendCode = std::move(fc); fsVarChanged = true; }
-    }
     {
-        int vsHoist = 0, fsHoist = 0;
-        if (hoist_resource_samplers(vsSendCode, vsHoist)) vsVarChanged = true;
-        if (hoist_resource_samplers(fsSendCode, fsHoist)) fsVarChanged = true;
-        if (vsHoist || fsHoist) {
-            once_log(g, "hoist:" + vs->hash + ":" + fs->hash, "hoisted resource-table samplers vs=%d fs=%d", vsHoist, fsHoist);
+        auto shaderHasHoist = [&](const ShaderInfo* si) -> bool {
+            ShaderWgslInfo& wi = g_wgsl_info[si];
+            if (!wi.hoistScanned) { wi.hoistScanned = true; wi.hasHoist = si->wgsl.find("getResource<sampler>") != std::string::npos; }
+            return wi.hasHoist;
+        };
+        const bool anySpec = !intFloatKeys.empty() || !swizzleKeys.empty() || !uniConvs.empty() || !stxVarRewrites.empty() ||
+                             shaderHasHoist(vs) || shaderHasHoist(fs);
+        if (anySpec) {
+            auto resolveVariant = [&](const ShaderInfo* si, int stageId, bool& changedOut) -> const GpuState::SpecEntry* {
+                std::string sk = si->hash;
+                for (const auto& rw : stxVarRewrites)
+                    if (rw.stageId == stageId) sk += "|x:" + rw.name + ":" + rw.fmt;
+                for (const auto& kv : intFloatKeys) sk += "|i" + std::to_string(kv.first.first) + ":" + std::to_string(kv.first.second) + ":" + kv.second;
+                for (const auto& kv : swizzleKeys)
+                    sk += "|s" + std::to_string(kv.first.first) + ":" + std::to_string(kv.first.second) + ":" + std::to_string(kv.second[0]) +
+                          std::to_string(kv.second[1]) + std::to_string(kv.second[2]) + std::to_string(kv.second[3]);
+                for (const BindUniConv& u : uniConvs) sk += "|u" + std::to_string(u.g) + ":" + std::to_string(u.b);
+                auto it = g.spec_cache.find(sk);
+                if (it != g.spec_cache.end()) { changedOut = it->second.changed; return &it->second; }
+                std::string code = si->wgsl;
+                for (const auto& rw : stxVarRewrites) {
+                    if (rw.stageId != stageId) continue;
+                    const size_t vp = code.find("var " + rw.name);
+                    if (vp == std::string::npos) continue;
+                    const size_t semi = code.find(';', vp);
+                    if (semi == std::string::npos) continue;
+                    const size_t ts = code.find("texture_storage_", vp);
+                    if (ts == std::string::npos || ts > semi) continue;
+                    const size_t lt = code.find('<', ts), gt = code.find('>', lt);
+                    if (lt == std::string::npos || gt == std::string::npos || gt > semi) continue;
+                    code.replace(lt + 1, gt - lt - 1, rw.fmt + ", write");
+                }
+                if (!intFloatKeys.empty() || !swizzleKeys.empty()) {
+                    static const std::set<std::pair<uint32_t, uint32_t>> noDepthKeys;
+                    bool c2 = false;
+                    int calls = 0;
+                    std::string c = specialize_shader_wgsl(si, noDepthKeys, intFloatKeys, swizzleKeys, c2, calls);
+                    if (c2) code = std::move(c);
+                }
+                int hc = 0;
+                hoist_resource_samplers(code, hc);
+                for (const BindUniConv& u : uniConvs) rewrite_uniform_to_storage(code, u.g, u.b);
+                GpuState::SpecEntry ent;
+                const bool changed = code != si->wgsl;
+                if (changed) {
+                    char hx[32];
+                    std::snprintf(hx, sizeof hx, "%016llx", static_cast<unsigned long long>(fnv1a64_str(code)));
+                    ent.hash = si->hash + "-v" + hx;
+                } else {
+                    ent.hash = si->hash;
+                }
+                ent.changed = changed;
+                ent.code = std::move(code);
+                auto ins = g.spec_cache.emplace(std::move(sk), std::move(ent));
+                changedOut = ins.first->second.changed;
+                return &ins.first->second;
+            };
+            const GpuState::SpecEntry* ve = resolveVariant(vs, 0, vsVarChanged);
+            const GpuState::SpecEntry* fe = resolveVariant(fs, 1, fsVarChanged);
+            vsSendHash = &ve->hash;
+            fsSendHash = &fe->hash;
+            if (vsVarChanged) once_log(g, "dvar-vs:" + *vsSendHash, "shader variant vs %s -> %s", vs->hash.c_str(), vsSendHash->c_str());
+            if (fsVarChanged) once_log(g, "dvar-fs:" + *fsSendHash, "shader variant fs %s -> %s", fs->hash.c_str(), fsSendHash->c_str());
         }
     }
-    for (const UniConv& u : uniConvs) {
-        if (rewrite_uniform_to_storage(vsSendCode, u.g, u.b)) vsVarChanged = true;
-        if (rewrite_uniform_to_storage(fsSendCode, u.g, u.b)) fsVarChanged = true;
-    }
-    if (vsVarChanged) {
-        char hx[32]; std::snprintf(hx, sizeof hx, "%016llx", static_cast<unsigned long long>(fnv1a64_str(vsSendCode)));
-        vsSendHash = vs->hash + "-v" + hx;
-        once_log(g, "dvar-vs:" + vsSendHash, "shader variant vs %s -> %s", vs->hash.c_str(), vsSendHash.c_str());
-    }
-    if (fsVarChanged) {
-        char hx[32]; std::snprintf(hx, sizeof hx, "%016llx", static_cast<unsigned long long>(fnv1a64_str(fsSendCode)));
-        fsSendHash = fs->hash + "-v" + hx;
-        once_log(g, "dvar-fs:" + fsSendHash, "shader variant fs %s -> %s", fs->hash.c_str(), fsSendHash.c_str());
-    }
-    if (vsVarChanged || fsVarChanged) pkey += "|vd:" + vsSendHash + "|fd:" + fsSendHash;
+    if (vsVarChanged || fsVarChanged) pkey += "|vd:" + *vsSendHash + "|fd:" + *fsSendHash;
     pkey += "|g" + layoutJson;
     pkey += "|t" + targetsJson;
     pkey += "|d" + depthJson;
@@ -2399,25 +2940,33 @@ void replay_graphics_draw(GpuState& g, const DrawInput& di) {
         pid = g.next_pipeline++;
         g.pipelines.emplace(pkey, pid);
         ++st.pipelines;
-        if (g.shaders_sent.insert(vsSendHash).second) {
+        auto variantCode = [&](const ShaderInfo* si, const std::string& vh) -> const std::string& {
+            if (vh == si->hash) return si->wgsl;
+            // spec_cache is keyed by signature; locate the entry whose hash matches (rare pipeline creation path)
+            for (auto& kv : g.spec_cache) if (kv.second.hash == vh) return kv.second.code;
+            return si->wgsl;
+        };
+        const std::string& vsSendCode = variantCode(vs, *vsSendHash);
+        const std::string& fsSendCode = variantCode(fs, *fsSendHash);
+        if (g.shaders_sent.insert(*vsSendHash).second) {
             Batch& sb = g.batch;
             sb.open("shader");
-            sb.keys("hash", vsSendHash);
+            sb.keys("hash", *vsSendHash);
             sb.keys("code", vsSendCode);
             sb.close();
         }
-        if (g.shaders_sent.insert(fsSendHash).second) {
+        if (g.shaders_sent.insert(*fsSendHash).second) {
             Batch& sb = g.batch;
             sb.open("shader");
-            sb.keys("hash", fsSendHash);
+            sb.keys("hash", *fsSendHash);
             sb.keys("code", fsSendCode);
             sb.close();
         }
         Batch& pb = g.batch;
         pb.open("pipe");
         pb.keyu("id", pid);
-        pb.keys("vs", vsSendHash);
-        pb.keys("fs", fsSendHash);
+        pb.keys("vs", *vsSendHash);
+        pb.keys("fs", *fsSendHash);
         pb.keys("ve", vsEntry);
         pb.keys("fe", fsEntry);
         pb.k("layout").raw(("[" + layoutJson + "]").c_str());
@@ -2434,7 +2983,7 @@ void replay_graphics_draw(GpuState& g, const DrawInput& di) {
         pb.close();
         if (st.pipelines <= 40) {
             NXLOG_I(kTag, "pipeline #%u: %s + %s, %zu bindings, %u color targets, depth=%s, topo=%s, cull=%s front=%s, %zu attrs layout=%s targets=%s",
-                    pid, vsSendHash.c_str(), fsSendHash.c_str(), merged.size(), targetCount, hasDepthTarget ? drt.fmt.c_str() : "-", topo,
+                    pid, vsSendHash->c_str(), fsSendHash->c_str(), bp.binds.size(), targetCount, hasDepthTarget ? drt.fmt.c_str() : "-", topo,
                     cull, front, vattrs.size(), layoutJson.c_str(), targetsJson.c_str());
         }
     }
@@ -2466,6 +3015,7 @@ void replay_graphics_draw(GpuState& g, const DrawInput& di) {
     if (sy + sh > (int)fbh) sh = (int)fbh - sy;
     if (sw <= 0 || sh <= 0) { skip_draw(g, "empty-scissor"); return; }
 
+    { const double t = prof_ms(); g.prof_d_pipe += t - d_mark; d_mark = t; }
     // vertex buffer data: only the prefix the draw actually touches (a full bound buffer can be 10+ MB, and copying the whole
     // thing for every draw made each batch blob huge and the batch post slow on the game thread).
     uint64_t maxVertexUsed = 0, instUsed = 0;
@@ -2480,16 +3030,68 @@ void replay_graphics_draw(GpuState& g, const DrawInput& di) {
     std::vector<VBData> vbdata;
     for (size_t i = 0; i < vbs.size(); ++i) {
         if (vbs[i].dummy) continue;
-        const BufRange& r = g.vtx[vbs[i].nvnSlot];
-        if (!r.addr || !r.size) { skip_draw(g, "vb-unbound"); return; }
         const uint64_t units = vbs[i].inst ? instUsed : maxVertexUsed;
-        const uint64_t need = (units + 1) * static_cast<uint64_t>(vbs[i].stride);
-        const uint64_t want = std::min<uint64_t>({r.size, std::max<uint64_t>(need, vbs[i].stride), 64ull << 20});
-        const uint32_t n = static_cast<uint32_t>((want + 3) & ~3ull);
+        if (vbs[i].extra.empty()) {
+            const BufRange& r = g.vtx[vbs[i].nvnSlot];
+            if (!r.addr || !r.size) { skip_draw(g, "vb-unbound"); return; }
+            const uint64_t need = (units + 1) * static_cast<uint64_t>(vbs[i].stride);
+            const uint64_t want = std::min<uint64_t>({r.size, std::max<uint64_t>(need, vbs[i].stride), 64ull << 20});
+            const uint32_t n = static_cast<uint32_t>((want + 3) & ~3ull);
+            if (n == 0) { skip_draw(g, "vb-empty"); return; }
+            {
+                const uint64_t vk = r.addr * 0x9E3779B97F4A7C15ull ^ (want * 0xBF58476D1CE4E5B9ull) ^ vbs[i].stride;
+                g.vb_frame_total += n;
+                if (g.vb_frame_keys.insert(vk).second) g.vb_frame_unique += n;
+            }
+            const BatchDedupeKey vkey{r.addr, want, vbs[i].stride, 0};
+            auto vhit = g.vb_dedupe.find(vkey);
+            if (vhit != g.vb_dedupe.end()) {
+                vbdata.push_back({static_cast<int>(i), vhit->second.first, vhit->second.second});
+                continue;
+            }
+            uint8_t* tmp = g.scratch_bytes(n);
+            GREED(g, r.addr, tmp, static_cast<size_t>(want));
+            if (n > want) std::memset(tmp + want, 0, n - want);
+            const size_t off = b.add_cat(4, tmp, n);
+            vbdata.push_back({static_cast<int>(i), off, n});
+            g.vb_dedupe.emplace(vkey, std::make_pair(off, n));
+            st.drawBytes += n;
+            continue;
+        }
+        // Merged stream: interleave the component streams element by element into the packed stride layout.
+        const uint32_t newStride = vbs[i].stride;
+        const uint64_t elemCount = units + 1;
+        const uint64_t maxElems = (64ull << 20) / newStride;
+        const uint64_t elems = std::min<uint64_t>(elemCount, std::max<uint64_t>(1, maxElems));
+        const uint64_t total = elems * newStride;
+        const uint32_t n = static_cast<uint32_t>((total + 3) & ~3ull);
         if (n == 0) { skip_draw(g, "vb-empty"); return; }
-        std::vector<uint8_t> tmp(n, 0);
-        GREED(g, r.addr, tmp.data(), static_cast<size_t>(want));
-        const size_t off = b.add(tmp.data(), n);
+        uint8_t* tmp = g.scratch_bytes(n);
+        std::memset(tmp, 0, n);
+        struct VBSrc { int nvnSlot; uint32_t stride; uint32_t off; };
+        std::vector<VBSrc> comps;
+        uint32_t extraSum = 0;
+        for (const VBBComp& c : vbs[i].extra) extraSum += c.stride;
+        comps.push_back({vbs[i].nvnSlot, vbs[i].stride - extraSum, 0});
+        for (const VBBComp& c : vbs[i].extra) comps.push_back({c.nvnSlot, c.stride, c.off});
+        for (const VBSrc& c : comps) {
+            const BufRange& r = g.vtx[c.nvnSlot];
+            if (!r.addr || !r.size) { skip_draw(g, "vb-unbound"); return; }
+            const uint64_t srcBytes64 = std::min<uint64_t>({r.size, elems * c.stride, 64ull << 20});
+            const size_t srcBytes = static_cast<size_t>(srcBytes64);
+            if (!srcBytes) continue;
+            std::vector<uint8_t> src(srcBytes, 0);
+            GREED(g, r.addr, src.data(), srcBytes);
+            for (uint64_t k = 0; k < elems; ++k) {
+                const uint64_t so = k * c.stride;
+                if (so >= srcBytes) break;
+                const uint64_t doff = k * newStride + c.off;
+                if (doff >= n) break;
+                const size_t copy = static_cast<size_t>(std::min<uint64_t>({c.stride, srcBytes - so, n - doff}));
+                std::memcpy(tmp + doff, src.data() + so, copy);
+            }
+        }
+        const size_t off = b.add_cat(4, tmp, n);
         vbdata.push_back({static_cast<int>(i), off, n});
         st.drawBytes += n;
     }
@@ -2543,6 +3145,7 @@ void replay_graphics_draw(GpuState& g, const DrawInput& di) {
     }
     db.close();
     ++st.draws_sent;
+    g.prof_d_emit += prof_ms() - d_mark;
 }
 
 
@@ -2703,6 +3306,132 @@ static std::string rewrite_texstore_value(const std::string& code, const std::st
     return out;
 }
 
+// A float-sampled WGSL binding that resolves to an integer-format texture (packed data sampled as raw component words on NVN):
+// declare the texture with the integer element type and bitcast each sample result back to vec4<f32> so the rest of the
+// shader (which bitcasts the float lanes to integers) keeps its original types and semantics.
+static std::string rewrite_texsample_bitcast(const std::string& codeIn, const std::string& var, const std::string& scalar,
+                                             bool cube2d = false) {
+    std::string code = codeIn;
+    const size_t npos = std::string::npos;
+    const auto ident = [](char c) { return std::isalnum(static_cast<unsigned char>(c)) || c == '_'; };
+    {
+        size_t vp = code.find("var " + var);
+        if (vp != npos) {
+            size_t q = vp + 4 + var.size();
+            while (q < code.size() && std::isspace(static_cast<unsigned char>(code[q]))) ++q;
+            if (q < code.size() && code[q] == ':') {
+                const size_t semi = code.find(';', q);
+                if (semi != npos) {
+                    if (cube2d) {
+                        const size_t lt = code.find("texture_cube<f32>", q);
+                        if (lt != npos && lt < semi) code.replace(lt, 17, "texture_2d_array<" + scalar + ">");
+                    } else {
+                        const size_t lt = code.find("<f32>", q);
+                        if (lt != npos && lt < semi) code.replace(lt, 5, "<" + scalar + ">");
+                    }
+                }
+            }
+        }
+    }
+    std::string out;
+    out.reserve(code.size() + 512);
+    size_t i = 0;
+    while (i < code.size()) {
+        size_t p1 = code.find("textureSample", i);
+        size_t p2 = code.find("textureGather", i);
+        size_t p = std::min(p1, p2);
+        if (p == npos) { out.append(code, i, npos); break; }
+        size_t e = p;
+        while (e < code.size() && ident(code[e])) ++e;
+        const std::string fname = code.substr(p, e - p);
+        size_t q = e;
+        while (q < code.size() && std::isspace(static_cast<unsigned char>(code[q]))) ++q;
+        if (q >= code.size() || code[q] != '(') { out.append(code, i, e - i); i = e; continue; }
+        size_t a = q + 1;
+        while (a < code.size() && std::isspace(static_cast<unsigned char>(code[a]))) ++a;
+        bool match = code.compare(a, var.size(), var) == 0 &&
+                     (a + var.size() >= code.size() || !ident(code[a + var.size()]));
+        if (!match) { out.append(code, i, e - i); i = e; continue; }
+        int depth = 0;
+        size_t j = q + 1;
+        for (; j < code.size(); ++j) {
+            if (code[j] == '(') ++depth;
+            else if (code[j] == ')') { if (depth == 0) break; --depth; }
+        }
+        if (j >= code.size()) { out.append(code, i, npos); break; }
+        out.append(code, i, p - i);
+        if (cube2d) {
+            // Integer cube textures cannot use textureSample* in WGSL: route them through a manual nearest-neighbour
+            // cube lookup over a 2d-array view (textureLoad) and hand the post-sample bitcast to the shader.
+            std::vector<std::string> args;
+            int d2 = 0; size_t astart = q + 1;
+            for (size_t k = q + 1; k < j; ++k) {
+                if (code[k] == '(') ++d2;
+                else if (code[k] == ')') --d2;
+                else if (code[k] == ',' && d2 == 0) { args.push_back(code.substr(astart, k - astart)); astart = k + 1; }
+            }
+            if (!args.empty()) args.push_back(code.substr(astart, j - astart));
+            if (args.size() >= 4 && fname == "textureSampleLevel") {
+                out += "nxrt_int_cube_" + scalar + "(" + args[0] + ", " + args[2] + ", i32(" + args[3] + "))";
+            } else if (args.size() >= 3) {
+                out += "nxrt_int_cube_" + scalar + "(" + args[0] + ", " + args[2] + ", 0)";
+            } else {
+                out += "bitcast<vec4<f32>>(";
+                out.append(code, p, j + 1 - p);
+                out += ")";
+            }
+        } else {
+            out += "bitcast<vec4<f32>>(";
+            out.append(code, p, j + 1 - p);
+            out += ")";
+        }
+        i = j + 1;
+    }
+    return out;
+}
+
+static void insert_wgsl_helpers(std::string& code, const std::string& helper) {
+    size_t ins = 0, pos = 0;
+    while (pos < code.size()) {
+        size_t eol = code.find('\n', pos);
+        if (eol == std::string::npos) break;
+        const std::string line = trim_copy_str(code.substr(pos, eol - pos));
+        if (line.empty() || line.rfind("//", 0) == 0 || line.rfind("enable ", 0) == 0 || line.rfind("diagnostic(", 0) == 0 || line.rfind("requires ", 0) == 0) {
+            pos = eol + 1; ins = pos; continue;
+        }
+        break;
+    }
+    code.insert(ins, helper);
+}
+
+static const char* kNxrtIntCubeHelperU32 = R"WGSL(
+fn nxrt_int_cube_u32(t: texture_2d_array<u32>, dir: vec3<f32>, level: i32) -> vec4<f32> {
+  let a = abs(dir);
+  var face: i32 = 0;
+  var sc: f32 = 0.0;
+  var tc: f32 = 0.0;
+  var ma: f32 = 1.0;
+  if (a.x >= a.y && a.x >= a.z) {
+    ma = max(a.x, 1e-30);
+    if (dir.x > 0.0) { face = 0; sc = -dir.z; tc = -dir.y; }
+    else { face = 1; sc = dir.z; tc = -dir.y; }
+  } else if (a.y >= a.z) {
+    ma = max(a.y, 1e-30);
+    if (dir.y > 0.0) { face = 2; sc = dir.x; tc = dir.z; }
+    else { face = 3; sc = dir.x; tc = -dir.z; }
+  } else {
+    ma = max(a.z, 1e-30);
+    if (dir.z > 0.0) { face = 4; sc = dir.x; tc = -dir.y; }
+    else { face = 5; sc = -dir.x; tc = -dir.y; }
+  }
+  let lv = clamp(level, 0, i32(textureNumLevels(t)) - 1);
+  let dims = vec2<i32>(textureDimensions(t, lv));
+  let uv = clamp(vec2<f32>(sc / ma * 0.5 + 0.5, tc / ma * 0.5 + 0.5), vec2<f32>(0.0), vec2<f32>(0.99999994));
+  let px = clamp(vec2<i32>(floor(uv * vec2<f32>(dims))), vec2<i32>(0), dims - vec2<i32>(1));
+  return bitcast<vec4<f32>>(textureLoad(t, px, face, lv));
+}
+)WGSL";
+
 void replay_compute_dispatch(GpuState& g, const P_Dispatch& dp) {
     const ShaderInfo* cs = g.bound_program ? g.bound_program->stage[5] : nullptr;
     if (!cs) { skip_draw(g, "compute-no-program"); return; }
@@ -2711,10 +3440,23 @@ void replay_compute_dispatch(GpuState& g, const P_Dispatch& dp) {
     std::string csHash = cs->hash;
     std::vector<std::pair<std::string, std::string>> stxRewrites;   // WGSL var name -> target storage format
     std::vector<std::string> stxSampleVars;                         // read-only storage texture vars split to sampled texture_2d<f32>
+    struct IntSampleVar { std::string name, scalar; bool cube; };
+    std::vector<IntSampleVar> intSampleVars;                        // float WGSL texture vars bound to int textures -> integer variant
     std::vector<std::string> roStorageVars;                         // read_write WGSL vars the shader never writes -> storage, read
     struct RwSplit { std::string name, sampleVar; uint32_t group, bind; };
     std::vector<RwSplit> rwSplits;                                  // read+write storage texture vars -> storage write + snapshot sampled read
 
+    const std::string baseHash = cs->hash;
+    const bool skyDbg = baseHash.compare(0, 8, "0fb27180") == 0 || baseHash.compare(0, 8, "37bc3ef1") == 0 ||
+                        baseHash.compare(0, 8, "aa659ead") == 0 || baseHash.compare(0, 8, "dcdd352b") == 0;
+    auto fmtFloats = [](const uint8_t* p, size_t bytes, int maxn) {
+        std::string s;
+        for (int i = 0; i < maxn && static_cast<size_t>(i * 4 + 4) <= bytes; ++i) {
+            float f = 0; std::memcpy(&f, p + i * 4, 4);
+            char buf[32]; std::snprintf(buf, sizeof buf, "%s%.5g", i ? "," : "", static_cast<double>(f)); s += buf;
+        }
+        return s;
+    };
     const ShaderWgslInfo& wi = wgsl_info(g, cs);
     Batch& b = g.batch;
     std::string layoutJson, bindsJson, pkey = "c1|" + csHash + "|";
@@ -2773,10 +3515,13 @@ void replay_compute_dispatch(GpuState& g, const P_Dispatch& dp) {
                 const uint32_t grp[3] = {dp.x, dp.y, dp.z};
                 std::memcpy(c0.data() + 4, grp, sizeof grp);
                 std::memcpy(c0.data() + 0x10, g.push_cmp, std::min<size_t>(sizeof g.push_cmp, c0.size() - 0x10));
-                off = b.add(c0.data(), c0.size()); len = static_cast<uint32_t>(c0.size());
+                off = b.add_cat(5, c0.data(), c0.size()); len = static_cast<uint32_t>(c0.size());
+                if (skyDbg)
+                    once_log(g, "cdrv:" + baseHash, "compute c0 %s grid=%ux%ux%u fl=[%s]", baseHash.c_str(), dp.x, dp.y, dp.z,
+                             fmtFloats(c0.data(), 160, 32).c_str());
             } else if (rb && rb->nvn.source == NvnSource::ConstantData) {
                 if (!cs->constants.empty()) {
-                    off = b.add(cs->constants.data(), cs->constants.size());
+                    off = b.add_cat(5, cs->constants.data(), cs->constants.size());
                     len = static_cast<uint32_t>(cs->constants.size());
                 } else zero = true;
             } else if (rb && rb->nvn.source == NvnSource::UniformBlock) {
@@ -2785,14 +3530,15 @@ void replay_compute_dispatch(GpuState& g, const P_Dispatch& dp) {
                     const uint32_t n = static_cast<uint32_t>(std::min<uint64_t>(g.ubo[5][idx].size, 65536));
                     std::vector<uint8_t> tmp(n, 0);
                     GREED(g, g.ubo[5][idx].addr, tmp.data(), n);
-                    off = b.add(tmp.data(), n); len = n;
-                    once_log(g, "cubo:" + cs->hash + ":" + v.name,
-                             "compute UBO %s %s ub%d addr=0x%llx size=%llu", cs->hash.c_str(), v.name.c_str(), idx,
-                             static_cast<unsigned long long>(g.ubo[5][idx].addr), static_cast<unsigned long long>(g.ubo[5][idx].size));
+                    off = b.add_cat(5, tmp.data(), n); len = n;
+                    once_log(g, "cubo:" + baseHash + ":" + v.name,
+                             "compute UBO %s %s ub%d addr=0x%llx size=%llu fl=[%s]", baseHash.c_str(), v.name.c_str(), idx,
+                             static_cast<unsigned long long>(g.ubo[5][idx].addr), static_cast<unsigned long long>(g.ubo[5][idx].size),
+                             skyDbg ? fmtFloats(tmp.data(), tmp.size(), 16).c_str() : "");
                 } else zero = true;
             } else if (rb && rb->nvn.source == NvnSource::PushConstants) {
                 const int slot = rb->nvn.index;
-                if (slot >= 0 && slot < 8) { off = b.add(g.push_cmp + slot * 256, 256); len = 256; }
+                if (slot >= 0 && slot < 8) { off = b.add_cat(5, g.push_cmp + slot * 256, 256); len = 256; }
                 else zero = true;
             } else zero = true;
             const bool uniConv = [&] {
@@ -2841,14 +3587,17 @@ void replay_compute_dispatch(GpuState& g, const P_Dispatch& dp) {
                 const uint32_t n = static_cast<uint32_t>((want64 + 3) & ~3ull);
                 const std::string key = storage_buf_key(addr, n);
                 bf.str("addr", key).num("size", n);
-                if (!g.gpu_buf_dirty.count(key)) {
-                    std::vector<uint8_t> tmp(n, 0);
-                    GREED(g, addr, tmp.data(), static_cast<size_t>(want64));
-                    const size_t off = b.add(tmp.data(), n);
+                bool usedShadow = false;
+                const bool needUpload = buf_use_shadow(g, key, addr, n, usedShadow);
+                if (needUpload) {
+                    uint8_t* tmp = g.tmp_bytes(n);
+                    std::memset(tmp, 0, n);
+                    GREED(g, addr, tmp, static_cast<size_t>(want64));
+                    const size_t off = b.add_cat(5, tmp, n);
                     bf.num("off", off).num("len", n);
                 }
                 if (rb && rb->written) dirty_after.push_back(key);
-                once_log(g, "csbuf:" + cs->hash + ":" + v.name,
+                once_log(g, "csbuf:" + cs->hash + ":" + v.name + ":" + key,
                          "compute storage binding %s %s src%d idx%d addr=0x%llx size=%llu ro=%d written=%d dirty=%d", cs->hash.c_str(),
                          v.name.c_str(), rb ? static_cast<int>(rb->nvn.source) : -1, idx, static_cast<unsigned long long>(addr),
                          static_cast<unsigned long long>(bsz), ro ? 1 : 0, rb && rb->written ? 1 : 0, g.gpu_buf_dirty.count(key) ? 1 : 0);
@@ -2996,15 +3745,19 @@ void replay_compute_dispatch(GpuState& g, const P_Dispatch& dp) {
             if (useMirror) bf.boolean("mir", true);
             bf.boolean("wr", true);
             addBind(bf.done());
-            once_log(g, "cstx:" + cs->hash + ":" + v.name,
+            once_log(g, "cstx:" + csHash + ":" + v.name,
                      "compute storage texture %s %s wgslfmt=%s actual=%s target=%s mir=%d acc=%s dim=%s tex=%u mip=%u layer=%u",
-                     cs->hash.c_str(), v.name.c_str(), fmt.c_str(), actualFmt.c_str(), targetFmt.c_str(), useMirror ? 1 : 0,
+                     csHash.c_str(), v.name.c_str(), fmt.c_str(), actualFmt.c_str(), targetFmt.c_str(), useMirror ? 1 : 0,
                      acc.c_str(), dim.c_str(), id, mip, layer);
+            if (skyDbg)
+                once_log(g, "cstxl:" + baseHash + ":" + v.name + ":" + std::to_string(id) + ":" + std::to_string(mip) + ":" + std::to_string(layer),
+                         "compute storage %s %s dst tex=%u mip=%u layer=%u (src%d idx%d)", baseHash.c_str(), v.name.c_str(), id, mip, layer,
+                         rb ? static_cast<int>(rb->nvn.source) : -1, rb ? rb->nvn.index : -1);
             pkey += "|x:" + targetFmt + ":" + acc + ":" + dim;
             continue;
         }
         if (is_tex) {
-            const std::string dim = view_dim_of_texture_type(ty);
+            std::string dim = view_dim_of_texture_type(ty);
             const bool isDepth = texture_type_is_depth(ty);
             const std::string scalar = wgsl_texture_scalar(ty);
             TexHandleRes res;
@@ -3028,11 +3781,21 @@ void replay_compute_dispatch(GpuState& g, const P_Dispatch& dp) {
                     } else { layer = (hasView && vw.has_layers) ? static_cast<uint32_t>(std::max(0, vw.min_layer)) : 0; layers = 1; }
                     if ((dim == "cube" || dim == "cube-array") && (texLayers < 6 || rt->w != rt->h)) {
                         once_log(g, "ccube-short:" + std::to_string(res.hold->id),
-                                 "compute texture %u (%dx%dx%u) used as %s is not cube-compatible; binding fallback", res.hold->id,
-                                 rt->w, rt->h, texLayers, dim.c_str());
+                                 "compute texture %u %s b%u (%dx%dx%u fmt=%s) used as %s is not cube-compatible; binding fallback",
+                                 res.hold->id, v.name.c_str(), v.binding, rt->w, rt->h, texLayers, rt->format.c_str(), dim.c_str());
+                        if (skyDbg)
+                            once_log(g, "ccubevar:" + baseHash + ":" + v.name + ":" + std::to_string(res.hold->id),
+                                     "compute tex %s %s compat=0 src%d idx%d tex=%u %dx%dx%u fmt=%s dim=%s", baseHash.c_str(), v.name.c_str(),
+                                     rb ? static_cast<int>(rb->nvn.source) : -1, rb ? rb->nvn.index : -1, res.hold->id, rt->w, rt->h,
+                                     texLayers, rt->format.c_str(), dim.c_str());
                         rt = nullptr;
                     } else {
                         id = res.hold->id;
+                        if (skyDbg)
+                            once_log(g, "ctex:" + baseHash + ":" + v.name + ":" + std::to_string(id),
+                                     "compute tex %s %s compat=1 src%d idx%d tex=%u %dx%dx%u fmt=%s dim=%s mip=%u/%u layer=%u/%u", baseHash.c_str(),
+                                     v.name.c_str(), rb ? static_cast<int>(rb->nvn.source) : -1, rb ? rb->nvn.index : -1, id, rt->w, rt->h,
+                                     texLayers, rt->format.c_str(), dim.c_str(), mip, texMips, layer, texLayers);
                     }
                 }
             }
@@ -3042,20 +3805,49 @@ void replay_compute_dispatch(GpuState& g, const P_Dispatch& dp) {
             else if (scalar == "sint") okClass = (cls == 1);
             else if (scalar == "uint") okClass = (cls == 2);
             else okClass = (cls == 0 || (!isDepth && rt && rt->depth));
+            int intClass = 0;
             if (rt && !okClass) {
-                skip_draw(g, "compute-tex-class:" + std::to_string(cls));
-                once_log(g, "cstexcls:" + cs->hash + ":" + std::to_string(v.binding),
-                         "compute sampled texture class mismatch: %s %s type=%s tex=%u wgslfmt=%s; dispatch skipped",
-                         cs->hash.c_str(), v.name.c_str(), ty.c_str(), id, rt->format.c_str());
-                return;
+                if (!isDepth && scalar == "float" && (cls == 1 || cls == 2) && rt->depth == false) {
+                    intClass = cls;
+                    const bool intCube = dim == "cube";
+                    intSampleVars.push_back({v.name, cls == 2 ? "u32" : "i32", intCube});
+                    if (intCube) dim = "2d-array";   // integer cube sampled via manual 2d-array textureLoad lookup
+                    once_log(g, "csintvar:" + cs->hash + ":" + v.name,
+                             "compute int-as-float binding: %s %s type=%s tex=%u wgslfmt=%s -> integer texture variant%s",
+                             cs->hash.c_str(), v.name.c_str(), ty.c_str(), id, rt->format.c_str(), intCube ? " (cube->2d-array lookup)" : "");
+                } else {
+                    skip_draw(g, "compute-tex-class:" + std::to_string(cls));
+                    once_log(g, "cstexcls:" + cs->hash + ":" + std::to_string(v.binding),
+                             "compute sampled texture class mismatch: %s %s type=%s tex=%u wgslfmt=%s; dispatch skipped",
+                             cs->hash.c_str(), v.name.c_str(), ty.c_str(), id, rt->format.c_str());
+                    return;
+                }
             }
             const bool cDepthAsFloat = rt && rt->depth && !isDepth;
             std::string sampleType;
-            if (isDepth) sampleType = "depth";
+            if (intClass == 1) sampleType = "sint";
+            else if (intClass == 2) sampleType = "uint";
+            else if (isDepth) sampleType = "depth";
             else if (cDepthAsFloat) sampleType = "float";
             else if (scalar == "sint") sampleType = "sint";
             else if (scalar == "uint") sampleType = "uint";
             else sampleType = (rt && rt->filterable) ? "float" : (rt ? "unfilterable-float" : "float");
+            if (intClass) {
+                // The paired sampler was emitted before this texture in WGSL order: make its layout non-filtering in place.
+                std::string base = v.name;
+                if (base.size() > 6 && base.compare(base.size() - 6, 6, "_image") == 0) base.resize(base.size() - 6);
+                std::string paired = base + "_sampler";
+                for (const WgslVar& sv : wi.vars) {
+                    if (sv.name != paired && sv.name != base + "_smp") continue;
+                    const std::string f0 = "\"g\":" + std::to_string(sv.group) + ",\"b\":" + std::to_string(sv.binding) +
+                                           ",\"k\":\"sm\",\"cmp\":false,\"nf\":false";
+                    const std::string f1 = "\"g\":" + std::to_string(sv.group) + ",\"b\":" + std::to_string(sv.binding) +
+                                           ",\"k\":\"sm\",\"cmp\":false,\"nf\":true";
+                    const size_t pos = layoutJson.find(f0);
+                    if (pos != std::string::npos) layoutJson.replace(pos, f0.size(), f1);
+                    break;
+                }
+            }
             {
                 std::string base = v.name;
                 if (base.size() > 6 && base.compare(base.size() - 6, 6, "_image") == 0) base.resize(base.size() - 6);
@@ -3122,6 +3914,12 @@ void replay_compute_dispatch(GpuState& g, const P_Dispatch& dp) {
         if (rw != std::string::npos && rw < gt) csCode.replace(rw, 10, "write     ");
         pos = gt + 1;
     }
+    bool anyIntCube = false;
+    for (const auto& iv : intSampleVars) {
+        csCode = rewrite_texsample_bitcast(csCode, iv.name, iv.scalar, iv.cube);
+        if (iv.cube) anyIntCube = true;
+    }
+    if (anyIntCube) insert_wgsl_helpers(csCode, kNxrtIntCubeHelperU32);
     {
         int cHoist = 0;
         if (hoist_resource_samplers(csCode, cHoist)) once_log(g, "choist:" + cs->hash, "compute hoisted resource-table samplers=%d", cHoist);
@@ -3163,6 +3961,7 @@ void replay_compute_dispatch(GpuState& g, const P_Dispatch& dp) {
             NXLOG_I(kTag, "compute pipeline #%u: %s, %zu bindings", pid, cs->hash.c_str(), wi.vars.size());
     }
     for (const std::string& k : dirty_after) g.gpu_buf_dirty.insert(k);
+    if (csCode.find("getResource<") != std::string::npos) sync_pools_for_table(g);
 
     Batch& db = g.batch;
     db.open("dispatch");
@@ -3246,7 +4045,7 @@ void web_copy_buffer_texture(GpuState& g, const P_CopyBufTex& p, bool toTexture)
         for (uint64_t r = 0; r < rows; ++r)
             GREED(g, base + r * stride, data.data() + r * rowBytes, static_cast<size_t>(rowBytes));
         Batch& b = g.batch;
-        const size_t off = b.add(data.data(), data.size());
+        const size_t off = b.add_cat(6, data.data(), data.size());
         b.open("writetex");
         b.keyu("id", t->id); b.keyu("mip", level);
         b.keyi("x", rg.x); b.keyi("y", rg.y); b.keyu("z", firstZ + s);
@@ -3616,6 +4415,43 @@ void walk_list(GpuState& g, const CmdList& list, int depth) {
             if (blob && p.size && p.address) GWRITE(g, p.address + static_cast<uint64_t>(p.offset), blob, static_cast<size_t>(p.size));
             break;
         }
+        case Op::ClearBuffer: {
+            const auto& p = r.payload<P_ClearBuffer>();
+            const uint64_t words = p.size >> 2;
+            const uint32_t maxWords = 1024;
+            std::vector<uint32_t> tmp(static_cast<size_t>(std::min<uint64_t>(words, maxWords)));
+            uint64_t done = 0;
+            while (done < words) {
+                const size_t n = static_cast<size_t>(std::min<uint64_t>(words - done, maxWords));
+                if (tmp.size() != n) tmp.resize(n);
+                for (size_t i = 0; i < n; ++i) tmp[i] = p.value;
+                GWRITE(g, p.address + done * 4, tmp.data(), n * 4);
+                done += n;
+            }
+            invalidate_gpu_buf_range(g, p.address, p.size & ~3ull);
+            once_log(g, "clearbuf:" + std::to_string(p.address) + ":" + std::to_string(p.size),
+                     "ClearBuffer addr=0x%llx size=%llu value=0x%x", static_cast<unsigned long long>(p.address),
+                     static_cast<unsigned long long>(p.size), p.value);
+            break;
+        }
+        case Op::CopyBufferToBuffer: {
+            const auto& p = r.payload<P_CopyBufferToBuffer>();
+            uint64_t left = p.size, src = p.src, dst = p.dst;
+            const uint64_t kChunk = 1ull << 20;
+            std::vector<uint8_t> tmp;
+            while (left) {
+                const size_t n = static_cast<size_t>(std::min<uint64_t>(left, kChunk));
+                tmp.resize(n);
+                GREED(g, src, tmp.data(), n);
+                GWRITE(g, dst, tmp.data(), n);
+                src += n; dst += n; left -= n;
+            }
+            invalidate_gpu_buf_range(g, p.dst, p.size);
+            once_log(g, "copybuf:" + std::to_string(p.src) + ":" + std::to_string(p.dst) + ":" + std::to_string(p.size),
+                     "CopyBufferToBuffer src=0x%llx dst=0x%llx size=%llu", static_cast<unsigned long long>(p.src),
+                     static_cast<unsigned long long>(p.dst), static_cast<unsigned long long>(p.size));
+            break;
+        }
         case Op::CopyBufferToTexture: {
             web_copy_buffer_texture(g, r.payload<P_CopyBufTex>(), true);
             break;
@@ -3697,6 +4533,47 @@ void walk_list(GpuState& g, const CmdList& list, int depth) {
             }
             break;
         }
+        case Op::EvaluateDlss: {
+            DlssEval* e = static_cast<DlssEval*>(r.payload<P_EvaluateDlss>().eval);
+            if (!e || !e->color || !e->output) break;
+            Texture* col = e->color.get();
+            Texture* out = e->output.get();
+            RTex* crt = ensure_remote_texture(g, col, true);
+            RTex* ort = ensure_remote_texture(g, out, true);
+            if (!crt || !ort || ort->depth || crt->depth) break;
+            if (col->mem || col->vpool) upload_remote_texture(g, col, *crt);
+            const DlssParamsData& p = e->p;
+            auto dlss_region = [](Texture* t, const TextureViewInfo& v, bool hv, int bx, int by, int w, int h, uint32_t& mip,
+                                  uint32_t& layer, int& x, int& y, int& rw, int& rh) {
+                mip = (hv && v.has_levels) ? static_cast<uint32_t>(std::max(0, v.min_level)) : 0;
+                layer = (hv && v.has_layers) ? static_cast<uint32_t>(std::max(0, v.min_layer)) : 0;
+                const int ew = std::max(1, static_cast<int>(t->b.width) >> mip);
+                const int eh = std::max(1, static_cast<int>(t->b.height) >> mip);
+                x = std::clamp(bx, 0, ew);
+                y = std::clamp(by, 0, eh);
+                rw = std::min(w > 0 ? w : ew - x, ew - x);
+                rh = std::min(h > 0 ? h : eh - y, eh - y);
+            };
+            uint32_t cmip = 0, clayer = 0, dmip = 0, dlayer = 0;
+            int sx = 0, sy = 0, sw = 0, sh = 0, dx = 0, dy = 0, dw = 0, dh = 0;
+            dlss_region(col, e->color_view, e->has_color_view, p.color_base[0], p.color_base[1], p.in_size[0], p.in_size[1], cmip, clayer, sx, sy, sw, sh);
+            dlss_region(out, e->output_view, e->has_output_view, p.out_base[0], p.out_base[1], e->out_w, e->out_h, dmip, dlayer, dx, dy, dw, dh);
+            if (sw <= 0 || sh <= 0 || dw <= 0 || dh <= 0) break;
+            Batch& b = g.batch;
+            b.open("dlss");
+            b.keyu("src", col->id).keyu("smip", cmip).keyu("slayer", clayer);
+            b.keyi("sx", sx).keyi("sy", sy).keyi("sw", sw).keyi("sh", sh);
+            b.keyu("dst", out->id).keyu("dmip", dmip).keyu("dlayer", dlayer);
+            b.keyi("dx", dx).keyi("dy", dy).keyi("dw", dw).keyi("dh", dh);
+            b.close();
+            if (g.table_textures.count(out->id)) g.table_rt_dirty.insert(out->id);
+            once_log(g, "dlss:" + std::to_string(col->id) + ":" + std::to_string(out->id),
+                     "dlss eval: color %u %dx%d fmt=%s mip=%u layer=%u region %d,%d %dx%d -> output %u %dx%d fmt=%s mip=%u layer=%u region %d,%d %dx%d outsz=%dx%d reset=%u jitter=%.2f,%.2f",
+                     col->id, col->b.width, col->b.height, crt->format.c_str(), cmip, clayer, sx, sy, sw, sh,
+                     out->id, out->b.width, out->b.height, ort->format.c_str(), dmip, dlayer, dx, dy, dw, dh,
+                     e->out_w, e->out_h, static_cast<unsigned>(p.reset), static_cast<double>(p.jitter[0]), static_cast<double>(p.jitter[1]));
+            break;
+        }
         default: {
             const Op op = r.op();
             if (op != Op::Nop) {
@@ -3721,9 +4598,19 @@ void walk_blob_handles(GpuState& g, const uint8_t* blob, uint32_t count, int dep
 
 void flush_batch(GpuState& g) {
     if (g.batch.cmds == 0) return;
-    std::string text = "[" + g.batch.js + "]";
+    std::string text;
+    text.reserve(g.batch.js.size() + 2);
+    text.push_back('[');
+    text += g.batch.js;
+    text.push_back(']');
     const uint32_t seq = ++g_batch_post_seq;
     const uint64_t bytes = text.size() + g.batch.blob.size();
+    g.prof_blob_bytes += static_cast<double>(bytes);
+    ++g.prof_batches;
+    for (int ci = 0; ci < 8; ++ci) { g.prof_cat[ci] += g.batch.cat[ci]; g.batch.cat[ci] = 0; }
+    g.prof_cat[7] += text.size();
+    const double flush_t0 = prof_ms();
+    double wait_t0 = 0;
     for (;;) {
         uint32_t acked = __atomic_load_n(&g_batch_ack_word, __ATOMIC_ACQUIRE);
         if (acked > g_batch_post_seq) acked = g_batch_post_seq;
@@ -3734,9 +4621,14 @@ void flush_batch(GpuState& g) {
             g_batch_pending_bytes[g_batch_ack_seen & 255u] = 0;
         }
         const uint32_t inflight = g_batch_post_seq - g_batch_ack_seen - 1;   // earlier batches still unacknowledged
+        // A single oversized batch may always go out once the queue is empty; otherwise keep posting while both the
+        // batch count and byte budget allow it (previously a batch that did not fit the remaining byte budget waited for
+        // *all* earlier batches to be acknowledged, serialising CPU and GPU every frame).
         if (inflight == 0 || (inflight < kMaxInflightBatches && g_batch_out_bytes + bytes <= kMaxInflightBytes)) break;
+        if (wait_t0 == 0) wait_t0 = prof_ms();
         std::this_thread::sleep_for(std::chrono::microseconds(200));
     }
+    if (wait_t0 != 0) g.prof_flush_wait += prof_ms() - wait_t0;
     g_batch_pending_bytes[seq & 255u] = bytes;
     g_batch_out_bytes += bytes;
     nx_wgpu_post_batch(text.data(), static_cast<int>(text.size()), g.batch.blob.empty() ? nullptr : g.batch.blob.data(),
@@ -3744,7 +4636,11 @@ void flush_batch(GpuState& g) {
     g.batch.js.clear();
     g.batch.blob.clear();
     g.batch.cmds = 0;
+    g.vb_dedupe.clear();
+    g.ib_dedupe.clear();
+    g.buf_batch_used.clear();
     g.last_flush_ms = mono_ms();
+    g.prof_flush += prof_ms() - flush_t0;
 }
 
 void dump_stats(GpuState& g, const char* why) {
@@ -3769,6 +4665,16 @@ void dump_stats(GpuState& g, const char* why) {
             static_cast<unsigned long long>(s.pipelines), s.uploadBytes / 1048576.0, emscripten_get_heap_size() / 1048576.0,
             sbrk_mb, nx_guest_chunk_bytes() / 1048576.0, g.window_origin, g.depth_mode);
     NXLOG_I(kTag, "STATS[%s] ops: %s", why, ops.c_str());
+    NXLOG_I(kTag, "STATS[%s] prof ms: submit=%.0f walk=%.0f flush=%.0f fwait=%.0f present=%.0f blob=%.0fMB vb=%.0fMB batches=%llu", why,
+            g.prof_submit, g.prof_walk, g.prof_flush, g.prof_flush_wait, g.prof_present, g.prof_blob_bytes / 1048576.0,
+            s.drawBytes / 1048576.0, static_cast<unsigned long long>(g.prof_batches));
+    NXLOG_I(kTag, "STATS[%s] prof bytes MB: upload=%.0f ib=%.0f uni=%.0f stg=%.0f vb=%.0f cmp=%.0f wtex=%.0f json=%.0f", why,
+            g.prof_cat[0] / 1048576.0, g.prof_cat[1] / 1048576.0, g.prof_cat[2] / 1048576.0, g.prof_cat[3] / 1048576.0,
+            g.prof_cat[4] / 1048576.0, g.prof_cat[5] / 1048576.0, g.prof_cat[6] / 1048576.0, g.prof_cat[7] / 1048576.0);
+    NXLOG_I(kTag, "STATS[%s] prof vb uniq: total=%.0fMB unique=%.0fMB frames=%llu", why,
+            g.vb_total / 1048576.0, g.vb_unique / 1048576.0, static_cast<unsigned long long>(g.vb_frames));
+    NXLOG_I(kTag, "STATS[%s] prof draw ms: n=%llu ib=%.0f vb=%.0f rt=%.0f bind=%.0f pipe=%.0f emit=%.0f", why,
+            static_cast<unsigned long long>(g.prof_d_n), g.prof_d_ib, g.prof_d_vb, g.prof_d_rt, g.prof_d_bind, g.prof_d_pipe, g.prof_d_emit);
 
     std::vector<std::pair<uint64_t, std::string>> top;
     for (auto& [k, n] : s.draws_by_shaders) top.push_back({n, k});
@@ -3778,7 +4684,7 @@ void dump_stats(GpuState& g, const char* why) {
     std::vector<std::pair<uint64_t, std::string>> ctop;
     for (auto& [k, n] : s.disp_by_pipe) ctop.push_back({n, k});
     std::sort(ctop.begin(), ctop.end(), [](auto& a, auto& b) { return a.first > b.first; });
-    for (size_t i = 0; i < ctop.size() && i < 8; ++i)
+    for (size_t i = 0; i < ctop.size(); ++i)
         NXLOG_I(kTag, "STATS[%s]   dispatch %llu  %s", why, static_cast<unsigned long long>(ctop[i].first), ctop[i].second.c_str());
     std::vector<std::pair<uint64_t, std::string>> skips;
     for (auto& [k, n] : s.skip_reasons) skips.push_back({n, k});
@@ -3788,6 +4694,19 @@ void dump_stats(GpuState& g, const char* why) {
         skipLine += skips[i].second + "=" + std::to_string(skips[i].first) + "; ";
     }
     NXLOG_I(kTag, "STATS[%s] skipped: %s", why, skipLine.c_str());
+    {
+        int shown = 0;
+        for (auto& kv : g.small_dbg) {
+            if (kv.second.first == 0) continue;
+            if (shown++ >= 16) break;
+            const GpuState::SmallDbg& d = kv.second;
+            NXLOG_I(kTag, "STATS[%s] syncbuf %s first=%llu reuse=%llu midchg=%llu guestchg=%llu cur0=%u prev0=%u gsync(r=%llu,a=%llu,d=%llu)",
+                    why, kv.first.c_str(), static_cast<unsigned long long>(d.first), static_cast<unsigned long long>(d.reuse),
+                    static_cast<unsigned long long>(d.midchg), static_cast<unsigned long long>(d.guestchg), d.cur0, d.prev0,
+                    static_cast<unsigned long long>(g.gsync_records), static_cast<unsigned long long>(g.gsync_applied),
+                    static_cast<unsigned long long>(g.gsync_discarded));
+        }
+    }
 }
 
 }  // namespace
@@ -3799,18 +4718,25 @@ bool debug_labels() { return false; }
 uint64_t submit(const std::vector<Ref<CmdList>>& lists) {
     GpuState& g = S();
     std::lock_guard<std::mutex> lk(g.mu);
+    poll_gpu_sync(g);
+    const double t_sub0 = prof_ms();
     const uint64_t serial = g.serial.fetch_add(1) + 1;
     g.submits.fetch_add(1, std::memory_order_relaxed);
     const uint64_t now = mono_ms();
     if (!g.st.start_ms) { g.st.start_ms = now; g.st.next_dump_ms = now + 2500; }
     drain_dirty_queue(g);
+    const double t_walk0 = prof_ms();
     for (const Ref<CmdList>& l : lists)
         if (l) walk_list(g, *l, 0);
-    if (now - g.last_flush_ms >= 8) flush_batch(g);
+    g.prof_walk += prof_ms() - t_walk0;
+    // Batch once per presented frame (present() flushes); only force a flush during long no-present bursts when the
+    // pending blob gets large, so intra-frame VB/index duplicates can be deduplicated within one batch.
+    if (g.batch.blob.size() >= (40ull << 20) || g.batch.js.size() >= (4ull << 20)) flush_batch(g);
     if (now >= g.st.next_dump_ms) {
         dump_stats(g, "timer");
         g.st.next_dump_ms = now + 3000;
     }
+    g.prof_submit += prof_ms() - t_sub0;
     return serial;
 }
 
@@ -3826,6 +4752,7 @@ bool wait_serial(uint64_t serial, uint64_t) { return serial <= S().serial.load(s
 
 void present(Window* window, int index) {
     GpuState& g = S();
+    const double prof_pres0 = prof_ms();
     // Console-like vsync pacing: nvnWindowSetPresentInterval(n) shows each game frame for at least n refreshes of the 60 Hz
     // display (the PC host does this in nvn_present.cpp with the frame limiter; on web the game thread must be held here or
     // it spins at 100+ fps, starving the movie player's handler thread of its guest mutexes and of CPU).
@@ -3858,6 +4785,7 @@ void present(Window* window, int index) {
     const uint64_t pn = g.presents.fetch_add(1, std::memory_order_relaxed) + 1;
     {
         std::lock_guard<std::mutex> lk(g.mu);
+        poll_gpu_sync(g);
         uint32_t id = 0, tw = 0, th = 0;
         int fmt = 0;
         if (tex) {
@@ -3891,15 +4819,21 @@ void present(Window* window, int index) {
                              const_cast<uint32_t*>(&g_web_movie_ctrl[0]),
                              &g_web_movie_cfg[0],
                              &g_web_movie_pkt[0],
-                             &g_web_movie_slots[0][0]
+                             &g_web_movie_slots[0][0],
+                             &g_gpu_sync
 #else
-                             nullptr, nullptr, nullptr, nullptr, nullptr
+                             nullptr, nullptr, nullptr, nullptr, nullptr, nullptr
 #endif
         );
         if (pn <= 8 || pn % 120 == 0)
             NXLOG_I(kTag, "present #%llu window=%p index=%d tex=%p id=%u display=%d %ux%u fmt=%d remote=%u crop=%d,%d %dx%d", static_cast<unsigned long long>(pn),
                     static_cast<void*>(window), index, static_cast<void*>(tex.get()), tex ? tex->id : 0u,
                     tex && tex->is_display ? 1 : 0, tw, th, fmt, id, cx, cy, cw, ch);
+    }
+    g.prof_present += prof_ms() - prof_pres0;
+    if (g.vb_frame_total) {
+        g.vb_total += g.vb_frame_total; g.vb_unique += g.vb_frame_unique; ++g.vb_frames;
+        g.vb_frame_total = g.vb_frame_unique = 0; g.vb_frame_keys.clear();
     }
 }
 

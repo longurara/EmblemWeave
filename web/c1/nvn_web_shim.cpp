@@ -5,10 +5,6 @@
 
 #include "nvn_impl.h"
 
-namespace nxrt::nvn {
-void register_api_dlss() {}
-}
-
 namespace nxrt::nvn::be::gpu {
 bool residency_on() { return false; }
 bool spirv_pool_feedback(std::vector<uint32_t>&) { return true; }

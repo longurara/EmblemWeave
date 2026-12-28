@@ -248,17 +248,44 @@ inline bool is_guest_addr(uintptr_t a) { return a >= kGuestWindowBase && a < kGu
 inline uint64_t chunk_guest(size_t idx) { return kGuestWindowBase + (static_cast<uint64_t>(idx) << kGuestChunkShift); }
 inline size_t guest_chunk_index(uint64_t a) { return static_cast<size_t>((a - kGuestWindowBase) >> kGuestChunkShift); }
 
+// Guest chunks are carved out of large 64 KiB-aligned slabs (8 MiB = 128 chunks) rather than one posix_memalign per
+// chunk: dlmalloc pads every 64 KiB-aligned 64 KiB request by up to another 64 KiB, which doubled the wasm heap footprint
+// of the guest address space. Freed chunks return to a free list and are zeroed when reused; slabs stay for the process.
+constexpr size_t kGuestChunkSlabChunks = 128;
+struct GuestChunkSlab {
+    uint8_t *base = nullptr;
+    size_t used = 0;
+};
+std::vector<GuestChunkSlab> g_guest_chunk_slabs;
+std::vector<uint8_t *> g_guest_chunk_free;
+
 uint8_t *alloc_guest_chunk() {
-    void *p = nullptr;
-    if (posix_memalign(&p, static_cast<size_t>(kGuestChunkSize), static_cast<size_t>(kGuestChunkSize)) != 0 || !p) return nullptr;
-    std::memset(p, 0, static_cast<size_t>(kGuestChunkSize));
+    if (!g_guest_chunk_free.empty()) {
+        uint8_t *p = g_guest_chunk_free.back();
+        g_guest_chunk_free.pop_back();
+        std::memset(p, 0, static_cast<size_t>(kGuestChunkSize));
+        g_guest_chunk_bytes.fetch_add(static_cast<int64_t>(kGuestChunkSize), std::memory_order_relaxed);
+        return p;
+    }
+    if (g_guest_chunk_slabs.empty() || g_guest_chunk_slabs.back().used >= kGuestChunkSlabChunks) {
+        void *p = nullptr;
+        const size_t bytes = static_cast<size_t>(kGuestChunkSize) * kGuestChunkSlabChunks;
+        if (posix_memalign(&p, static_cast<size_t>(kGuestChunkSize), bytes) != 0 || !p) return nullptr;
+        std::memset(p, 0, bytes);
+        GuestChunkSlab s;
+        s.base = static_cast<uint8_t *>(p);
+        g_guest_chunk_slabs.push_back(s);
+    }
+    GuestChunkSlab &s = g_guest_chunk_slabs.back();
+    uint8_t *p = s.base + s.used * static_cast<size_t>(kGuestChunkSize);
+    ++s.used;
     g_guest_chunk_bytes.fetch_add(static_cast<int64_t>(kGuestChunkSize), std::memory_order_relaxed);
-    return static_cast<uint8_t *>(p);
+    return p;
 }
 inline void free_guest_chunk(uint8_t *p) {
     if (!p) return;
     g_guest_chunk_bytes.fetch_sub(static_cast<int64_t>(kGuestChunkSize), std::memory_order_relaxed);
-    std::free(p);
+    g_guest_chunk_free.push_back(p);
 }
 
 void ensure_guest_table_locked() {
@@ -513,7 +540,7 @@ extern "C" uint8_t *nx_guest_resolve(uint64_t a) {
 // a tracked guest chunk (host heap objects) are copied as-is (linear memory is contiguous there).
 extern "C" void nx_guest_host_read(const void *p, void *dst, size_t n) {
     if (n == 0) return;
-    const uintptr_t v = static_cast<uintptr_t>(reinterpret_cast<uintptr_t>(p));
+    const uintptr_t v = reinterpret_cast<uintptr_t>(p);
     const size_t off = static_cast<size_t>(v & 0xFFFFu);
     if (off + n <= 0x10000u) {
         std::memcpy(dst, p, n);
@@ -533,7 +560,7 @@ extern "C" void nx_guest_host_read(const void *p, void *dst, size_t n) {
 }
 extern "C" void nx_guest_host_write(void *p, const void *src, size_t n) {
     if (n == 0) return;
-    const uintptr_t v = static_cast<uintptr_t>(reinterpret_cast<uintptr_t>(p));
+    const uintptr_t v = reinterpret_cast<uintptr_t>(p);
     const size_t off = static_cast<size_t>(v & 0xFFFFu);
     if (off + n <= 0x10000u) {
         std::memcpy(p, src, n);
