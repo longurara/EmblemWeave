@@ -28,7 +28,15 @@ NVN_SOURCES = [
     "api_device", "api_memory", "api_program", "api_sampler", "api_texture", "api_texture_builder", "api_vertex",
     "nvn_loader", "nvn_abi", "nvn_objects", "nvn_gpu_webgpu", "nvn_format", "nvn_texture_layout", "nvn_shaders",
     "nvn_spirv_patch", "nvn_cmd_handles", "nvn_enums", "nvn_register", "nvn_texture_registry", "nvn_texdata",
-    "nvn_texup", "nvn_tex_patch", "nvn_astc_alpha", "nvn_tex_edit", "nvn_tex_override", "nvn_a2b_off",
+    "nvn_texup", "nvn_tex_patch", "nvn_astc_alpha", "nvn_tex_edit", "nvn_tex_override", "api_dlss",
+]
+
+# ASTC -> BC7 transcoder (tools/textures, portable C++ variants) built from source for wasm: real a2b + ARM astcenc decoder + bc7e C++.
+A2B_ASTC_FILES = [
+    "averages_and_directions", "block_sizes", "color_quantize", "color_unquantize", "compress_symbolic", "compute_variance",
+    "decompress_symbolic", "diagnostic_trace", "entry", "find_best_partitioning", "ideal_endpoints_and_weights", "image",
+    "integer_sequence", "mathlib", "mathlib_softfloat", "partition_tables", "percentile_tables", "pick_best_endpoint_format",
+    "quantization", "symbolic_physical", "weight_align", "weight_quant_xfer_tables",
 ]
 
 
@@ -102,30 +110,46 @@ def main() -> int:
     srcs = [nvn / (n + ".cpp") for n in NVN_SOURCES]
     srcs += [repo / "web/c1/nvn_web_shim.cpp", repo / "engine/fefw-recomp/tools/tiling/src/tegra_tiling.cpp",
              repo / "engine/fefw-recomp/runtime/src/gfx/nvn/nvn_bc1.cpp"]
+    tex = repo / "engine/fefw-recomp/tools/textures"
+    astc = tex / "third_party/astc-encoder/Source"
+    astc_defs = ["-DA2B_BC7E_CPP", "-DA2B_ASTC_STATIC", '-DA2B_ASTC_STATIC_ISA="static"', "-DASTCENC_DECOMPRESS_ONLY",
+                 "-DASTCENC_NEON=0", "-DASTCENC_SVE=0", "-DASTCENC_SSE=0", "-DASTCENC_AVX=0", "-DASTCENC_POPCNT=0",
+                 "-DASTCENC_F16C=0", "-DASTCENC_X86_GATHERS=0"]
+    jobs_list = [dict(src=s, defs=[], incs=[], extra=[]) for s in srcs]
+    jobs_list.append(dict(src=tex / "src/a2b.cpp", defs=astc_defs, incs=[tex / "include", tex / "src", astc], extra=["-w"]))
+    jobs_list.append(dict(src=tex / "src/bc7e_cpp.cpp", defs=[], incs=[tex / "src"], extra=["-w"]))
+    jobs_list.append(dict(src=repo / "web/c1/bc7e_cpp_web_dispatch.cpp", defs=[], incs=[tex / "src"], extra=[]))
+    for f in A2B_ASTC_FILES:
+        jobs_list.append(dict(src=astc / ("astcenc_%s.cpp" % f), defs=astc_defs, incs=[astc], extra=["-w"]))
     stale = out / "nvn_gpu_stub.o"
     if stale.exists():
         stale.unlink()    # replaced by nvn_gpu_webgpu.o; run_nxrt_lifted_boot.ps1 links every .o in this folder
+    stale = out / "nvn_a2b_off.o"
+    if stale.exists():
+        stale.unlink()    # replaced by the real astc2bc7 sources
 
-    def comp(src: pathlib.Path):
+    def comp(job):
+        src = job["src"]
         o = out / (src.stem + ".o")
         if not force and o.exists() and o.stat().st_size > 0 and o.stat().st_mtime >= src.stat().st_mtime:
             return src.name, 0, "", True
         cmd = [emxx, "-std=c++20", "-O2", "-fwasm-exceptions", "-fno-rtti", "-fno-strict-aliasing",
-               "-ffp-contract=off", "-sMEMORY64=1", "-pthread", "-DNX_GUEST_PAGED", "--use-port=emdawnwebgpu"] + \
-              [f"-I{d}" for d in inc] + ["-c", str(src), "-o", str(o)]
+               "-ffp-contract=off", "-sMEMORY64=1", "-pthread", "-DNX_GUEST_PAGED"] + job["defs"] + \
+              ["--use-port=emdawnwebgpu"] + [f"-I{d}" for d in inc] + [f"-I{d}" for d in job["incs"]] + job["extra"] + \
+              ["-c", str(src), "-o", str(o)]
         p = subprocess.run(cmd, capture_output=True, text=True, env=env)
         return src.name, p.returncode, (p.stdout + p.stderr)[-1500:], False
 
     t0 = time.time()
     fails = 0
     with concurrent.futures.ThreadPoolExecutor(max_workers=jobs) as ex:
-        for name, rc, err, skipped in ex.map(comp, srcs):
+        for name, rc, err, skipped in ex.map(comp, jobs_list):
             if rc != 0:
                 fails += 1
                 print("FAIL", name); print(err[:1200])
             elif not skipped:
                 print("ok  ", name)
-    print(f"COMPILE NVN WEB DONE: {len(srcs)} sources, {fails} failures, {time.time() - t0:.1f}s -> {out}")
+    print(f"COMPILE NVN WEB DONE: {len(jobs_list)} sources, {fails} failures, {time.time() - t0:.1f}s -> {out}")
     return 1 if fails else 0
 
 
