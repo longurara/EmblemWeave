@@ -74,6 +74,16 @@ constexpr const char* kTag = "nvn.webgpu";
 constexpr size_t kBatchRingSlots = 4;
 constexpr size_t kBatchRingSlotCap = 24ull << 20;
 alignas(64) uint32_t g_batch_ack_word = 0;
+// Wait for the presenter to ack a batch: the page stores the ack word and calls Atomics.notify on it, so a wasm
+// atomic wait wakes immediately instead of a 200 us nanosleep poll (which overshoots by up to ~1 ms under load).
+inline void wait_batch_ack_slice() {
+#if defined(__EMSCRIPTEN__)
+    const uint32_t seen = __atomic_load_n(&g_batch_ack_word, __ATOMIC_ACQUIRE);
+    __builtin_wasm_memory_atomic_wait32(reinterpret_cast<int32_t*>(&g_batch_ack_word), static_cast<int32_t>(seen), 1000000LL);
+#else
+    std::this_thread::sleep_for(std::chrono::microseconds(200));
+#endif
+}
 uint32_t g_batch_post_seq = 0, g_batch_ack_seen = 0;
 uint64_t g_batch_out_bytes = 0, g_batch_pending_bytes[256] = {};
 constexpr uint32_t kMaxInflightBatches = 4;
@@ -105,7 +115,19 @@ EM_JS(void, nx_wgpu_post_batch, (const char* js, int js_len, const void* bin_ptr
     try {
         if (typeof BroadcastChannel === 'undefined') return;
         if (!self.__nxNvnBc) self.__nxNvnBc = new BroadcastChannel('nxrt-nvn-webgpu');
-        const text = UTF8ToString(Number(js), js_len);
+        // Decode the UTF-8 command JSON with the browser's native decoder (UTF8ToString walks byte-by-byte and dominated
+        // batch posts with ~MB JSON during scene loads / pipeline bursts). TextDecoder rejects views over shared memory
+        // (wasm memory is a SharedArrayBuffer), so stage the bytes in a reusable non-shared scratch buffer first.
+        if (!self.__nxTd) { try { self.__nxTd = new TextDecoder('utf-8'); } catch (e) { self.__nxTd = null; } }
+        let text;
+        if (self.__nxTd) {
+            const n = js_len >>> 0, from = Number(js);
+            if (!self.__nxTdb || self.__nxTdb.length < n) self.__nxTdb = new Uint8Array(n < 65536 ? 65536 : n);
+            self.__nxTdb.set(HEAPU8.subarray(from, from + n), 0);
+            text = self.__nxTd.decode(self.__nxTdb.subarray(0, n));
+        } else {
+            text = UTF8ToString(Number(js), js_len);
+        }
         const base = Number(bin_ptr);
         if (in_ring && bin_len > 0) {
             // The blob stays in the worker's shared wasm memory ring; the page reads it zero-copy until it acks the batch.
@@ -149,23 +171,26 @@ EM_JS(void, nx_wgpu_post_present, (int id, int w, int h, int cx, int cy, int cw,
 // ---- small JSON + blob batch writer ---------------------------------------------------------------------------
 void json_escape(std::string& out, const std::string& s) {
     out += '"';
-    for (unsigned char c : s) {
+    size_t run = 0;
+    for (size_t i = 0; i < s.size(); ++i) {
+        const unsigned char c = static_cast<unsigned char>(s[i]);
+        if (c >= 0x20 && c != '"' && c != '\\') continue;
+        if (i > run) out.append(s.data() + run, i - run);
         switch (c) {
-        case '"': out += "\\\""; break;
-        case '\\': out += "\\\\"; break;
-        case '\n': out += "\\n"; break;
-        case '\r': out += "\\r"; break;
-        case '\t': out += "\\t"; break;
-        default:
-            if (c < 0x20) {
-                char b[8];
-                std::snprintf(b, sizeof b, "\\u%04x", c);
-                out += b;
-            } else {
-                out += static_cast<char>(c);
-            }
+        case '"': out.append("\\\"", 2); break;
+        case '\\': out.append("\\\\", 2); break;
+        case '\n': out.append("\\n", 2); break;
+        case '\r': out.append("\\r", 2); break;
+        case '\t': out.append("\\t", 2); break;
+        default: {
+            char b[8];
+            std::snprintf(b, sizeof b, "\\u%04x", c);
+            out.append(b, 6);
+        } break;
         }
+        run = i + 1;
     }
+    if (run < s.size()) out.append(s.data() + run, s.size() - run);
     out += '"';
 }
 
@@ -227,13 +252,41 @@ struct ByteBuf {
 
 inline void append_u64(std::string& s, uint64_t v) {
     char b[24];
-    int n = 0;
-    do { b[n++] = static_cast<char>('0' + (v % 10)); v /= 10; } while (v);
-    while (n > 0) s += b[--n];
+    char* const e = b + sizeof b;
+    char* p = e;
+    do { *--p = static_cast<char>('0' + (v % 10)); v /= 10; } while (v);
+    s.append(p, static_cast<size_t>(e - p));
 }
 inline void append_i64(std::string& s, long long v) {
     if (v < 0) { s += '-'; append_u64(s, static_cast<uint64_t>(-(v + 1)) + 1ull); }
     else append_u64(s, static_cast<uint64_t>(v));
+}
+// Fixed-point formatting into a caller buffer (viewport/scissor floats): snprintf("%.4f") dominated per-draw JSON
+// emission on web. Mirrors the common finite-value range and falls back to snprintf for huge magnitudes.
+inline char* put_fixed(char* p, double v, int prec) {
+    static const uint64_t kScale[7] = {1ull, 10ull, 100ull, 1000ull, 10000ull, 100000ull, 1000000ull};
+    if (!std::isfinite(v)) { *p++ = '0'; return p; }
+    const bool neg = std::signbit(v);
+    const double av = neg ? -v : v;
+    if (av >= 1e12) {
+        if (neg) *p++ = '-';
+        const int n = std::snprintf(p, 32, "%.*f", prec, av);
+        return p + (n > 0 ? n : 0);
+    }
+    const uint64_t scale = kScale[prec];
+    const uint64_t q = static_cast<uint64_t>(av * static_cast<double>(scale) + 0.5);
+    if (neg) *p++ = '-';
+    uint64_t ip = q / scale, fp = q % scale;
+    char tmp[24];
+    int n = 0;
+    do { tmp[n++] = static_cast<char>('0' + ip % 10); ip /= 10; } while (ip);
+    while (n) *p++ = tmp[--n];
+    if (prec > 0) {
+        *p++ = '.';
+        for (int d = prec - 1; d >= 0; --d) { tmp[d] = static_cast<char>('0' + fp % 10); fp /= 10; }
+        for (int d = 0; d < prec; ++d) *p++ = tmp[d];
+    }
+    return p;
 }
 struct Batch {
     std::string js;
@@ -241,20 +294,27 @@ struct Batch {
     int cmds = 0;
     Batch() { js.reserve(1 << 20); }
 
-    void open(const char* op) {
+    void openRaw(const char* op, size_t n) {
         if (cmds++) js += ',';
-        js += "{\"op\":\"";
-        js += op;
+        js.reserve(js.size() + n + 10);
+        js.append("{\"op\":\"", 7);
+        js.append(op, n);
         js += '"';
     }
+    void open(const char* op) { openRaw(op, std::strlen(op)); }
+    template <size_t N> void open(const char (&op)[N]) { openRaw(op, N - 1); }
     void close() { js += '}'; }
-    Batch& k(const char* key) {
-        js += ",\"";
-        js += key;
-        js += "\":";
+    Batch& keyRaw(const char* key, size_t n) {
+        js.reserve(js.size() + n + 4);
+        js.append(",\"", 2);
+        js.append(key, n);
+        js.append("\":", 2);
         return *this;
     }
+    Batch& k(const char* key) { return keyRaw(key, std::strlen(key)); }
+    template <size_t N> Batch& k(const char (&key)[N]) { return keyRaw(key, N - 1); }
     Batch& key(const char* key) { return k(key); }
+    template <size_t N> Batch& key(const char (&key)[N]) { return k(key); }
     Batch& i(long long v) { append_i64(js, v); return *this; }
     Batch& u(uint32_t v) { append_u64(js, v); return *this; }
     Batch& b(bool v) { js += v ? "true" : "false"; return *this; }
@@ -268,10 +328,15 @@ struct Batch {
     Batch& s(const std::string& v) { json_escape(js, v); return *this; }
     Batch& raw(const char* text) { js += text; return *this; }
     Batch& keyi(const char* key, long long v) { return k(key).i(v); }
+    template <size_t N> Batch& keyi(const char (&key)[N], long long v) { return k(key).i(v); }
     Batch& keyu(const char* key, uint32_t v) { return k(key).u(v); }
+    template <size_t N> Batch& keyu(const char (&key)[N], uint32_t v) { return k(key).u(v); }
     Batch& keyb(const char* key, bool v) { return k(key).b(v); }
+    template <size_t N> Batch& keyb(const char (&key)[N], bool v) { return k(key).b(v); }
     Batch& keyf(const char* key, double v) { return k(key).f(v); }
+    template <size_t N> Batch& keyf(const char (&key)[N], double v) { return k(key).f(v); }
     Batch& keys(const char* key, const std::string& v) { return k(key).s(v); }
+    template <size_t N> Batch& keys(const char (&key)[N], const std::string& v) { return k(key).s(v); }
     uint8_t* add_uninit(size_t n, size_t* offOut = nullptr) {
         const size_t off = blob.size();
         if (offOut) *offOut = off;
@@ -571,9 +636,24 @@ struct PipeHasher {
     }
 };
 
+// Scratch containers reused across replay_graphics_draw calls (cleared each draw, capacity retained) so the per-draw
+// hot path does not allocate/free several small vectors per draw.
+struct DrawVBBComp { int nvnSlot; uint32_t stride; uint32_t off; };
+struct DrawVBB { int nvnSlot; bool dummy; uint32_t stride; bool inst; std::vector<DrawVBBComp> extra; };
+struct DrawVBA { int loc; int slot; uint32_t off; const char* fmt; };
+struct DrawRTarget { uint32_t id = 0, mip = 0, layer = 0; const std::string* fmt = nullptr; };
+struct DrawVBData { int slot; size_t off; uint32_t len; };
+struct DrawVBSrc { int nvnSlot; uint32_t stride; uint32_t off; };
+
 struct GpuState {
     std::mutex mu;
     Batch batch;
+    std::vector<DrawVBB> sc_vbs;
+    std::vector<DrawVBA> sc_vattrs;
+    std::vector<DrawRTarget> sc_rts;
+    std::vector<std::pair<const std::string*, const char*>> sc_varSampleType;
+    std::vector<DrawVBData> sc_vbdata;
+    std::vector<DrawVBSrc> sc_comps;
     struct ComputeVariant { uint64_t sig = 0; uint32_t pid = 0; bool hasRT = false; };
     std::atomic<uint32_t> texGen{1};   // bumped when any texture's remote shape/format/format-class or dirty state changes
     bool blobSafeFlush = false;        // set while no command holds blob offsets (table pool sync: bulk uploads may flush)
@@ -2567,13 +2647,15 @@ void replay_graphics_draw(GpuState& g, const DrawInput& di) {
     { const double t = prof_ms(); g.prof_d_ib += t - d_mark; d_mark = t; }
 #endif
     // vertex streams / attributes of the shader
-    struct VBBComp { int nvnSlot; uint32_t stride; uint32_t off; };
-    struct VBB { int nvnSlot; bool dummy; uint32_t stride; bool inst; std::vector<VBBComp> extra; };
-    struct VBA { int loc; int slot; uint32_t off; const char* fmt; };
-    std::vector<VBB> vbs;
-    std::vector<VBA> vattrs;
-    vbs.reserve(8);
-    vattrs.reserve(16);
+    using VBBComp = DrawVBBComp;
+    using VBB = DrawVBB;
+    using VBA = DrawVBA;
+    std::vector<VBB>& vbs = g.sc_vbs;
+    std::vector<VBA>& vattrs = g.sc_vattrs;
+    vbs.clear();
+    vattrs.clear();
+    if (vbs.capacity() < 8) vbs.reserve(8);
+    if (vattrs.capacity() < 16) vattrs.reserve(16);
     int streamSlot[16];
     for (int& s : streamSlot) s = -1;
     bool needDummy = false;
@@ -2681,9 +2763,10 @@ void replay_graphics_draw(GpuState& g, const DrawInput& di) {
     { const double t = prof_ms(); g.prof_d_vb += t - d_mark; d_mark = t; }
 #endif
     // render targets
-    struct RTarget { uint32_t id = 0, mip = 0, layer = 0; const std::string* fmt = nullptr; };
-    std::vector<RTarget> rts;
-    rts.reserve(8);
+    using RTarget = DrawRTarget;
+    std::vector<RTarget>& rts = g.sc_rts;
+    rts.clear();
+    if (rts.capacity() < 8) rts.reserve(8);
     const uint32_t ncolor = std::min<uint32_t>(g.color_targets, 8);
     uint32_t fbw = 0, fbh = 0;
     for (uint32_t i = 0; i < ncolor; ++i) {
@@ -2781,8 +2864,9 @@ void replay_graphics_draw(GpuState& g, const DrawInput& di) {
     if (bindsJson.capacity() < 512) bindsJson.reserve(512);
     if (pkey.capacity() < 1024) pkey.reserve(1024);
     pkey = "v4|"; pkey += vs->hash; pkey += '|'; pkey += fs->hash; pkey += '|'; pkey += topo; pkey += '|';
-    std::vector<std::pair<const std::string*, const char*>> varSampleType;   // WGSL texture var base -> sample type name (for paired samplers)
-    varSampleType.reserve(16);
+    std::vector<std::pair<const std::string*, const char*>>& varSampleType = g.sc_varSampleType;
+    varSampleType.clear();   // WGSL texture var base -> sample type name (for paired samplers)
+    if (varSampleType.capacity() < 16) varSampleType.reserve(16);
     if (indexed && std::strcmp(topo, "triangle-strip") == 0) { pkey += 's'; pkey += indexFmt; }
     auto addLayout = [&](const std::string& s) { if (!layoutJson.empty()) layoutJson += ','; layoutJson += s; };
     auto addBind = [&](const std::string& s) { if (!bindsJson.empty()) bindsJson += ','; bindsJson += s; };
@@ -3589,8 +3673,9 @@ void replay_graphics_draw(GpuState& g, const DrawInput& di) {
     } else {
         vtxStart = 0;
     }
-    struct VBData { int slot; size_t off; uint32_t len; };
-    std::vector<VBData> vbdata;
+    using VBData = DrawVBData;
+    std::vector<VBData>& vbdata = g.sc_vbdata;
+    vbdata.clear();
     for (size_t i = 0; i < vbs.size(); ++i) {
         if (vbs[i].dummy) continue;
         const bool inst = vbs[i].inst;
@@ -3642,8 +3727,9 @@ void replay_graphics_draw(GpuState& g, const DrawInput& di) {
         if (n == 0) { skip_draw(g, "vb-empty"); return; }
         uint8_t* tmp = g.scratch_bytes(n);
         std::memset(tmp, 0, n);
-        struct VBSrc { int nvnSlot; uint32_t stride; uint32_t off; };
-        std::vector<VBSrc> comps;
+        using VBSrc = DrawVBSrc;
+        std::vector<VBSrc>& comps = g.sc_comps;
+        comps.clear();
         uint32_t extraSum = 0;
         for (const VBBComp& c : vbs[i].extra) extraSum += c.stride;
         comps.push_back({vbs[i].nvnSlot, vbs[i].stride - extraSum, 0});
@@ -3696,12 +3782,27 @@ void replay_graphics_draw(GpuState& g, const DrawInput& di) {
         db.js += ",\"layer\":"; append_u64(db.js, drt.layer);
         db.js += '}';
     }
-    char vp[160];
-    std::snprintf(vp, sizeof vp, "[%.4f,%.4f,%.4f,%.4f,%.6f,%.6f]", vx, vy, vw, vh, minD, maxD);
-    db.k("vp").raw(vp);
-    char sc[80];
-    std::snprintf(sc, sizeof sc, "[%d,%d,%d,%d]", sx, sy, sw, sh);
-    db.k("sc").raw(sc);
+    char vp[192];
+    {
+        char* p = vp;
+        *p++ = '[';
+        p = put_fixed(p, vx, 4); *p++ = ',';
+        p = put_fixed(p, vy, 4); *p++ = ',';
+        p = put_fixed(p, vw, 4); *p++ = ',';
+        p = put_fixed(p, vh, 4); *p++ = ',';
+        p = put_fixed(p, minD, 6); *p++ = ',';
+        p = put_fixed(p, maxD, 6); *p++ = ']';
+        db.keyRaw("vp", 2);
+        db.js.append(vp, static_cast<size_t>(p - vp));
+    }
+    {
+        db.keyRaw("sc", 2);
+        db.js += '[';
+        append_i64(db.js, sx); db.js += ',';
+        append_i64(db.js, sy); db.js += ',';
+        append_i64(db.js, sw); db.js += ',';
+        append_i64(db.js, sh); db.js += ']';
+    }
     db.k("binds");
     db.js += '[';
     db.js += bindsJson;
@@ -3717,15 +3818,18 @@ void replay_graphics_draw(GpuState& g, const DrawInput& di) {
     }
     db.js += ']';
     if (indexed) {
-        char tmp[128];
-        std::snprintf(tmp, sizeof tmp, "{\"off\":%zu,\"len\":%u,\"fmt\":\"%s\"}", indexOff, indexLen, indexFmt.c_str());
-        db.k("ib").raw(tmp);
+        db.keyRaw("ib", 2);
+        db.js += "{\"off\":"; append_u64(db.js, static_cast<uint64_t>(indexOff));
+        db.js += ",\"len\":"; append_u64(db.js, indexLen);
+        db.js += ",\"fmt\":\""; db.js += indexFmt; db.js += "\"}";
     }
-    {
-        Frag dr;
-        dr.num("count", drawCount).num("inst", instances).num("first", firstVertex).num("baseV", baseVertex).num("firstInst", firstInstance);
-        db.k("dr").raw(dr.done().c_str());
-    }
+    db.keyRaw("dr", 2);
+    db.js += "{\"count\":"; append_i64(db.js, drawCount);
+    db.js += ",\"inst\":"; append_i64(db.js, instances);
+    db.js += ",\"first\":"; append_i64(db.js, firstVertex);
+    db.js += ",\"baseV\":"; append_i64(db.js, baseVertex);
+    db.js += ",\"firstInst\":"; append_i64(db.js, firstInstance);
+    db.js += '}';
     db.close();
     ++st.draws_sent;
 #if NX_WEB_PROF
@@ -3750,9 +3854,21 @@ static std::string wgpu_storage_format(const std::string& actual) {
 }
 
 static std::string storage_buf_key(uint64_t addr, uint32_t nbytes) {
-    char b[64];
-    std::snprintf(b, sizeof b, "0x%llx/%u", static_cast<unsigned long long>(addr), nbytes);
-    return b;
+    char b[48];
+    char* p = b;
+    *p++ = '0'; *p++ = 'x';
+    {
+        char t[16]; int n = 0;
+        do { t[n++] = "0123456789abcdef"[addr & 15u]; addr >>= 4; } while (addr);
+        while (n) *p++ = t[--n];
+    }
+    *p++ = '/';
+    {
+        char t[12]; int n = 0;
+        do { t[n++] = static_cast<char>('0' + nbytes % 10u); nbytes /= 10u; } while (nbytes);
+        while (n) *p++ = t[--n];
+    }
+    return std::string(b, static_cast<size_t>(p - b));
 }
 
 // Compute dispatch replay: builds/caches a compute pipeline and emits a "dispatch" command with bind group descriptions.
@@ -4021,12 +4137,18 @@ void replay_compute_dispatch(GpuState& g, const P_Dispatch& dp) {
     const ShaderInfo* cs = g.bound_program ? g.bound_program->stage[5] : nullptr;
     if (!cs) { skip_draw(g, "compute-no-program"); return; }
     if (cs->wgsl.empty()) { skip_draw(g, "compute-no-wgsl:" + cs->hash); return; }
+#if NX_WEB_PROF
     const double c_t0 = prof_ms();
+#endif
     ShaderWgslInfo& wi = wgsl_info(g, cs);
     if (cs->wgsl.find("getResource<") != std::string::npos) {
+#if NX_WEB_PROF
         const double sync_t0 = prof_ms();
         sync_pools_for_table(g);
         g.prof_c_sync += prof_ms() - sync_t0;
+#else
+        sync_pools_for_table(g);
+#endif
     }
     const std::string& baseHash = cs->hash;
     const bool skyDbg = baseHash.compare(0, 8, "0fb27180") == 0 || baseHash.compare(0, 8, "37bc3ef1") == 0 ||
@@ -4509,7 +4631,9 @@ void replay_compute_dispatch(GpuState& g, const P_Dispatch& dp) {
         skip_draw(g, "compute-unknown-binding");
         return;
     }
+#if NX_WEB_PROF
     g.prof_c_loop += prof_ms() - c_t0;
+#endif
     auto& cvars = g.compute_variants[cs];
     uint32_t pid = 0;
     bool hasRT = false, variantHit = false;
@@ -5297,7 +5421,7 @@ void flush_batch(GpuState& g) {
         // *all* earlier batches to be acknowledged, serialising CPU and GPU every frame).
         if (inflight == 0 || (inflight < kMaxInflightBatches && g_batch_out_bytes + bytes <= kMaxInflightBytes)) break;
         if (wait_t0 == 0) wait_t0 = prof_ms();
-        std::this_thread::sleep_for(std::chrono::microseconds(200));
+        wait_batch_ack_slice();
     }
     if (wait_t0 != 0) { const double w = prof_ms() - wait_t0; g.prof_flush_wait += w; g.prof_fw_inflight += w; }
     const double fl_ser0 = prof_ms();
@@ -5320,7 +5444,7 @@ void flush_batch(GpuState& g) {
         for (;;) {
             if (drain_acks() >= needAck) break;
             if (w2t0 == 0) w2t0 = prof_ms();
-            std::this_thread::sleep_for(std::chrono::microseconds(200));
+            wait_batch_ack_slice();
         }
         if (w2t0 != 0) { const double w = prof_ms() - w2t0; g.prof_flush_wait += w; g.prof_fw_ring += w; }
         g.batch.blob.use_external(g_batch_ring_base + (nextSeq % kBatchRingSlots) * kBatchRingSlotCap, kBatchRingSlotCap);

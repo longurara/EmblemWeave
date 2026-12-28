@@ -71,10 +71,12 @@
     ];
   }
   const arenaDedupe = new Map();    // per-batch blob slice -> arena allocation (avoids uploading repeated VB/IB/uniform data)
-  const arenaSlots = [makeArenaSlot(0), makeArenaSlot(1)];
+  // Four arena slots let the presenter encode several batches ahead while earlier submissions finish on the GPU (with two
+  // slots the queue serialised every second batch on onSubmittedWorkDone, back-pressuring the wasm worker ring).
+  const arenaSlots = [makeArenaSlot(0), makeArenaSlot(1), makeArenaSlot(2), makeArenaSlot(3)];
   let arenaCur = arenaSlots[0];
   let arenaSlotIdx = 0;
-  const arenaDone = [Promise.resolve(), Promise.resolve()];
+  const arenaDone = [Promise.resolve(), Promise.resolve(), Promise.resolve(), Promise.resolve()];
   const ARENA_MAIN = 0, ARENA_RW = 1;
   // Bind-group cache + dynamic buffer offsets: draw bind groups hold canonical buffer bindings (arena buffer, offset 0,
   // fixed size) and per-draw uniform/storage slices are passed as dynamic offsets in setBindGroup.  A bind group then
@@ -3161,7 +3163,7 @@ struct VsOut { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
         if (d.movieCtrl) attachMovieBridge(d.movieCtrl, d.movieCfg, d.moviePkt, d.movieSlots);
         if (d.type === 'batch') enqueue('batch', async () => {
           const slot = arenaSlotIdx;
-          arenaSlotIdx = 1 - arenaSlotIdx;
+          arenaSlotIdx = (arenaSlotIdx + 1) & 3;
           let scheduled = false;
           try {
             // Double-buffered arenas: wait for the batch that previously used this slot to finish on the GPU, then encode
@@ -3182,7 +3184,11 @@ struct VsOut { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
               : Promise.resolve();
             arenaDone[slot] = done;
             scheduled = true;
-            done.then(() => { stats.gpuActMs += performance.now() - tb2; stats.gpuActN++; ackBatch(d.seq, d.ackAddr); if (syncList) publishGpuSync(syncList); });
+            // The batch's JSON text and ring blob are fully consumed once its GPU commands are submitted (queue.writeBuffer and
+            // texture uploads capture their source bytes synchronously), so release the worker's batch ring slot right away
+            // instead of waiting for GPU completion. The arena buffers themselves remain guarded by arenaDone (GPU completion).
+            ackBatch(d.seq, d.ackAddr);
+            done.then(() => { stats.gpuActMs += performance.now() - tb2; stats.gpuActN++; if (syncList) publishGpuSync(syncList); });
             const gw = tw1 - tw0;
             const pb = tb1 - tb0, sb = tb2 - tb1;
             stats.pbMs += pb; stats.subMs += sb; stats.gpuMs += gw; stats.batchMs += pb + sb + gw;

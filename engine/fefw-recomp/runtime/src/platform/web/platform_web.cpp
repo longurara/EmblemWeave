@@ -111,26 +111,54 @@ void nx_guest_unmapped(uint64_t a) {
 
 #if defined(NX_GUEST_PAGED)
 // Out-of-line chunk-aware guest memory accessors (declared in nxrecomp/ctx.h). One wasm call per lifted load/store instead of
-// inlining the page-table walk at every site. A single-chunk access is the common case: one host pointer lookup and memcpy.
+// inlining the page-table walk at every site. The fast path covers the common case (a single chunk inside the mapped guest
+// window whose 64 KiB chunk is already materialised): one range check, the chunk table load and the value copy. Out-of-window
+// pointers, chunk crossings and lazily committed chunks fall into the slow path.
 namespace {
+constexpr uint64_t kGuestLo = NX_GUEST_PAGE_BASE;
+constexpr uint64_t kGuestHi = NX_GUEST_PAGE_LIMIT;
+constexpr uint64_t kGuestSpan = kGuestHi - kGuestLo;
+#if defined(__GNUC__) || defined(__clang__)
+#define NX_MEM_SLOW __attribute__((noinline))
+#define NX_MEM_LIKELY(x) __builtin_expect(!!(x), 1)
+#else
+#define NX_MEM_SLOW
+#define NX_MEM_LIKELY(x) (x)
+#endif
 template <typename T>
-inline T guest_ld(uint64_t a) {
-    if ((a & 0xFFFFu) + sizeof(T) <= 0x10000u) {
-        T v;
-        std::memcpy(&v, nx_guest_host(a), sizeof(T));
-        return v;
-    }
+NX_MEM_SLOW T guest_ld_slow(uint64_t a) {
     T v;
     nx_guest_read(a, &v, sizeof(T));
     return v;
 }
 template <typename T>
-inline void guest_st(uint64_t a, T v) {
-    if ((a & 0xFFFFu) + sizeof(T) <= 0x10000u) {
-        std::memcpy(nx_guest_host(a), &v, sizeof(T));
-        return;
-    }
+NX_MEM_SLOW void guest_st_slow(uint64_t a, T v) {
     nx_guest_write(a, &v, sizeof(T));
+}
+template <typename T>
+inline T guest_ld(uint64_t a) {
+    const uint64_t off = a - kGuestLo;
+    if (NX_MEM_LIKELY(off < kGuestSpan && (off & 0xFFFFu) <= 0x10000u - sizeof(T))) {
+        const uint8_t *p = nx_guest_page_table[off >> 16];
+        if (NX_MEM_LIKELY(p != nullptr)) {
+            T v;
+            std::memcpy(&v, p + static_cast<size_t>(off & 0xFFFFu), sizeof(T));
+            return v;
+        }
+    }
+    return guest_ld_slow<T>(a);
+}
+template <typename T>
+inline void guest_st(uint64_t a, T v) {
+    const uint64_t off = a - kGuestLo;
+    if (NX_MEM_LIKELY(off < kGuestSpan && (off & 0xFFFFu) <= 0x10000u - sizeof(T))) {
+        uint8_t *p = nx_guest_page_table[off >> 16];
+        if (NX_MEM_LIKELY(p != nullptr)) {
+            std::memcpy(p + static_cast<size_t>(off & 0xFFFFu), &v, sizeof(T));
+            return;
+        }
+    }
+    guest_st_slow<T>(a, v);
 }
 }  // namespace
 
