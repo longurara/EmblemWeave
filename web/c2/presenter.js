@@ -53,6 +53,9 @@
   let passSigRt = [], passSigDp = null, passSigRT = false;
   let encBuffers = [];             // buffers used by the open encoder, destroyed once submitted work finishes
   let chain = Promise.resolve();
+  let lastBatchTiming = null;
+  let pipeProf = { shader: 0, sync: 0, async: 0, n: 0 };
+  let pipeProfiling = false;
   // Per-batch upload arena: instead of creating one GPUBuffer per uniform/storage/vertex/index binding on every draw
   // (hundreds of buffers per frame), slice all transient binding data out of one large buffer uploaded once per submit.
   // WebGPU forbids binding one buffer as writable storage and as anything else in the same usage scope, so keep two
@@ -533,7 +536,19 @@
         stats.taskBusy = (stats.taskBusy || 0) + d;
         stats.taskN = (stats.taskN || 0) + 1;
         if (d > (stats.taskMax || 0)) { stats.taskMax = d; stats.taskMaxLabel = label; }
-        if (d > 40) { stats.slowTasks = (stats.slowTasks || 0) + 1; log('C2 SLOWTASK ' + label + ' ' + Math.round(d) + 'ms @t=' + Math.round(performance.now())); }
+        if (d > 40) {
+          stats.slowTasks = (stats.slowTasks || 0) + 1;
+          let extra = '';
+          if (label === 'batch' && lastBatchTiming) {
+            const t = lastBatchTiming;
+            const top = Object.entries(t.ops).sort((a, b) => b[1] - a[1]).slice(0, 4).map(([k, v]) => k + ':' + Math.round(v)).join(',');
+            const pp = t.pipe || { shader: 0, sync: 0, async: 0, n: 0 };
+            extra = ' | parse=' + Math.round(t.parse) + ' arena=' + Math.round(t.arena) + ' prep=' + Math.round(t.prep) + '/' + t.prepN +
+                    ' (sync=' + Math.round(pp.sync) + ' mod=' + Math.round(pp.shader) + ' asyncWaitSum=' + Math.round(pp.async) + ' pn=' + pp.n + ')' +
+                    ' loop=' + Math.round(t.loop) + ' cmds=' + t.cmds + ' ops=' + top;
+          }
+          log('C2 SLOWTASK ' + label + ' ' + Math.round(d) + 'ms @t=' + Math.round(performance.now()) + extra);
+        }
       }
     }).then(() => {
       // Keep the movie command bridge responsive while batches/presents keep the task queue busy.
@@ -967,7 +982,9 @@ struct VsOut { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
     const code = ensureShaderEnables(rawCode);
     let m = null;
     try {
+      const _sm0 = performance.now();
       m = device.createShaderModule({ label: 'nvn shader ' + hash, code });
+      if (pipeProfiling) pipeProf.shader += performance.now() - _sm0;
       if (!window.__nxShaderErrSeen) window.__nxShaderErrSeen = new Set();
       if (m.getCompilationInfo) {
         m.getCompilationInfo().then((info) => {
@@ -1078,12 +1095,15 @@ struct VsOut { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
         return;
       }
       let pipe = null;
+      const cSync0 = performance.now();
       try {
         const pl = device.createPipelineLayout({ label: 'nvn compute layout ' + c.id, bindGroupLayouts: layouts, usesResourceTable: !!c.rt });
         const cdesc = { label: 'nvn compute ' + c.id + ' ' + c.cs, layout: pl, compute: { module: csMod, entryPoint: c.ce || 'main' } };
         // Async creation keeps WGSL/driver compilation off the presenter thread and lets a batch compile its new
         // pipelines concurrently instead of blocking serially on each one.
+        const cSync1 = performance.now();
         pipe = device.createComputePipelineAsync ? await device.createComputePipelineAsync(cdesc) : device.createComputePipeline(cdesc);
+        if (pipeProfiling) { pipeProf.sync += cSync1 - cSync0; pipeProf.async += performance.now() - cSync1; pipeProf.n++; }
       } catch (e) {
         stats.pipeErrors++;
         if (stats.pipeErrors <= 16)
@@ -1141,6 +1161,7 @@ struct VsOut { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
       return;
     }
     let pipelineLayout, pipe = null;
+    const gSync0 = performance.now();
     const vbs = c.vbs.map((v, slot) => ({
       arrayStride: v.stride, stepMode: v.step,
       attributes: c.attrs.filter((a) => a.slot === slot).map((a) => ({ shaderLocation: a.loc, offset: a.off, format: a.fmt })),
@@ -1174,7 +1195,9 @@ struct VsOut { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
           depthBias: d.bias, depthBiasSlopeScale: d.slope, depthBiasClamp: d.clamp,
         };
       }
+      const gSync1 = performance.now();
       pipe = device.createRenderPipelineAsync ? await device.createRenderPipelineAsync(desc) : device.createRenderPipeline(desc);
+      if (pipeProfiling) { pipeProf.sync += gSync1 - gSync0; pipeProf.async += performance.now() - gSync1; pipeProf.n++; }
     } catch (e) {
       stats.pipeErrors++;
       if (stats.pipeErrors <= 24)
@@ -2592,6 +2615,7 @@ struct VsOut { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
     try { return decodeURIComponent(escape(s)); } catch (_) { return s; }
   }
   async function processBatch(msg) {
+    const tbStart = performance.now();
     stats.batches++;
     curBatchGbufSync.clear();
     let cmds;
@@ -2600,6 +2624,7 @@ struct VsOut { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
       const batchText = decodeBatchText(msg);
       cmds = batchText ? JSON.parse(batchText) : [];
     }
+    const tbParsed = performance.now();
     let bin;
     if (msg.bin) bin = msg.bin;
     else if (msg.binLen > 0) {
@@ -2607,9 +2632,14 @@ struct VsOut { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
       bin = new Uint8Array(wm.buffer, msg.binOff, msg.binLen);
     } else bin = new Uint8Array(0);
     arenaReset(cmds, bin);
+    const tbArena = performance.now();
     // Register shader modules and kick off all new pipelines of this batch concurrently before running the ordered
     // command stream: scene loads create dozens of pipelines in one batch, which used to compile them strictly serially.
+    let prepN = 0;
     {
+      const tp0 = performance.now();
+      pipeProf = { shader: 0, sync: 0, async: 0, n: 0 };
+      pipeProfiling = true;
       let needPipe = false;
       for (const c of cmds) {
         if (c.op === 'shader') handleShader(c);
@@ -2627,9 +2657,16 @@ struct VsOut { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
             pipelines.set(c.id, null);
           }));
         }
+        prepN = jobs.length;
         if (jobs.length) await Promise.all(jobs);
       }
+      pipeProfiling = false;
+      lastBatchTiming = { parse: tbParsed - tbStart, arena: tbArena - tbParsed, prep: performance.now() - tp0, prepN,
+                          pipe: { shader: pipeProf.shader, sync: pipeProf.sync, async: pipeProf.async, n: pipeProf.n },
+                          loop: 0, cmds: cmds.length, ops: {} };
     }
+    const batchOps = lastBatchTiming.ops;
+    const tbLoop0 = performance.now();
     for (const c of cmds) {
       stats.cmds++;
       stats.opCnt[c.op] = (stats.opCnt[c.op] || 0) + 1;
@@ -2655,8 +2692,11 @@ struct VsOut { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
       } catch (e) {
         reportError('cmd ' + c.op + ' threw: ' + ((e && e.stack) || e));
       }
-      stats.opMs[c.op] = (stats.opMs[c.op] || 0) + (performance.now() - tCmd0);
+      const tCmdMs = performance.now() - tCmd0;
+      stats.opMs[c.op] = (stats.opMs[c.op] || 0) + tCmdMs;
+      batchOps[c.op] = (batchOps[c.op] || 0) + tCmdMs;
     }
+    lastBatchTiming.loop = performance.now() - tbLoop0;
   }
 
   // ---- present / blit -----------------------------------------------------------------------------------

@@ -561,7 +561,7 @@ struct TexBindCache {
     std::array<int, 4> swz{{0, 1, 2, 3}};
     const char* intFmt = nullptr;
     const char* sampleType = "float";
-    std::string layoutFrag, bindFrag, pkeyFrag;
+    std::string bindFrag;
 };
 struct SmpBindCache {
     bool valid = false;
@@ -569,7 +569,7 @@ struct SmpBindCache {
     const void* spool = nullptr;
     uint64_t spUid = 0, spVer = 0;
     bool cmp = false, nf = false;
-    std::string layoutFrag, bindFrag;
+    std::string bindFrag;
 };
 
 // Shader pair (VS, FS) -> merged binding plan, cached across draws.
@@ -647,6 +647,19 @@ struct DrawVBA { int loc; int slot; uint32_t off; const char* fmt; };
 struct DrawRTarget { uint32_t id = 0, mip = 0, layer = 0; const std::string* fmt = nullptr; };
 struct DrawVBData { int slot; size_t off; uint32_t len; };
 struct DrawVBSrc { int nvnSlot; uint32_t stride; uint32_t off; };
+// Compact per-binding layout record: the pipeline structural hash and (only on a pipeline-cache miss) the layoutJson /
+// pkey strings are derived from these, so cache-hit draws do not serialize per-binding JSON and key text.
+struct DrawBindRec {
+    uint32_t g = 0, b = 0;
+    int32_t vis = 0;
+    uint8_t kind = 0;    // 0 uniform/support, 1 storage, 2 sampler, 3 storage texture, 4 texture
+    uint8_t flags = 0;   // 0: uniConv; 1: ro; 2: cmp|nf<<1; 3: mirror; 4: depthAsFloat|hasSwz<<1
+    int32_t swz[4] = {0, 1, 2, 3};
+    const char* s1 = nullptr;   // 3: dim; 4: sampleType
+    const char* s2 = nullptr;   // 4: dim
+    char sxFmt[24] = {};
+    char sxAcc[12] = {};
+};
 
 struct GpuState {
     std::mutex mu;
@@ -657,6 +670,7 @@ struct GpuState {
     std::vector<std::pair<const std::string*, const char*>> sc_varSampleType;
     std::vector<DrawVBData> sc_vbdata;
     std::vector<DrawVBSrc> sc_comps;
+    std::vector<DrawBindRec> sc_bind_recs;
     struct ComputeVariant { uint64_t sig = 0; uint32_t pid = 0; bool hasRT = false; };
     std::atomic<uint32_t> texGen{1};   // bumped when any texture's remote shape/format/format-class or dirty state changes
     bool blobSafeFlush = false;        // set while no command holds blob offsets (table pool sync: bulk uploads may flush)
@@ -2863,16 +2877,21 @@ void replay_graphics_draw(GpuState& g, const DrawInput& di) {
     Batch& b = g.batch;
     std::string& layoutJson = g.sc_layout; std::string& bindsJson = g.sc_binds; std::string& pkey = g.sc_pkey;
     layoutJson.clear(); bindsJson.clear(); pkey.clear();
-    if (layoutJson.capacity() < 384) layoutJson.reserve(384);
     if (bindsJson.capacity() < 512) bindsJson.reserve(512);
-    if (pkey.capacity() < 1024) pkey.reserve(1024);
-    pkey = "v4|"; pkey += vs->hash; pkey += '|'; pkey += fs->hash; pkey += '|'; pkey += topo; pkey += '|';
+    // Pipeline structural hash: fed from compact per-binding records with the same information the serialized pkey +
+    // layoutJson strings carried, so cache-hit draws never build those strings. They are rebuilt only on a miss.
+    std::vector<DrawBindRec>& bindRecs = g.sc_bind_recs;
+    bindRecs.clear();
+    if (bindRecs.capacity() < 16) bindRecs.reserve(16);
+    PipeHasher h;
+    h.u32(0x7634u);
+    h.str(vs->hash.c_str());
+    h.str(fs->hash.c_str());
+    h.str(topo);
+    if (indexed && std::strcmp(topo, "triangle-strip") == 0) h.str(indexFmt.c_str());
     std::vector<std::pair<const std::string*, const char*>>& varSampleType = g.sc_varSampleType;
     varSampleType.clear();   // WGSL texture var base -> sample type name (for paired samplers)
     if (varSampleType.capacity() < 16) varSampleType.reserve(16);
-    if (indexed && std::strcmp(topo, "triangle-strip") == 0) { pkey += 's'; pkey += indexFmt; }
-    auto addLayout = [&](const std::string& s) { if (!layoutJson.empty()) layoutJson += ','; layoutJson += s; };
-    auto addBind = [&](const std::string& s) { if (!bindsJson.empty()) bindsJson += ','; bindsJson += s; };
 
     for (const LBind& lb : bp.binds) {
         const WgslVar& v = *lb.var;
@@ -2927,10 +2946,12 @@ void replay_graphics_draw(GpuState& g, const DrawInput& di) {
                 for (const BindUniConv& u : uniConvs) if (u.g == lb.g && u.b == lb.b) return true;
                 return false;
             }();
-            if (!layoutJson.empty()) layoutJson += ',';
-            layoutJson += '{';
-            { JObj o(layoutJson); o.num("g", lb.g).num("b", lb.b).str("k", uniConv ? "s" : "u"); if (uniConv) o.boolean("ro", true); o.num("vis", lb.vis); }
-            layoutJson += '}';
+            {
+                DrawBindRec rec;
+                rec.kind = 0; rec.g = lb.g; rec.b = lb.b; rec.vis = lb.vis; rec.flags = uniConv ? 1 : 0;
+                bindRecs.push_back(rec);
+                h.u32(rec.kind); h.u32(rec.g); h.u32(rec.b); h.i32(rec.vis); h.u32(rec.flags);
+            }
             if (!bindsJson.empty()) bindsJson += ',';
             bindsJson += '{';
             {
@@ -2943,7 +2964,6 @@ void replay_graphics_draw(GpuState& g, const DrawInput& di) {
                 if (uniConv && !zero) o.boolean("sread", true);
             }
             bindsJson += '}';
-            pkey += uniConv ? "|us" : "|u";
             continue;
         }
         if (v.kind == 2) {
@@ -2981,10 +3001,12 @@ void replay_graphics_draw(GpuState& g, const DrawInput& di) {
                              static_cast<unsigned long long>(g.ssbo[lb.stageId][idx].size));
                 resolveBuf(g.ssbo[lb.stageId][idx].addr, g.ssbo[lb.stageId][idx].size);
             } else zero = true;
-            if (!layoutJson.empty()) layoutJson += ',';
-            layoutJson += '{';
-            { JObj o(layoutJson); o.num("g", lb.g).num("b", lb.b).str("k", "s").boolean("ro", ro).num("vis", lb.vis); }
-            layoutJson += '}';
+            {
+                DrawBindRec rec;
+                rec.kind = 1; rec.g = lb.g; rec.b = lb.b; rec.vis = lb.vis; rec.flags = ro ? 1 : 0;
+                bindRecs.push_back(rec);
+                h.u32(rec.kind); h.u32(rec.g); h.u32(rec.b); h.i32(rec.vis); h.u32(rec.flags);
+            }
             if (!bindsJson.empty()) bindsJson += ',';
             bindsJson += '{';
             {
@@ -2998,7 +3020,6 @@ void replay_graphics_draw(GpuState& g, const DrawInput& di) {
                 }
             }
             bindsJson += '}';
-            pkey += ro ? "|sr" : "|sw";
             continue;
         }
         const bool is_sampler = (v.kind == 3 || v.kind == 4);
@@ -3020,17 +3041,19 @@ void replay_graphics_draw(GpuState& g, const DrawInput& di) {
                 const SmpBindCache& c = lb.smc;
                 if (c.valid && c.handle == shandle && c.spool == spoolPtr && c.spUid == spUid && c.spVer == spVer &&
                     c.cmp == cmp && c.nf == nonFiltering) {
-                    if (!layoutJson.empty()) layoutJson += ',';
-                    layoutJson += c.layoutFrag;
+                    DrawBindRec rec;
+                    rec.kind = 2; rec.g = lb.g; rec.b = lb.b; rec.vis = lb.vis;
+                    rec.flags = static_cast<uint8_t>((cmp ? 1 : 0) | (nonFiltering ? 2 : 0));
+                    bindRecs.push_back(rec);
+                    h.u32(rec.kind); h.u32(rec.g); h.u32(rec.b); h.i32(rec.vis); h.u32(rec.flags);
                     if (!bindsJson.empty()) bindsJson += ',';
                     bindsJson += c.bindFrag;
-                    pkey += cmp ? "|mc" : "|m";
                     continue;
                 }
                 sCache = true;
             }
-            const size_t lj0 = layoutJson.size(), bj0 = bindsJson.size();
-            const bool ljHad = !layoutJson.empty(), bjHad = !bindsJson.empty();
+            const size_t bj0 = bindsJson.size();
+            const bool bjHad = !bindsJson.empty();
             TexHandleRes res;
             if (rb) resolve_tex_handle(g, lb.stageId, *rb, res);
             SamplerInfo smp{};
@@ -3067,10 +3090,13 @@ void replay_graphics_draw(GpuState& g, const DrawInput& di) {
                 smp.min_filter = NVN_MIN_FILTER_NEAREST;
                 smp.max_anisotropy = 1;
             }
-            if (!layoutJson.empty()) layoutJson += ',';
-            layoutJson += '{';
-            { JObj o(layoutJson); o.num("g", lb.g).num("b", lb.b).str("k", "sm").boolean("cmp", cmp).boolean("nf", nonFiltering).num("vis", lb.vis); }
-            layoutJson += '}';
+            {
+                DrawBindRec rec;
+                rec.kind = 2; rec.g = lb.g; rec.b = lb.b; rec.vis = lb.vis;
+                rec.flags = static_cast<uint8_t>((cmp ? 1 : 0) | (nonFiltering ? 2 : 0));
+                bindRecs.push_back(rec);
+                h.u32(rec.kind); h.u32(rec.g); h.u32(rec.b); h.i32(rec.vis); h.u32(rec.flags);
+            }
             if (!bindsJson.empty()) bindsJson += ',';
             {
                 bindsJson += "{\"g\":"; append_u64(bindsJson, lb.g);
@@ -3079,11 +3105,9 @@ void replay_graphics_draw(GpuState& g, const DrawInput& di) {
                 bindsJson += sampler_json_cached(g, smp);
                 bindsJson += '}';
             }
-            pkey += cmp ? "|mc" : "|m";
             if (sCache) {
                 SmpBindCache& c = lb.smc;
                 c.valid = true; c.handle = shandle; c.spool = spoolPtr; c.spUid = spUid; c.spVer = spVer; c.cmp = cmp; c.nf = nonFiltering;
-                c.layoutFrag.assign(layoutJson, ljHad ? lj0 + 1 : lj0, layoutJson.size() - (ljHad ? lj0 + 1 : lj0));
                 c.bindFrag.assign(bindsJson, bjHad ? bj0 + 1 : bj0, bindsJson.size() - (bjHad ? bj0 + 1 : bj0));
             }
             continue;
@@ -3121,10 +3145,16 @@ void replay_graphics_draw(GpuState& g, const DrawInput& di) {
                 stxRewrite = true;
             }
             if (stxRewrite) stxVarRewrites.push_back({lb.stageId, v.name, useFmt});
-            if (!layoutJson.empty()) layoutJson += ',';
-            layoutJson += '{';
-            { JObj o(layoutJson); o.num("g", lb.g).num("b", lb.b).str("k", "stx").str("fmt", useFmt.c_str()).str("acc", acc.c_str()).str("dim", dim.c_str()).num("vis", lb.vis); }
-            layoutJson += '}';
+            {
+                DrawBindRec rec;
+                rec.kind = 3; rec.g = lb.g; rec.b = lb.b; rec.vis = lb.vis; rec.flags = useMirror ? 1 : 0;
+                std::snprintf(rec.sxFmt, sizeof rec.sxFmt, "%s", useFmt.c_str());
+                std::snprintf(rec.sxAcc, sizeof rec.sxAcc, "%s", acc.c_str());
+                rec.s1 = dim.c_str();
+                bindRecs.push_back(rec);
+                h.u32(rec.kind); h.u32(rec.g); h.u32(rec.b); h.i32(rec.vis); h.u32(rec.flags);
+                h.str(rec.sxFmt); h.str(rec.sxAcc); h.str(rec.s1);
+            }
             if (!bindsJson.empty()) bindsJson += ',';
             bindsJson += '{';
             {
@@ -3133,7 +3163,6 @@ void replay_graphics_draw(GpuState& g, const DrawInput& di) {
                 if (useMirror) { o.boolean("mir", true); o.boolean("wr", true); }
             }
             bindsJson += '}';
-            pkey += "|x:" + useFmt + ":" + acc + ":" + dim + (useMirror ? "M" : "D");
             continue;
         }
         if (is_tex) {
@@ -3149,20 +3178,26 @@ void replay_graphics_draw(GpuState& g, const DrawInput& di) {
                 const TexBindCache& c = lb.txc;
                 if (c.valid && c.handle == thandle && c.tpool == tpoolPtr && c.tpUid == tpUid && c.tpVer == tpVer &&
                     c.texGen == curTexGen) {
-                    if (!layoutJson.empty()) layoutJson += ',';
-                    layoutJson += c.layoutFrag;
-                    if (!bindsJson.empty()) bindsJson += ',';
-                    bindsJson += c.bindFrag;
-                    pkey += c.pkeyFrag;
+                    DrawBindRec rec;
+                    rec.kind = 4; rec.g = lb.g; rec.b = lb.b; rec.vis = lb.vis;
+                    rec.flags = static_cast<uint8_t>((c.depthAsFloat ? 1 : 0) | (c.hasSwz ? 2 : 0));
+                    for (int q = 0; q < 4; ++q) rec.swz[q] = c.swz[q];
+                    rec.s1 = c.sampleType; rec.s2 = v.dim.c_str();
+                    bindRecs.push_back(rec);
+                    h.u32(rec.kind); h.u32(rec.g); h.u32(rec.b); h.i32(rec.vis); h.u32(rec.flags);
+                    h.str(rec.s1); h.str(rec.s2);
+                    for (int q = 0; q < 4; ++q) h.i32(rec.swz[q]);
                     if (c.hasSwz) swizzleKeys[{lb.g, lb.b}] = c.swz;
                     if (c.intAsFloat) intFloatKeys[{lb.g, lb.b}] = c.intFmt;
                     varSampleType.push_back({&v.base, c.sampleType});
+                    if (!bindsJson.empty()) bindsJson += ',';
+                    bindsJson += c.bindFrag;
                     continue;
                 }
                 tCache = true;
             }
-            const size_t lj0 = layoutJson.size(), bj0 = bindsJson.size(), pk0 = pkey.size();
-            const bool ljHad = !layoutJson.empty(), bjHad = !bindsJson.empty();
+            const size_t bj0 = bindsJson.size();
+            const bool bjHad = !bindsJson.empty();
             TexHandleRes res;
             if (rb) resolve_tex_handle(g, lb.stageId, *rb, res);
             RTex* rt = nullptr;
@@ -3227,10 +3262,7 @@ void replay_graphics_draw(GpuState& g, const DrawInput& di) {
                 intAsFloat = true;
             }
             const bool hasSwz = !swz_identity(swz) && !intAsFloat;
-            if (hasSwz) {
-                swizzleKeys[{lb.g, lb.b}] = swz;
-                pkey += "|sw" + std::to_string(swz[0]) + std::to_string(swz[1]) + std::to_string(swz[2]) + std::to_string(swz[3]);
-            }
+            if (hasSwz) swizzleKeys[{lb.g, lb.b}] = swz;
             if (rt) {
                 if (depthAsFloat) {
                     once_log(g, "depthvar:" + lb.sh->hash + ":" + std::to_string(lb.b),
@@ -3270,10 +3302,17 @@ void replay_graphics_draw(GpuState& g, const DrawInput& di) {
             else if (scalar == "uint") sampleType = "uint";
             else sampleType = (rt && rt->filterable) ? "float" : (rt ? "unfilterable-float" : "float");
             varSampleType.push_back({&v.base, sampleType});
-            if (!layoutJson.empty()) layoutJson += ',';
-            layoutJson += '{';
-            { JObj o(layoutJson); o.num("g", lb.g).num("b", lb.b).str("k", "t").str("st", sampleType).str("dim", dim.c_str()).num("vis", lb.vis); }
-            layoutJson += '}';
+            {
+                DrawBindRec rec;
+                rec.kind = 4; rec.g = lb.g; rec.b = lb.b; rec.vis = lb.vis;
+                rec.flags = static_cast<uint8_t>((depthAsFloat ? 1 : 0) | (hasSwz ? 2 : 0));
+                for (int q = 0; q < 4; ++q) rec.swz[q] = swz[q];
+                rec.s1 = sampleType; rec.s2 = v.dim.c_str();
+                bindRecs.push_back(rec);
+                h.u32(rec.kind); h.u32(rec.g); h.u32(rec.b); h.i32(rec.vis); h.u32(rec.flags);
+                h.str(rec.s1); h.str(rec.s2);
+                for (int q = 0; q < 4; ++q) h.i32(rec.swz[q]);
+            }
             if (!bindsJson.empty()) bindsJson += ',';
             bindsJson += '{';
             {
@@ -3282,17 +3321,13 @@ void replay_graphics_draw(GpuState& g, const DrawInput& di) {
                 if (depthAsFloat) o.boolean("dm", true);
             }
             bindsJson += '}';
-            pkey += "|t:"; pkey += sampleType; pkey += ':'; pkey += dim;
-            if (depthAsFloat) pkey += ":dm";
             if (tCache) {
                 TexBindCache& c = lb.txc;
                 c.valid = true; c.handle = thandle; c.tpool = tpoolPtr; c.tpUid = tpUid; c.tpVer = tpVer; c.texGen = curTexGen;
                 c.id = id; c.mip = mip; c.mips = mips; c.layer = layer; c.layers = layers;
                 c.depthAsFloat = depthAsFloat; c.intAsFloat = intAsFloat; c.hasSwz = hasSwz; c.swz = swz;
                 c.intFmt = texCls == 2 ? "u32" : "i32"; c.sampleType = sampleType;
-                c.layoutFrag.assign(layoutJson, ljHad ? lj0 + 1 : lj0, layoutJson.size() - (ljHad ? lj0 + 1 : lj0));
                 c.bindFrag.assign(bindsJson, bjHad ? bj0 + 1 : bj0, bindsJson.size() - (bjHad ? bj0 + 1 : bj0));
-                c.pkeyFrag.assign(pkey, pk0, pkey.size() - pk0);
             }
             continue;
         }
@@ -3310,14 +3345,11 @@ void replay_graphics_draw(GpuState& g, const DrawInput& di) {
         const uint32_t e = o.array ? o.array : 1;
         for (uint32_t k = 0; k < e && o.location + k < 8; ++k) fsWritesLoc[o.location + k] = true;
     }
-    // Graphics pipeline cache: hash every input of the pipeline descriptor (binding/layout structure from pkey+layoutJson,
-    // shader variant specialization keys, color-target blend/write-mask state, depth/stencil state, primitive state and
-    // the vertex layout).  On a hit the per-draw pipeline JSON strings and the pipeline lookup are skipped entirely.
+    // Graphics pipeline cache: the structural hash h already covers the shader pair, topology, binding layout records and
+    // specializations; add the shader variant keys, color-target blend/write-mask state, depth/stencil state, primitive
+    // state and vertex layout. On a hit neither the pipeline JSON strings nor the pipeline string lookup are built.
     DrawPipeKey dpk;
     {
-        PipeHasher h;
-        h.str(pkey.c_str());
-        h.str(layoutJson.c_str());
         for (const auto& rw : stxVarRewrites) { h.i32(rw.stageId); h.str(rw.name.c_str()); h.str(rw.fmt.c_str()); }
         for (const auto& kv : intFloatKeys) { h.u32(kv.first.first); h.u32(kv.first.second); h.str(kv.second.c_str()); }
         for (const auto& kv : swizzleKeys) { h.u32(kv.first.first); h.u32(kv.first.second); for (int q = 0; q < 4; ++q) h.i32(kv.second[q]); }
@@ -3380,6 +3412,53 @@ void replay_graphics_draw(GpuState& g, const DrawInput& di) {
     if (pipeCacheHit) {
         pid = phit->second;
     } else {
+    // Pipeline cache miss: rebuild the layout JSON and structural pkey string from the compact binding records.
+    layoutJson.clear(); pkey.clear();
+    if (layoutJson.capacity() < 384) layoutJson.reserve(384);
+    if (pkey.capacity() < 1024) pkey.reserve(1024);
+    pkey = "v4|"; pkey += vs->hash; pkey += '|'; pkey += fs->hash; pkey += '|'; pkey += topo; pkey += '|';
+    if (indexed && std::strcmp(topo, "triangle-strip") == 0) { pkey += 's'; pkey += indexFmt; }
+    for (const DrawBindRec& rec : bindRecs) {
+        if (!layoutJson.empty()) layoutJson += ',';
+        layoutJson += '{';
+        switch (rec.kind) {
+        case 0: {
+            const bool uniConv = (rec.flags & 1) != 0;
+            { JObj o(layoutJson); o.num("g", rec.g).num("b", rec.b).str("k", uniConv ? "s" : "u"); if (uniConv) o.boolean("ro", true); o.num("vis", rec.vis); }
+            pkey += uniConv ? "|us" : "|u";
+            break;
+        }
+        case 1: {
+            const bool ro = (rec.flags & 1) != 0;
+            { JObj o(layoutJson); o.num("g", rec.g).num("b", rec.b).str("k", "s").boolean("ro", ro).num("vis", rec.vis); }
+            pkey += ro ? "|sr" : "|sw";
+            break;
+        }
+        case 2: {
+            const bool cmp = (rec.flags & 1) != 0, nf = (rec.flags & 2) != 0;
+            { JObj o(layoutJson); o.num("g", rec.g).num("b", rec.b).str("k", "sm").boolean("cmp", cmp).boolean("nf", nf).num("vis", rec.vis); }
+            pkey += cmp ? "|mc" : "|m";
+            break;
+        }
+        case 3: {
+            { JObj o(layoutJson); o.num("g", rec.g).num("b", rec.b).str("k", "stx").str("fmt", rec.sxFmt).str("acc", rec.sxAcc).str("dim", rec.s1).num("vis", rec.vis); }
+            pkey += "|x:"; pkey += rec.sxFmt; pkey += ':'; pkey += rec.sxAcc; pkey += ':'; pkey += rec.s1; pkey += (rec.flags & 1) ? "M" : "D";
+            break;
+        }
+        default: {
+            const bool dm = (rec.flags & 1) != 0, hsw = (rec.flags & 2) != 0;
+            { JObj o(layoutJson); o.num("g", rec.g).num("b", rec.b).str("k", "t").str("st", rec.s1).str("dim", rec.s2).num("vis", rec.vis); }
+            pkey += "|t:"; pkey += rec.s1; pkey += ':'; pkey += rec.s2;
+            if (dm) pkey += ":dm";
+            if (hsw) {
+                pkey += "|sw";
+                for (int q = 0; q < 4; ++q) append_u64(pkey, static_cast<uint64_t>(static_cast<uint32_t>(rec.swz[q])));
+            }
+            break;
+        }
+        }
+        layoutJson += '}';
+    }
     // pipeline color targets
     std::string targetsJson = "[";
     for (uint32_t i = 0; i < targetCount; ++i) {
