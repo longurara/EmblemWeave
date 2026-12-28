@@ -13,6 +13,7 @@
 #include <nxrt/platform.h>
 #include <nxrt/nxmodule.h>
 #include <nxrt/runtime.h>
+#include <emscripten.h>
 #include <emscripten/heap.h>
 #include <nxrt/diag.h>
 
@@ -36,10 +37,25 @@ extern const uint32_t nxmod_main_abi, nxmod_sdk_abi, nxmod_subsdk0_abi, nxmod_su
 namespace {
 std::atomic<uint32_t> g_log_lines{0};
 
+#if defined(__EMSCRIPTEN__)
+// stdout writes from a pthread worker go through Emscripten's synchronous proxy to the page main thread, so a log line
+// printed while the page is busy encoding a batch stalls the game thread.  Runtime logs are posted asynchronously on a
+// BroadcastChannel instead; the page appends them to its output element.
+EM_JS(void, nx_web_log_async, (const char* s), {
+    try {
+        if (!self.__nxLogBc) self.__nxLogBc = new BroadcastChannel('nxrt-nvn-log');
+        self.__nxLogBc.postMessage(UTF8ToString(Number(s)));
+    } catch (e) {}
+});
+#endif
 void log_to_output(nxrt::LogLevel, const char* line, void*) {
     if (g_log_lines.fetch_add(1, std::memory_order_relaxed) >= 80000) return;
+#if defined(__EMSCRIPTEN__)
+    nx_web_log_async(line);
+#else
     std::printf("[log] %s\n", line);
     std::fflush(stdout);
+#endif
 }
 
 // Movie player setup sites (recomp/games/fefw/main.sites inline 0x7101906550 / 0x7101906634; the same two changes as

@@ -43,16 +43,29 @@ var Module = {
   // Buffer wasm log lines: appending every line to a <pre> and console.log per line made the page
   // main thread O(n^2) during shader-cache loading and starved CDP/WebGPU presentation.
   var pending = [];
+  var MAX_LOG = 500000;   // keep the <pre> bounded: a multi-megabyte text node makes every layout/reflow slow
   function flush() {
     if (!pending.length) return;
     var o = document.getElementById('output');
-    if (o) o.textContent += pending.join('');
+    if (o) {
+      var s = o.textContent + pending.join('');
+      if (s.length > MAX_LOG) {
+        var cut = s.lastIndexOf('\n', s.length - 250000);
+        s = '[log trimmed]\n' + s.slice(cut > 0 ? cut + 1 : s.length - 250000);
+      }
+      o.textContent = s;
+    }
     pending.length = 0;
   }
   window.__nxLog = function (line) {
     pending.push(line);
+    if (line.indexOf('NXRT PROCESS EXIT') >= 0) window.__nxExited = true;
     if (pending.length >= 512) flush();
   };
+  try {
+    var lbc = new BroadcastChannel('nxrt-nvn-log');
+    lbc.onmessage = function (ev) { var d = ev.data; if (typeof d === 'string') window.__nxLog('[log] ' + d + '\n'); };
+  } catch (_) {}
   setInterval(flush, 100);
   window.__nxFlushLog = flush;
 })();
@@ -93,9 +106,7 @@ window.addEventListener('unhandledrejection', function (e) {
   }
   setInterval(function () {
     if (sampled) return;
-    var o = document.getElementById('output');
-    var txt = o ? o.textContent : '';
-    if (txt.indexOf('NXRT PROCESS EXIT') >= 0) {
+    if (window.__nxExited) {
       sampled = true;
       setTimeout(sampleCanvas, 400);
     }

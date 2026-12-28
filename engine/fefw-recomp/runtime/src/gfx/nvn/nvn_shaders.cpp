@@ -1110,7 +1110,13 @@ std::string pack_path(std::string dir, const char* suffix) {
 }
 
 bool pack_enabled() {
+#if defined(__EMSCRIPTEN__)
+    // The web runtime has no persistent filesystem: a written pack cannot be reused on the next launch, while compressing
+    // every shader in a background thread burns CPU for minutes (and stages the pack in the wasm heap).
+    return false;
+#else
     return nxrt::config_get_bool("nvn", "shader_pack", true);
+#endif
 }
 
 uint64_t fnv1a64(std::string_view s) {

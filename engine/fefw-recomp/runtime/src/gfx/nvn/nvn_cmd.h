@@ -18,12 +18,24 @@
 #include "nvn_core.h"
 
 #include <atomic>
+#include <chrono>
 #include <thread>
 #if defined(_M_X64) || defined(__x86_64__)
 #include <immintrin.h>
 #endif
 
+#ifndef NX_WEB_PROF
+#define NX_WEB_PROF 0
+#endif
+
 namespace nxrt::nvn::be {
+
+// Per-thread time spent appending records to command lists (diagnostics).
+inline thread_local double t_append_ms = 0;
+inline thread_local unsigned long long t_append_calls = 0;
+inline double cmd_clock_ms() {
+    return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count();
+}
 
 enum class Op : uint16_t {
     Nop = 0,
@@ -226,6 +238,9 @@ public:
 
 private:
     void append(Op op, const void* payload, uint32_t payload_size, const void* blob, uint32_t blob_size) {
+#if NX_WEB_PROF
+        const double app_t0 = cmd_clock_ms();
+#endif
         if (meter) cmdmem_charge(meter, op, blob_size);
         const uint32_t p = (payload_size + 7u) & ~7u, b = (blob_size + 7u) & ~7u;
         const uint32_t total = static_cast<uint32_t>(sizeof(RecHeader)) + p + b;
@@ -241,6 +256,10 @@ private:
             if (b > blob_size) std::memset(dst + sizeof h + p + blob_size, 0, b - blob_size);
         }
         ++record_count;
+#if NX_WEB_PROF
+        t_append_ms += cmd_clock_ms() - app_t0;
+        ++t_append_calls;
+#endif
     }
 };
 

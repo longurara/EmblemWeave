@@ -19,6 +19,7 @@
 #include <cstring>
 #include <cstdio>
 #include <exception>
+#include <chrono>
 #include <tuple>
 #include <type_traits>
 #include <utility>
@@ -29,7 +30,18 @@
 #include "nvn_web_mem.h"
 #include <nvn/nvn.h>
 
+#ifndef NX_WEB_PROF
+#define NX_WEB_PROF 0   // 1: per-call front-end timing diagnostics (compile_nvn_web.py --prof)
+#endif
+
 namespace nxrt::nvn::abi {
+
+// Per-thread wall time spent inside NVN entry thunks (diagnostics: front-end recording vs guest code).
+extern thread_local double t_thunk_ms;
+extern thread_local unsigned long long t_thunk_calls;
+inline double thunk_clock_ms() {
+    return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count();
+}
 
 // ---- argument classes ---------------------------------------------------------------------------------------------------
 template <class T>
@@ -146,6 +158,9 @@ struct Thunk<Fn> {
     static constexpr char kRet = class_of<R>();
     static constexpr char kArgs[sizeof...(A) + 1] = {class_of<A>()..., '\0'};
     static void call(::Ctx* c) {
+#if NX_WEB_PROF
+        const double abi_t0 = thunk_clock_ms();
+#endif
         try {
             ArgReader rd{c};
             if constexpr (std::is_void_v<R>) {
@@ -164,6 +179,10 @@ struct Thunk<Fn> {
             throw;
         }
         if (t_cmdmem_pending) cmdmem_run_pending(c);
+#if NX_WEB_PROF
+        t_thunk_ms += thunk_clock_ms() - abi_t0;
+        ++t_thunk_calls;
+#endif
     }
 };
 

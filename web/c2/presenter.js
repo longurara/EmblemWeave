@@ -8,6 +8,9 @@
 (function () {
   'use strict';
   const CHANNEL = 'nxrt-nvn-webgpu';
+  // Batch binary payloads are either a transferred ArrayBuffer or a zero-copy view into the shared wasm memory ring.
+  const binU8 = (bin, off, len) => (bin instanceof Uint8Array) ? bin.subarray(off, off + len) : new Uint8Array(bin, off, len);
+  const binDV = (bin, off, len) => (bin instanceof Uint8Array) ? new DataView(bin.buffer, bin.byteOffset + off, len) : new DataView(bin, off, len);
   const canvas = document.getElementById('canvas');
   const out = document.getElementById('output');
   const stats = window.__nxPresenter = {
@@ -16,6 +19,8 @@
     errors: 0, lastError: '', lastDrawError: '',
     byTarget: {}, byPipe: {}, byPipeTarget: {}, pipeDeps: {}, traceBuf: null, tableTex: 0, tableSmp: 0, tableErr: 0, tableRecycles: 0, mirrors: 0,
     pbMs: 0, subMs: 0, gpuMs: 0, batchMs: 0, maxPbMs: 0, maxGpuMs: 0, bufNew: 0, bgNew: 0,
+    gpuActMs: 0, gpuActN: 0, opMs: {}, opCnt: {}, dT: { binds: 0, vbi: 0, pass: 0, set: 0, post: 0 },
+    qBatchMs: 0, qPresMs: 0, presMs: 0, getTexMs: 0, presSubMs: 0,
   };
   function log(s) {
     if (window.__nxLog) window.__nxLog(s + '\n');
@@ -43,6 +48,9 @@
   const mirrorBlitPipes = new Map();
   let texGen = 0;
   let enc = null, pass = null, passKey = '', passViewKeys = new Set();
+  // Last pipeline/bind-group/viewport state in the open render pass (skip redundant state-setting calls on repeated draws).
+  let passPipe = null, passBgs = [], passDyns = [], passVp = [-1, -1, -1, -1, 2, -1], passSc = [-1, -1, -1, -1];
+  let passSigRt = [], passSigDp = null, passSigRT = false;
   let encBuffers = [];             // buffers used by the open encoder, destroyed once submitted work finishes
   let chain = Promise.resolve();
   // Per-batch upload arena: instead of creating one GPUBuffer per uniform/storage/vertex/index binding on every draw
@@ -50,6 +58,9 @@
   // WebGPU forbids binding one buffer as writable storage and as anything else in the same usage scope, so keep two
   // per-batch arenas: one for uniforms/vertex/index/read-only storage, one exclusively for writable storage bindings.
   let arenaEnabled = true;
+  let resSupport = null, resDriver = null, resZeroU = null, resZeroS = null;
+  const EMPTY_DYNS = [];
+  const _drawRes = [], _drawKind = [];
   try { arenaEnabled = !new URLSearchParams(location.search).has('noarena'); } catch (_) {}
   function makeArenaSlot(slot) {
     return [
@@ -511,9 +522,10 @@
     } catch (e) { reportError('movie worker create: ' + ((e && e.stack) || e)); }
   }
 
-  function enqueue(label, fn) {
+  function enqueue(label, fn, tRecv) {
     chain = chain.then(async () => {
       const s0 = performance.now();
+      if (tRecv) { const q = s0 - tRecv; if (label === 'batch') stats.qBatchMs += q; else if (label === 'present') stats.qPresMs += q; }
       try { await fn(); } finally {
         const d = performance.now() - s0;
         stats.taskBusy = (stats.taskBusy || 0) + d;
@@ -634,12 +646,21 @@ struct VsOut { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
   function vkey(id, mip, mips, layer, layers, dim, fmt) {
     return id + '|' + mip + '|' + mips + '|' + layer + '|' + layers + '|' + dim + '|' + (fmt || '');
   }
+  const DIM_CODE = { '2d': 0, '2d-array': 1, 'cube': 2, 'cube-array': 3, '3d': 4, '1d': 5, '1d-array': 6 };
   function getView(id, mip, mips, layer, layers, dim, fmt) {
-    const key = vkey(id, mip, mips, layer, layers, dim, fmt);
-    let v = views.get(key);
-    if (v) return v;
     const rec = textures.get(id);
     if (!rec) return null;
+    let ck = 0;
+    if (!fmt) {
+      // per-texture numeric key: (mip,mips,layer,layers,dim) fits a safe integer; avoids building a key string per bind
+      ck = (((((mip | 0) * 32 + (mips | 0)) * 8192 + (layer | 0)) * 8192 + (layers | 0)) * 8 + (DIM_CODE[dim] || 0)) + 1;
+      const cv = rec.vc.get(ck);
+      if (cv !== undefined) return cv;
+    }
+    const key = fmt ? vkey(id, mip, mips, layer, layers, dim, fmt) : null;
+    let v = fmt ? views.get(key) : null;
+    if (v) return v;
+    const fail = () => { if (!fmt) rec.vc.set(ck, null); return null; };
     const baseMip = Math.max(0, Math.min(rec.mips - 1, mip | 0));
     const mipCount = Math.max(1, Math.min(rec.mips - baseMip, mips | 0));
     const baseLayer = Math.max(0, Math.min(rec.layers - 1, layer | 0));
@@ -647,10 +668,10 @@ struct VsOut { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
     if (dim === '2d' || dim === '3d') { layerCount = 1; }
     // Texture view dimension must be compatible with the underlying texture, otherwise device.createView returns an
     // invalid object (not a JS exception) and later bind groups fail.  The caller then uses getFallbackView().
-    if (dim === '3d') { if (rec.dim !== '3d') return null; }
-    else if (rec.dim === '3d') return null;
+    if (dim === '3d') { if (rec.dim !== '3d') return fail(); }
+    else if (rec.dim === '3d') return fail();
     if (dim === 'cube' || dim === 'cube-array') {
-      if (rec.w !== rec.h || rec.layers < 6 || baseLayer % 6 !== 0 || layerCount < 6 || (layerCount % 6) !== 0) return null;
+      if (rec.w !== rec.h || rec.layers < 6 || baseLayer % 6 !== 0 || layerCount < 6 || (layerCount % 6) !== 0) return fail();
     }
     const desc = {
       dimension: dim, baseMipLevel: baseMip, mipLevelCount: mipCount,
@@ -660,10 +681,10 @@ struct VsOut { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
     try {
       v = rec.tex.createView(desc);
     } catch (e) {
-      reportError('createView(' + key + ', dim=' + dim + ', layers=' + layerCount + '): ' + e);
-      return null;
+      reportError('createView(' + vkey(id, mip, mips, layer, layers, dim, fmt) + ', dim=' + dim + ', layers=' + layerCount + '): ' + e);
+      return fail();
     }
-    views.set(key, v);
+    if (fmt) views.set(key, v); else rec.vc.set(ck, v);
     return v;
   }
 
@@ -751,6 +772,10 @@ struct VsOut { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
       new DataView(b.buffer).setFloat32(0x610, 64.0, true);
       device.queue.writeBuffer(driverBuf, 0, b);
     }
+    resSupport = { buffer: supportBuf, offset: 0, size: 65536, dyn: 0 };
+    resDriver = { buffer: driverBuf, offset: 0, size: 65536, dyn: 0 };
+    resZeroU = { buffer: zeroUniform, offset: 0, size: 65536, dyn: 0 };
+    resZeroS = { buffer: zeroStorage, offset: 0, size: 65536, dyn: 0 };
   }
 
   // ---- encoders, passes, clears -------------------------------------------------------------------------
@@ -762,6 +787,12 @@ struct VsOut { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
       pass = null;
       passKey = '';
       passViewKeys = new Set();
+      passPipe = null;
+      passBgs = [];
+      passDyns = [];
+      passVp = [-1, -1, -1, -1, 2, -1];
+      passSc = [-1, -1, -1, -1];
+      passSigRt = []; passSigDp = null; passSigRT = false;
       if (dr && enc) encodeDepthResolve(enc, dr.id, dr.mip, dr.layer);
     }
   }
@@ -1088,6 +1119,8 @@ struct VsOut { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
     let maxGroup = 0;
     for (const e of c.layout) if (e.g > maxGroup) maxGroup = e.g;
     const dynSet = assignDynamicBindings(c.layout);
+    const layoutDyn = new Uint8Array(c.layout.length);
+    for (let k = 0; k < c.layout.length; k++) { const e = c.layout[k]; layoutDyn[k] = ((e.k === 'u' || e.k === 's') && dynSet.has(e.g + ':' + e.b)) ? 1 : 0; }
     const layouts = [];
     try {
       for (let g = 0; g <= maxGroup; g++) {
@@ -1150,8 +1183,18 @@ struct VsOut { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
       pipelines.set(c.id, null);
       return;
     }
+    const groupPlan = [];
+    {
+      const gm = new Map();
+      c.layout.forEach((e, k) => {
+        let a = gm.get(e.g);
+        if (!a) { a = { g: e.g, idx: [] }; gm.set(e.g, a); groupPlan.push(a); }
+        a.idx.push(k);
+      });
+      groupPlan.sort((a, b) => a.g - b.g);
+    }
     pipelines.set(c.id, {
-      id: c.id, pipe, layouts, layout: c.layout, dummy: c.dummy, vbs, targets, dynSet,
+      id: c.id, pipe, layouts, layout: c.layout, layoutDyn, dummy: c.dummy, vbs, targets, dynSet, groupPlan,
       vs: c.vs, fs: c.fs, rt: !!c.rt, emptyGroups: new Map(),
     });
     if (stats.pipes <= 200) log('C2 PRESENTER: built pipe ' + c.id + ' ' + c.vs.slice(0, 6) + '/' + c.fs.slice(0, 6) + ' topo=' + c.topo + ' cull=' + c.cull +
@@ -1217,7 +1260,7 @@ struct VsOut { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
       reportError('createTexture ' + c.id + ' ' + c.w + 'x' + c.h + 'x' + depthOrLayers + ' ' + c.fmt + ' mips=' + c.mips + ' dim=' + c.dim + ' full=' + !!c.full + ': ' + e);
       return;
     }
-    textures.set(c.id, { tex, w: c.w, h: c.h, d: c.d || 1, layers: c.layers, mips: c.mips, fmt: c.fmt, dim: c.dim, full: !!c.full && !BLOCK_COMPRESSED.test(c.fmt), gen: ++texGen });
+    textures.set(c.id, { tex, w: c.w, h: c.h, d: c.d || 1, layers: c.layers, mips: c.mips, fmt: c.fmt, dim: c.dim, full: !!c.full && !BLOCK_COMPRESSED.test(c.fmt), gen: ++texGen, vc: new Map() });
   }
 
   // A GPUResourceTable slot becomes reusable only after the commands that referenced its previous content have
@@ -1227,8 +1270,12 @@ struct VsOut { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
   async function tableSet(slot, resource, key, kind) {
     if (!resourceTable) return false;
     if (tableSlotKeys.get(slot) === key) return true;
+    // Replacing a slot that was already populated in an earlier batch: Dawn keeps a resource-table slot busy until the
+    // recorded work that referenced it completes, so flush, remove and wait before updating (avoids failed updates and
+    // validation errors from the first attempt).
+    const hadPrev = tableSlotKeys.has(slot);
     for (let attempt = 0; attempt < 5; attempt++) {
-      if (attempt > 0) {
+      if (attempt > 0 || hadPrev) {
         submitEnc();
         try { resourceTable.remove(slot); } catch (e) { /* slot may already be vacant */ }
         try { await device.queue.onSubmittedWorkDone(); } catch (e) {
@@ -1240,9 +1287,9 @@ struct VsOut { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
         resourceTable.update(slot, resource);
         tableSlotKeys.set(slot, key);
         if (kind === 't') stats.tableTex++; else stats.tableSmp++;
-        if (attempt > 0 && stats.tableRecycles !== undefined && stats.tableRecycles < 8) {
+        if ((attempt > 0 || hadPrev) && stats.tableRecycles !== undefined && stats.tableRecycles < 8) {
           stats.tableRecycles++;
-          log('C2 PRESENTER: table slot ' + slot + ' recycled in ' + attempt + ' wait(s) key=' + key);
+          log('C2 PRESENTER: table slot ' + slot + ' recycled in ' + (attempt + (hadPrev ? 1 : 0)) + ' wait(s) key=' + key);
         }
         return true;
       } catch (e) {
@@ -1254,6 +1301,20 @@ struct VsOut { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
     return false;
   }
 
+  function tableTexQuick(c) {
+    if (!resourceTable) return true;
+    const rec = textures.get(c.id);
+    if (!rec || c.id >= 61440) return true;
+    syncStorageMirror(c.id | 0);
+    const dim = c.dim || '2d';
+    if (!rec.full) {
+      if (dim === 'cube' && rec.layers < 6) return true;
+      return tableSlotKeys.get(c.id) === ('t:' + c.id + ':' + rec.gen);
+    }
+    const mkey = c.id + '|' + rec.w + '|' + rec.h + '|' + rec.d + '|' + rec.layers + '|' + rec.mips + '|' + rec.fmt;
+    const m = mirrors.get(c.id);
+    return !!(m && m.key === mkey && tableSlotKeys.get(c.id) === ('m:' + c.id + ':' + mkey) && !c.cp);
+  }
   async function handleTableTex(c) {
     if (!resourceTable) return;
     const rec = textures.get(c.id);
@@ -1272,6 +1333,7 @@ struct VsOut { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
     // full-usage texture (render target): mirror it into a sample-only texture for the resource table
     const mkey = c.id + '|' + rec.w + '|' + rec.h + '|' + rec.d + '|' + rec.layers + '|' + rec.mips + '|' + rec.fmt;
     let m = mirrors.get(c.id);
+    let created = false;
     if (!m || m.key !== mkey) {
       const size = rec.dim === '3d' ? { width: rec.w, height: rec.h, depthOrArrayLayers: rec.d }
                                      : { width: rec.w, height: rec.h, depthOrArrayLayers: Math.max(1, rec.layers) };
@@ -1292,9 +1354,16 @@ struct VsOut { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
       m = { key: mkey, tex: texM, view: v };
       mirrors.set(c.id, m);
       stats.mirrors++;
-      const ok = await tableSet(c.id, v, 'm:' + c.id + ':' + mkey, 't');
+      created = true;
+      const ok = await tableSet(c.id, m.view, 'm:' + c.id + ':' + mkey, 't');
+      if (!ok) return;
+    } else {
+      const ok = await tableSet(c.id, m.view, 'm:' + c.id + ':' + mkey, 't');
       if (!ok) return;
     }
+    // A freshly created mirror is copied once; afterwards only render-target updates (`cp`) refresh it.  A plain pool
+    // re-registration of the same texture left the mirror's content untouched, so skip the copy loop.
+    if (!created && !c.cp) return;
     // refresh the mirror content from the full texture (queued before the draw that needs it)
     if (pass) endPass();
     ensureEnc();
@@ -1327,7 +1396,7 @@ struct VsOut { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
     if (!rec) { reportError('upload to missing texture ' + c.id); return; }
     flushPendingClears(c.id);
     if (c.off + c.len > bin.byteLength) { reportError('upload out of bounds for texture ' + c.id); return; }
-    const data = new Uint8Array(bin, c.off, c.len);
+    const data = binU8(bin, c.off, c.len).slice();
     const depthOrArrayLayers = Math.max(1, c.d * c.layers);
     const layout = { offset: 0, bytesPerRow: c.bpr, rowsPerImage: c.rpi };
     let cw = c.w, ch = c.h;
@@ -1353,7 +1422,7 @@ struct VsOut { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
     if (c.off + c.len > bin.byteLength) { reportError('writetex out of bounds tex ' + c.id); return; }
     const key = vkey(c.id, c.mip, 1, c.z, 1, '2d');
     if (pass && passViewKeys.has(key)) { endPass(); submitEnc(); }
-    const data = new Uint8Array(bin, c.off, c.len);
+    const data = binU8(bin, c.off, c.len).slice();
     try {
       device.queue.writeTexture(
         { texture: rec.tex, mipLevel: c.mip, origin: { x: c.x | 0, y: c.y | 0, z: c.z | 0 } }, data,
@@ -1557,39 +1626,44 @@ struct VsOut { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
       a.uploaded = a.used;
     }
   }
-  function uniformResource(data, len) {
+  function arenaAllocFrom(ai, bin, off, len, reserve, tail) {
+    const a = arenaCur[ai];
+    if (!arenaEnabled || !a.buf || !a.cpu) return -1;
+    const ao = arenaRound(a.used, 256);
+    if (ao + Math.max(reserve, tail || 0) > a.cap) return -1;
+    const n = Math.min(len, reserve);
+    if (n > 0) {
+      const src = (bin instanceof Uint8Array) ? bin.subarray(off, off + n) : new Uint8Array(bin, off, n);
+      a.cpu.set(src, ao);
+    }
+    if (reserve > n) a.cpu.fill(0, ao + n, ao + reserve);
+    a.used = ao + reserve;
+    return ao;
+  }
+  // Transient binding data is keyed by its offset inside the current batch blob (dedupe map is cleared per batch);
+  // the view is only materialised when the slice actually has to be copied/uploaded.
+  function uniformResource(bin, off, len) {
     const a = arenaCur[ARENA_MAIN];
-    const ck = 'u:' + (data ? data.byteOffset : -1) + ':' + len;
-    const hit = arenaDedupe.get(ck);
-    if (hit) return hit;
     if (arenaEnabled) {
-      const reserve = Math.max(16, Math.ceil(Math.min(len, 65536) / 16) * 16);
+      const l2 = Math.min(len, 65536);
+      const reserve = Math.max(16, Math.ceil(l2 / 16) * 16);
       // hasDynamicOffset bindings use a fixed 64 KiB binding range; only the actual struct bytes are allocated/uploaded,
       // the arena always keeps 64 KiB of slack after the last allocation so offset + 64 KiB stays in bounds.
-      const off = arenaAlloc(ARENA_MAIN, data, Math.min(len, 65536), reserve, 65536);
-      if (off >= 0) {
-        const res = { buffer: a.buf, offset: 0, size: 65536, dyn: off };
-        if (data) arenaDedupe.set(ck, res);
-        return res;
-      }
+      const ao = arenaAllocFrom(ARENA_MAIN, bin, off, l2, reserve, 65536);
+      if (ao >= 0) return { buffer: a.buf, offset: 0, size: 65536, dyn: ao };
     }
+    const data = binU8(bin, off, Math.min(len, 65536));
     const buf = makeBuffer(data, GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST, 65536);
     return { buffer: buf, offset: 0, size: 65536, dyn: 0 };
   }
-  function storageResource(data, len, size, ro) {
+  function storageResource(bin, off, len, size, ro) {
     const ai = ro ? ARENA_MAIN : ARENA_RW;
     const a = arenaCur[ai];
-    const ck = 's:' + ai + ':' + (data ? data.byteOffset : -1) + ':' + len + ':' + size;
-    const hit = arenaDedupe.get(ck);
-    if (hit) return hit;
     if (arenaEnabled) {
-      const off = arenaAlloc(ai, data, len, Math.max(16, size), size);
-      if (off >= 0) {
-        const res = { buffer: a.buf, offset: 0, size, dyn: off };
-        if (data) arenaDedupe.set(ck, res);
-        return res;
-      }
+      const ao = arenaAllocFrom(ai, bin, off, len, Math.max(16, size), size);
+      if (ao >= 0) return { buffer: a.buf, offset: 0, size, dyn: ao };
     }
+    const data = binU8(bin, off, len);
     const buf = makeBuffer(data, GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST, size);
     return { buffer: buf, offset: 0, size, dyn: 0 };
   }
@@ -1617,7 +1691,7 @@ struct VsOut { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
     }
     if (off !== undefined && len > 0) {
       if (off + len > bin.byteLength) { stats.drawsSkipped++; stats.lastDrawError = 'persistent storage upload oob'; return null; }
-      try { device.queue.writeBuffer(rec.buf, 0, new Uint8Array(bin, off, len)); } catch (e) { reportError('ssbo upload ' + key + ': ' + e); return null; }
+      try { device.queue.writeBuffer(rec.buf, 0, binU8(bin, off, len).slice()); } catch (e) { reportError('ssbo upload ' + key + ': ' + e); return null; }
     }
     return rec;
   }
@@ -1918,13 +1992,13 @@ struct VsOut { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
           else if (bd.drv) {
             if (bd.off !== undefined && bd.len > 0) {
               if (bd.off + bd.len > bin.byteLength) return { err: 'drv c0 oob' };
-              resource = uniformResource(new Uint8Array(bin, bd.off, bd.len), bd.len);
+              resource = uniformResource(bin, bd.off, bd.len);
             } else resource = { buffer: driverBuf, offset: 0, size: 65536 };
           } else if (bd.z || bd.off === undefined) resource = { buffer: zeroUniform, offset: 0, size: 65536 };
           else {
             const len = Math.min(bd.len, 65536);
             if (bd.off + len > bin.byteLength) return { err: 'uniform oob' };
-            resource = uniformResource(new Uint8Array(bin, bd.off, len), len);
+            resource = uniformResource(bin, bd.off, len);
           }
         } else if (le.k === 's') {
           if (bd.z || (bd.addr === undefined && bd.off === undefined)) resource = { buffer: zeroStorage, offset: 0, size: 65536 };
@@ -1937,7 +2011,7 @@ struct VsOut { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
             const len = bd.len;
             if (bd.off + len > bin.byteLength) return { err: 'storage oob' };
             const size = bd.sread ? 65536 : Math.max(16, Math.ceil(len / 4) * 4);
-            resource = storageResource(new Uint8Array(bin, bd.off, len), len, size, !!le.ro);
+            resource = storageResource(bin, bd.off, len, size, !!le.ro);
           }
         } else if (le.k === 'sm') {
           resource = getSamplerFor(bd.sm, le.nf);
@@ -2038,7 +2112,7 @@ struct VsOut { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
           if (bd.id !== undefined) s += ' ' + bd.g + ':' + bd.b + '=t' + bd.id + (bd.mir ? 'm' : '') + (bd.wr ? 'w' : '');
           else if (bd.off !== undefined && bd.len !== undefined && bd.len <= 4096 && bd.off + bd.len <= bin.byteLength) {
             try {
-              const dv = new DataView(bin, bd.off, Math.min(bd.len, 64));
+              const dv = binDV(bin, bd.off, Math.min(bd.len, 64));
               const fl = [];
               for (let q = 0; q + 4 <= dv.byteLength && fl.length < 16; q += 4) fl.push(Number(dv.getFloat32(q, true).toPrecision(4)));
               s += ' ' + bd.g + ':' + bd.b + '=[' + fl.join(',') + ']';
@@ -2164,7 +2238,7 @@ struct VsOut { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
           if (bd.off !== undefined && bd.len !== undefined) {
             const n = Math.min(bd.len, 72);
             if (bd.off + n <= bin.byteLength) {
-              const dv = new DataView(bin, bd.off, n);
+              const dv = binDV(bin, bd.off, n);
               const fl = [];
               for (let q = 0; q + 4 <= n && fl.length < 18; q += 4) fl.push(Number(dv.getFloat32(q, true).toPrecision(4)));
               s += ' ' + bd.g + ':' + bd.b + '=[' + fl.join(',') + ']';
@@ -2193,40 +2267,40 @@ struct VsOut { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
     }
 
 
-    // bind groups
-    const groupsNeeded = prec.layouts.length;
-    const bindsByGroup = new Map();
-    for (const bd of (d.binds || [])) {
-      if (!bindsByGroup.has(bd.g)) bindsByGroup.set(bd.g, []);
-      bindsByGroup.get(bd.g).push(bd);
-    }
-    const bindGroups = [];
-    const groupDyns = [];
-    for (let g = 0; g < groupsNeeded; g++) {
-      const resEntries = [];
-      const list = bindsByGroup.get(g) || [];
-      for (const bd of list) {
-        // find layout entry kind
-        const le = prec.layout.find((e) => e.g === g && e.b === bd.b);
-        if (!le) continue;
-        let resource = null, kind = 'tex';
-        if (le.k === 'u') {
-          kind = 'buf';
-          if (bd.sup) resource = { buffer: supportBuf, offset: 0, size: 65536, dyn: 0 };
+    const _T = stats.dT; let _ts = performance.now();
+    // bind groups: C++ emits one bind entry per layout entry in layout order, already grouped and sorted by (group, binding)
+    const bindGroups = new Array(prec.layouts.length);
+    const groupDyns = new Array(prec.layouts.length);
+    const bindsArr = d.binds || [];
+    const layout = prec.layout, layoutDyn = prec.layoutDyn;
+    for (const grp of prec.groupPlan) {
+      const g = grp.g;
+      const idxs = grp.idx, nb = idxs.length;
+      let key = objId(prec.layouts[g]) + '|';
+      let cacheable = bgCacheEnabled;
+      let dyns = null;
+      for (let q = 0; q < nb; q++) {
+        const k = idxs[q];
+        const le = layout[k];
+        const bd = bindsArr[k];
+        if (!bd || bd.g !== le.g || bd.b !== le.b) { stats.drawsSkipped++; stats.lastDrawError = 'bind order mismatch k=' + k; return; }
+        let resource = null, kind = 2;
+        const lk = le.k;
+        if (lk === 'u') {
+          kind = 0;
+          if (bd.sup) resource = resSupport;
           else if (bd.drv) {
-            if (bd.off !== undefined && bd.len > 0 && bd.off + bd.len <= bin.byteLength) {
-              resource = uniformResource(new Uint8Array(bin, bd.off, bd.len), bd.len);
-            } else resource = { buffer: driverBuf, offset: 0, size: 65536, dyn: 0 };
-          }
-          else if (bd.z || bd.off === undefined) resource = { buffer: zeroUniform, offset: 0, size: 65536, dyn: 0 };
+            if (bd.off !== undefined && bd.len > 0 && bd.off + bd.len <= bin.byteLength) resource = uniformResource(bin, bd.off, bd.len);
+            else resource = resDriver;
+          } else if (bd.z || bd.off === undefined) resource = resZeroU;
           else {
             const len = Math.min(bd.len, 65536);
             if (bd.off + len > bin.byteLength) { stats.drawsSkipped++; stats.lastDrawError = 'uniform oob'; return; }
-            resource = uniformResource(new Uint8Array(bin, bd.off, len), len);
+            resource = uniformResource(bin, bd.off, len);
           }
-        } else if (le.k === 's') {
-          kind = 'buf';
-          if (bd.z || (bd.addr === undefined && bd.off === undefined)) resource = { buffer: zeroStorage, offset: 0, size: 65536, dyn: 0 };
+        } else if (lk === 's') {
+          kind = 0;
+          if (bd.z || (bd.addr === undefined && bd.off === undefined)) resource = resZeroS;
           else if (bd.addr !== undefined) {
             const size = Math.max(16, Math.ceil((bd.size | 0) / 4) * 4);
             const recS = getStorageBuffer(bd.addr, size, bin, bd.off, bd.len);
@@ -2236,13 +2310,13 @@ struct VsOut { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
             const len = bd.len;
             if (bd.off + len > bin.byteLength) { stats.drawsSkipped++; stats.lastDrawError = 'storage oob'; return; }
             const size = bd.sread ? 65536 : Math.max(16, Math.ceil(len / 4) * 4);
-            resource = storageResource(new Uint8Array(bin, bd.off, len), len, size, !!le.ro);
+            resource = storageResource(bin, bd.off, len, size, !!le.ro);
           }
-        } else if (le.k === 'sm') {
-          kind = 'smp';
+        } else if (lk === 'sm') {
+          kind = 1;
           resource = getSamplerFor(bd.sm, le.nf);
           if (!resource) { stats.drawsSkipped++; return; }
-        } else if (le.k === 't') {
+        } else if (lk === 't') {
           let v = null;
           if (bd.id) {
             if (bd.dm) v = getDepthMirrorView(bd.id | 0, bd.mip, bd.mips, bd.layer, bd.layers, bd.dim, false);
@@ -2250,7 +2324,7 @@ struct VsOut { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
           }
           if (!v) v = getFallbackView(le);
           resource = v;
-        } else if (le.k === 'stx') {
+        } else if (lk === 'stx') {
           let v = null;
           if (bd.id) {
             if (bd.mir) v = getStorageMirror(bd.id | 0, le.fmt, bd.mip | 0, bd.layer | 0, bd.dim);
@@ -2260,33 +2334,20 @@ struct VsOut { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
           resource = v;
         }
         if (!resource) { stats.drawsSkipped++; return; }
-        resEntries.push({ binding: bd.b, resource, kind, dyn: kind === 'buf' && !!prec.dynSet && prec.dynSet.has(g + ':' + bd.b) });
-      }
-      // Bind group must contain exactly the layout's bindings. Missing ones (should not happen) -> fill fallback.
-      if (resEntries.length !== prec.layout.filter((e) => e.g === g).length) {
-        stats.drawsSkipped++;
-        stats.lastDrawError = 'bind count mismatch g=' + g;
-        return;
-      }
-      resEntries.sort((a, b) => a.binding - b.binding);
-      const dyns = [];
-      let key = objId(prec.layouts[g]) + '|';
-      let cacheable = bgCacheEnabled;
-      for (const e of resEntries) {
-        if (e.kind === 'buf') {
-          const r = e.resource;
-          if (e.dyn) {
-            key += e.binding + ':b' + objId(r.buffer) + ':' + r.size + ';';
-            dyns.push(r.dyn || 0);
+        _drawRes[q] = resource; _drawKind[q] = kind;
+        if (kind === 0) {
+          if (layoutDyn[k]) {
+            key += bd.b + ':b' + objId(resource.buffer) + ':' + resource.size + ';';
+            (dyns || (dyns = [])).push(resource.dyn || 0);
           } else {
-            const sb = staticBinding(r);
-            key += e.binding + ':B' + objId(sb.buffer) + ':' + sb.offset + ':' + sb.size + ';';
+            const off = (resource.offset || 0) + (resource.dyn || 0), size = resource.size;
+            key += bd.b + ':B' + objId(resource.buffer) + ':' + off + ':' + size + ';';
           }
-          if (transientBufs.has(r.buffer)) cacheable = false;
-        } else if (e.kind === 'smp') {
-          key += e.binding + ':s' + objId(e.resource) + ';';
+          if (transientBufs.has(resource.buffer)) cacheable = false;
+        } else if (kind === 1) {
+          key += bd.b + ':s' + objId(resource) + ';';
         } else {
-          key += e.binding + ':v' + objId(e.resource) + ';';
+          key += bd.b + ':v' + objId(resource) + ';';
         }
       }
       let bg = cacheable ? bgCache.get(key) : null;
@@ -2294,11 +2355,13 @@ struct VsOut { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
       else {
         let entries;
         try {
-          entries = resEntries.map((e) => {
-            if (e.kind !== 'buf') return { binding: e.binding, resource: e.resource };
-            const r = e.resource;
-            return { binding: e.binding, resource: e.dyn ? { buffer: r.buffer, offset: 0, size: r.size } : staticBinding(r) };
-          });
+          entries = new Array(nb);
+          for (let q = 0; q < nb; q++) {
+            const bd = bindsArr[idxs[q]], resource = _drawRes[q], kind = _drawKind[q];
+            if (kind !== 0) entries[q] = { binding: bd.b, resource };
+            else if (layoutDyn[idxs[q]]) entries[q] = { binding: bd.b, resource: { buffer: resource.buffer, offset: 0, size: resource.size } };
+            else entries[q] = { binding: bd.b, resource: { buffer: resource.buffer, offset: (resource.offset || 0) + (resource.dyn || 0), size: resource.size } };
+          }
           bg = device.createBindGroup({ label: 'nvn draw group ' + g, layout: prec.layouts[g], entries });
         } catch (e) {
           stats.drawsSkipped++; stats.lastDrawError = 'createBindGroup: ' + e;
@@ -2311,18 +2374,18 @@ struct VsOut { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
           bgCache.set(key, bg);
         }
       }
-      bindGroups.push(bg);
-      groupDyns.push(dyns);
+      bindGroups[g] = bg;
+      groupDyns[g] = dyns || EMPTY_DYNS;
     }
-
+    { const _n = performance.now(); _T.binds += _n - _ts; _ts = _n; }
     // vertex buffers
-    const vbBufs = new Map();
+    const vbBufs = new Array(prec.vbs.length);
     for (const vb of (d.vb || [])) {
       if (vb.off + vb.len > bin.byteLength) { stats.drawsSkipped++; stats.lastDrawError = 'vb oob'; return; }
-      const ck = 'v:' + vb.off + ':' + vb.len;
+      const ck = (vb.off * 67108864 + vb.len) * 2;
       const hit = arenaDedupe.get(ck);
-      if (hit) { vbBufs.set(vb.slot, hit); continue; }
-      const data = new Uint8Array(bin, vb.off, vb.len);
+      if (hit) { vbBufs[vb.slot] = hit; continue; }
+      const data = binU8(bin, vb.off, vb.len);
       let rec = null;
       if (arenaEnabled) {
         const off = arenaAlloc(ARENA_MAIN, data, vb.len, arenaRound(Math.max(4, vb.len), 4), 0);
@@ -2330,15 +2393,15 @@ struct VsOut { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
       }
       if (!rec) rec = { buf: makeBuffer(data, GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST, vb.len), off: 0, size: vb.len };
       arenaDedupe.set(ck, rec);
-      vbBufs.set(vb.slot, rec);
+      vbBufs[vb.slot] = rec;
     }
     let ibuf = null;
     if (d.ib) {
       if (d.ib.off + d.ib.len > bin.byteLength) { stats.drawsSkipped++; stats.lastDrawError = 'ib oob'; return; }
-      const ck = 'i:' + d.ib.off + ':' + d.ib.len;
+      const ck = (d.ib.off * 67108864 + d.ib.len) * 2 + 1;
       ibuf = arenaDedupe.get(ck) || null;
       if (!ibuf) {
-        const data = new Uint8Array(bin, d.ib.off, d.ib.len);
+        const data = binU8(bin, d.ib.off, d.ib.len);
         if (arenaEnabled) {
           const off = arenaAlloc(ARENA_MAIN, data, d.ib.len, arenaRound(Math.max(4, d.ib.len), 4), 0);
           if (off >= 0) ibuf = { buf: arenaCur[ARENA_MAIN].buf, off, size: d.ib.len };
@@ -2348,17 +2411,33 @@ struct VsOut { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
       }
     }
 
+    { const _n = performance.now(); _T.vbi += _n - _ts; _ts = _n; }
     // open/reuse render pass
     // Zero-target draws (storage-only fragment shaders) get their own render pass: one draw's storage output is often
     // sampled by the next draw, and WebGPU forbids a subresource being writable and read in the same pass scope.
     if (rt.length === 0 && !d.dp && pass) endPass();
     if (pass) {
-      const sigKeys = [];
-      for (let i = 0; i < rt.length; i++) sigKeys.push(rt[i] ? vkey(rt[i].id, rt[i].mip, 1, rt[i].layer, 1, '2d') : '-');
-      if (rt.length === 0 && !d.dp) sigKeys.push('dummy');
-      const dk = d.dp ? vkey(d.dp.id, d.dp.mip, 1, d.dp.layer, 1, '2d') : '-';
-      const sig = sigKeys.join(',') + '|' + dk + '|' + (prec.rt ? 'R' : 'N');
-      if (sig !== passKey) endPass();
+      // Numeric render-pass signature compare (same targets/depth/resource-table mode) without building key strings.
+      const zeroTarget = rt.length === 0 && !d.dp;
+      let same = passSigRT === !!prec.rt;
+      if (same) {
+        const n = zeroTarget ? 1 : rt.length;
+        if (passSigRt.length !== n) same = false;
+        else {
+          for (let i = 0; i < n; i++) {
+            const t = zeroTarget ? null : rt[i];
+            const p = passSigRt[i];
+            if (!t) { if (p) { same = false; break; } }
+            else if (!p || p[0] !== (t.id | 0) || p[1] !== (t.mip | 0) || p[2] !== (t.layer | 0)) { same = false; break; }
+          }
+        }
+      }
+      if (same) {
+        const dp0 = d.dp;
+        if (!dp0) { if (passSigDp) same = false; }
+        else if (!passSigDp || passSigDp[0] !== (dp0.id | 0) || passSigDp[1] !== (dp0.mip | 0) || passSigDp[2] !== (dp0.layer | 0)) same = false;
+      }
+      if (!same) endPass();
     }
     if (!pass) {
       ensureEnc();
@@ -2418,23 +2497,41 @@ struct VsOut { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
         return;
       }
       passKey = keys.join(',') + '|' + (depthKey || '-') + '|' + (prec.rt ? 'R' : 'N');
+      passSigRT = !!prec.rt;
+      passSigRt = (rt.length === 0 && !d.dp) ? [null] : rt.map((t) => (t ? [t.id | 0, t.mip | 0, t.layer | 0] : null));
+      passSigDp = d.dp ? [d.dp.id | 0, d.dp.mip | 0, d.dp.layer | 0] : null;
       passViewKeys = new Set(keys);
       if (depthKey) passViewKeys.add(depthKey);
       passDepth = d.dp ? { id: d.dp.id | 0, mip: d.dp.mip | 0, layer: d.dp.layer | 0 } : null;
     }
+    { const _n = performance.now(); _T.pass += _n - _ts; _ts = _n; }
     const vp = d.vp, sc = d.sc;
     try {
-      pass.setViewport(vp[0], vp[1], vp[2], vp[3], vp[4], vp[5]);
-      pass.setScissorRect(sc[0], sc[1], sc[2], sc[3]);
-      pass.setPipeline(prec.pipe);
+      if (passVp[0] !== vp[0] || passVp[1] !== vp[1] || passVp[2] !== vp[2] || passVp[3] !== vp[3] || passVp[4] !== vp[4] || passVp[5] !== vp[5]) {
+        pass.setViewport(vp[0], vp[1], vp[2], vp[3], vp[4], vp[5]);
+        passVp = vp;
+      }
+      if (passSc[0] !== sc[0] || passSc[1] !== sc[1] || passSc[2] !== sc[2] || passSc[3] !== sc[3]) {
+        pass.setScissorRect(sc[0], sc[1], sc[2], sc[3]);
+        passSc = sc;
+      }
+      if (passPipe !== prec.pipe) { pass.setPipeline(prec.pipe); passPipe = prec.pipe; }
       for (let g = 0; g < bindGroups.length; g++) {
-        const dyns = groupDyns[g];
-        if (dyns && dyns.length) pass.setBindGroup(g, bindGroups[g], dyns);
-        else pass.setBindGroup(g, bindGroups[g]);
+        const bg = bindGroups[g], dyns = groupDyns[g];
+        const prevDyns = passDyns[g];
+        let same = passBgs[g] === bg && (dyns ? dyns.length : 0) === (prevDyns ? prevDyns.length : 0);
+        if (same && dyns) {
+          for (let q = 0; q < dyns.length; q++) if (dyns[q] !== prevDyns[q]) { same = false; break; }
+        }
+        if (same) continue;
+        if (dyns && dyns.length) pass.setBindGroup(g, bg, dyns);
+        else pass.setBindGroup(g, bg);
+        passBgs[g] = bg;
+        passDyns[g] = dyns ? dyns.slice() : null;
       }
       for (let slot = 0; slot < prec.vbs.length; slot++) {
         if (slot === prec.dummy) { pass.setVertexBuffer(slot, dummyVBuf); continue; }
-        const vb = vbBufs.get(slot);
+        const vb = vbBufs[slot];
         if (!vb) { stats.drawsSkipped++; stats.lastDrawError = 'missing vb slot ' + slot; if (stats.drawsSkipped <= 6) reportError('draw pipe ' + d.pipe + ': missing vertex buffer slot ' + slot + ' (vbs=' + JSON.stringify(prec.vbs.map(v => v.stride)) + ')'); return; }
         pass.setVertexBuffer(slot, vb.buf, vb.off || 0, vb.size);
       }
@@ -2444,6 +2541,7 @@ struct VsOut { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
       } else {
         pass.draw(d.dr.count, d.dr.inst, d.dr.first, d.dr.firstInst);
       }
+      { const _n = performance.now(); _T.set += _n - _ts; _ts = _n; }
       stats.drawsDrawn = (stats.drawsDrawn || 0) + 1;
       for (const bd of (d.binds || [])) if (bd && bd.mir && bd.wr && bd.id !== undefined) {
         const m = storageMirrors.get(bd.id | 0); if (m) { m.dirty = true; m.dirtyMips.add(bd.mip | 0); }
@@ -2470,16 +2568,24 @@ struct VsOut { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
       stats.lastDrawError = 'draw: ' + e;
       if (stats.drawsSkipped <= 6) reportError('draw pipe ' + d.pipe + ' threw: ' + e);
     }
+    { const _n = performance.now(); _T.post += _n - (_ts || _n); }
   }
 
   async function processBatch(msg) {
     stats.batches++;
     curBatchGbufSync.clear();
     const cmds = msg.cmds || (msg.text ? JSON.parse(msg.text) : []);
-    const bin = msg.bin || new ArrayBuffer(0);
+    let bin;
+    if (msg.bin) bin = msg.bin;
+    else if (msg.binLen > 0) {
+      const wm = window.__nxWasmMemory;
+      bin = new Uint8Array(wm.buffer, msg.binOff, msg.binLen);
+    } else bin = new Uint8Array(0);
     arenaReset(cmds, bin);
     for (const c of cmds) {
       stats.cmds++;
+      stats.opCnt[c.op] = (stats.opCnt[c.op] || 0) + 1;
+      const tCmd0 = performance.now();
       try {
         switch (c.op) {
           case 'shader': handleShader(c); break;
@@ -2491,7 +2597,7 @@ struct VsOut { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
           case 'copytexrs': handleCopyTexRs(c); break;
           case 'dlss': handleDlss(c); break;
           case 'writetex': handleWriteTex(c, bin); break;
-          case 'tableTex': await handleTableTex(c); break;
+          case 'tableTex': if (!tableTexQuick(c)) await handleTableTex(c); break;
           case 'tableSmp': await handleTableSmp(c); break;
           case 'pipe': stats.pipeCmds = (stats.pipeCmds || 0) + 1; if (!stats.pipeCmdIds) stats.pipeCmdIds = []; if (stats.pipeCmdIds.length < 60) stats.pipeCmdIds.push(c.id + (c.kind === 'compute' ? 'c' : 'g')); await buildPipeline(c); break;
           case 'draw': handleDraw(c, bin); break;
@@ -2501,6 +2607,7 @@ struct VsOut { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
       } catch (e) {
         reportError('cmd ' + c.op + ' threw: ' + ((e && e.stack) || e));
       }
+      stats.opMs[c.op] = (stats.opMs[c.op] || 0) + (performance.now() - tCmd0);
     }
   }
 
@@ -2519,6 +2626,7 @@ struct VsOut { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
   }
 
   async function present(msg) {
+    const tPres0 = performance.now();
     stats.presents++;
     if (msg.syncAddr) syncBlockAddr = msg.syncAddr >>> 0;
     applyForceTexels();
@@ -2539,7 +2647,9 @@ struct VsOut { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
     flushPendingClears();
     let texView = null;
     if (msg.id) texView = getPresentView(msg.id);
+    const tG0 = performance.now();
     const view = ctx.getCurrentTexture().createView();
+    stats.getTexMs += performance.now() - tG0;
     const e = device.createCommandEncoder();
     const p = e.beginRenderPass({
       colorAttachments: [{ view, loadOp: 'clear', storeOp: 'store', clearValue: { r: 0, g: 0, b: 0, a: 1 } }],
@@ -2564,7 +2674,7 @@ struct VsOut { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
       if (stats.presentsDrawn === 1) log('C2 PRESENTER: first game texture blitted to canvas (texture ' + msg.id + ', presents=' + stats.presents + ', drawsDrawn=' + (stats.drawsDrawn || 0) + ', uploads=' + stats.uploads + ')');
     }
     p.end();
-    device.queue.submit([e.finish()]);
+    { const tS0 = performance.now(); device.queue.submit([e.finish()]); stats.presSubMs += performance.now() - tS0; }
     if (stats.presents === 1 || stats.presents === 2) {
       if (texView) log('C2 PRESENTER: first frame presented (texture ' + msg.id + ', ' + msg.w + 'x' + msg.h + ')');
       else log('C2 PRESENTER: first frame presented (no game texture; black)');
@@ -2581,15 +2691,35 @@ struct VsOut { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
         const dp = Math.max(1, stats.presents - sn.p);
         const dt = (performance.now() - sn.t) / 1000;
         const pf = (v) => (v / dp).toFixed(1);
+        const snT = sn.dT || { binds: 0, vbi: 0, pass: 0, set: 0, post: 0 };
+        const dTstr = ' dT[b:' + ((stats.dT.binds - snT.binds) / dp).toFixed(1) + ',v:' + ((stats.dT.vbi - snT.vbi) / dp).toFixed(1) +
+          ',p:' + ((stats.dT.pass - snT.pass) / dp).toFixed(1) + ',s:' + ((stats.dT.set - snT.set) / dp).toFixed(1) +
+          ',e:' + ((stats.dT.post - snT.post) / dp).toFixed(1) + ']';
+        let opTop = '';
+        if (stats.opMs) {
+          const dOps = [];
+          for (const k in stats.opMs) {
+            const v = (stats.opMs[k] - ((sn.opMs && sn.opMs[k]) || 0)) / dp;
+            if (v >= 0.15) dOps.push([k, v, ((stats.opCnt[k] || 0) - ((sn.opCnt && sn.opCnt[k]) || 0)) / dp]);
+          }
+          dOps.sort((a, b) => b[1] - a[1]);
+          opTop = ' opTop=' + dOps.slice(0, 7).map(e => e[0] + ':' + e[1].toFixed(1) + '/' + e[2].toFixed(0)).join(',');
+        }
+        const snQ = (k) => ((stats[k] || 0) - (sn[k] || 0)) / dp;
         winStr = ' win=' + (dp / dt).toFixed(1) + 'fps b/f' + pf(stats.batches - sn.batches) +
+          ' q[b' + snQ('qBatchMs').toFixed(1) + ',p' + snQ('qPresMs').toFixed(1) + '] prT' + snQ('presMs').toFixed(1) + ' gt' + snQ('getTexMs').toFixed(1) + ' ps' + snQ('presSubMs').toFixed(1) +
           ' js/f' + pf(stats.pbMs - sn.pbMs) + ' sub/f' + pf(stats.subMs - sn.subMs) + ' gpu/f' + pf(stats.gpuMs - sn.gpuMs) +
+          ' gpuA/f' + (((stats.gpuActMs || 0) - (sn.gpuActMs || 0)) / dp).toFixed(1) +
           ' cmds/f' + pf(stats.cmds - sn.cmds) + ' buf/f' + pf(stats.bufNew - sn.bufNew) + ' bg/f' + pf(stats.bgNew - sn.bgNew) +
           ' hit/f' + pf((stats.bgHit || 0) - (sn.bgHit || 0)) + ' clr' + ((stats.bgClear || 0) - (sn.bgClear || 0)) +
-          ' upKB/f' + (((stats.arenaUpBytes || 0) - (sn.arenaUpBytes || 0)) / dp / 1024).toFixed(0);
+          ' upKB/f' + (((stats.arenaUpBytes || 0) - (sn.arenaUpBytes || 0)) / dp / 1024).toFixed(0) + dTstr + opTop;
       }
       stats.logSnap = { p: stats.presents, t: performance.now(), batches: stats.batches, pbMs: stats.pbMs, subMs: stats.subMs, gpuMs: stats.gpuMs,
                         cmds: stats.cmds, bufNew: stats.bufNew, bgNew: stats.bgNew, arenaUpBytes: stats.arenaUpBytes || 0,
-                        bgHit: stats.bgHit || 0, bgClear: stats.bgClear || 0 };
+                        bgHit: stats.bgHit || 0, bgClear: stats.bgClear || 0, gpuActMs: stats.gpuActMs || 0,
+                        opMs: Object.assign({}, stats.opMs), opCnt: Object.assign({}, stats.opCnt),
+                        dT: Object.assign({}, stats.dT), qBatchMs: stats.qBatchMs, qPresMs: stats.qPresMs, presMs: stats.presMs,
+                        getTexMs: stats.getTexMs, presSubMs: stats.presSubMs };
       log('C2 PRESENTER: present #' + stats.presents + ' t=' + Math.round(performance.now()) + ' tex=' + msg.id + ' draws=' + (stats.drawsDrawn | 0) + '/' + stats.draws +
           ' miss=' + JSON.stringify(missTop) + ' cdmis=' + (stats.computeDrawMismatch || 0) + ' pdup=' + (stats.pipeDup || 0) + ' pcmd=' + (stats.pipeCmds || 0) + '=' + (stats.pipeCmdIds || []).join(',') + ' have=' + Array.from(pipelines.keys()).filter(k => pipelines.get(k)).length + ' null=' + Array.from(pipelines.keys()).filter(k => !pipelines.get(k)).join(',') +
           ' disp=' + (stats.dispatchDrawn | 0) + '/' + (stats.dispatchDrawn || 0) + '/' + (stats.dispSkipped || 0) +
@@ -2600,6 +2730,7 @@ struct VsOut { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
                       ' buf' + stats.bufNew + ' bg' + stats.bgNew) : '-') + winStr +
           ' targets=' + JSON.stringify(stats.byTarget) + ' top=' + topPipes + ' lastErr=' + stats.lastDrawError.slice(0, 100));
     }
+    stats.presMs += performance.now() - tPres0;
     window.__nxPresenter.presents = stats.presents;
   }
 
@@ -2608,6 +2739,10 @@ struct VsOut { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
     if (!navigator.gpu) { log('C2 PRESENTER: navigator.gpu unavailable'); return; }
     const adapter = await navigator.gpu.requestAdapter({ powerPreference: 'high-performance' });
     if (!adapter) { log('C2 PRESENTER: no WebGPU adapter'); return; }
+    try {
+      const ai = adapter.info || {};
+      log('C2 PRESENTER: adapter ' + (ai.vendor || '?') + ' / ' + (ai.architecture || '?') + (ai.description ? (' / ' + ai.description) : '') + (adapter.isFallbackAdapter ? ' (fallback)' : ''));
+    } catch (_) {}
     log('C2 PRESENTER: adapter features: ' + Array.from(adapter.features).sort().join(','));
     const wantFeatures = ['texture-compression-bc', 'texture-compression-bc-sliced-3d', 'float32-filterable', 'depth32float-stencil8', 'rg11b10ufloat-renderable', 'bgra8unorm-storage', 'chromium-experimental-sampling-resource-table', 'subgroups', 'primitive-index'];
     const requiredFeatures = wantFeatures.filter((f) => adapter.features.has(f));
@@ -3047,18 +3182,20 @@ struct VsOut { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
               : Promise.resolve();
             arenaDone[slot] = done;
             scheduled = true;
-            done.then(() => { ackBatch(d.seq, d.ackAddr); if (syncList) publishGpuSync(syncList); });
+            done.then(() => { stats.gpuActMs += performance.now() - tb2; stats.gpuActN++; ackBatch(d.seq, d.ackAddr); if (syncList) publishGpuSync(syncList); });
             const gw = tw1 - tw0;
             const pb = tb1 - tb0, sb = tb2 - tb1;
             stats.pbMs += pb; stats.subMs += sb; stats.gpuMs += gw; stats.batchMs += pb + sb + gw;
             if (pb > stats.maxPbMs) stats.maxPbMs = pb;
             if (gw > stats.maxGpuMs) stats.maxGpuMs = gw;
-          } catch (_) {}
-          finally {
+          } catch (e) {
+            stats.batchErr = (stats.batchErr || 0) + 1;
+            reportError('batch task: ' + ((e && e.stack) || e));
+          } finally {
             if (!scheduled) ackBatch(d.seq, d.ackAddr);
           }
-        });
-        else if (d.type === 'present') enqueue('present', () => present(d));
+        }, performance.now());
+        else if (d.type === 'present') enqueue('present', () => present(d), performance.now());
         else if (d.type === 'movie') {
           if (movieWorker) { try { movieWorker.postMessage({ type: 'poke' }); } catch (_) {} }
           else moviePoll();

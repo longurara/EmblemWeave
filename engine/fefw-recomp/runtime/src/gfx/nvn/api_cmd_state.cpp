@@ -68,11 +68,16 @@ void emit_f32(NVNcommandBuffer* c, Op op, float v) {
 // Buffer bindings: kind and stage, then `count` ranges (address, size) as blob.
 void emit_buffers(NVNcommandBuffer* c, uint32_t kind, uint32_t stage, int first, int count, const NVNbufferRange* ranges) {
     if (count <= 0 || !ranges) return;
+    CommandBuffer* cb = cb_of(c);
+    if (!cb) return;
     const P_BindBuffers p{kind, stage, static_cast<uint32_t>(first), static_cast<uint32_t>(count)};
     const uint32_t bytes = static_cast<uint32_t>(count) * static_cast<uint32_t>(sizeof(NVNbufferRange));
-    std::vector<uint8_t> blob(bytes);
-    host_read(ranges, blob.data(), bytes);
-    with_rec(c, [&](CmdList& l) { l.emit(Op::BindBuffers, p, blob.data(), bytes); });
+    NVNbufferRange stack_blob[8];
+    std::vector<NVNbufferRange> heap_blob;
+    NVNbufferRange* blob = stack_blob;
+    if (count > 8) { heap_blob.resize(static_cast<size_t>(count)); blob = heap_blob.data(); }
+    host_read(ranges, blob, bytes);
+    with_rec(c, [&](CmdList& l) { l.emit(Op::BindBuffers, p, blob, bytes); });
 }
 
 void emit_buffer(NVNcommandBuffer* c, uint32_t kind, uint32_t stage, int index, NVNbufferAddress addr, size_t size) {
@@ -85,14 +90,16 @@ void emit_handles(NVNcommandBuffer* c, Op op, NVNshaderStage stage, int first, i
     if (count <= 0 || !handles) return;
     const P_BindTextures p{static_cast<uint32_t>(stage), static_cast<uint32_t>(first), static_cast<uint32_t>(count), 0};
     const uint32_t bytes = static_cast<uint32_t>(count) * 8u;
-    std::vector<uint8_t> blob(bytes);
-    host_read(handles, blob.data(), bytes);
-    const uint64_t* host_handles = reinterpret_cast<const uint64_t*>(blob.data());
+    uint64_t stack_blob[16];
+    std::vector<uint64_t> heap_blob;
+    uint64_t* blob = stack_blob;
+    if (count > 16) { heap_blob.resize(static_cast<size_t>(count)); blob = heap_blob.data(); }
+    host_read(handles, blob, bytes);
     with_rec(c, [&](CmdList& l) {
-        l.emit(op, p, blob.data(), bytes);
+        l.emit(op, p, blob, bytes);
         if (op == Op::BindTextures) {      // background texture preparation (nvn_texprep.h): the textures behind these handles are about to be sampled
             CommandBuffer* cb = cb_of(c);
-            if (cb && cb->tpool) textures_note_bound(cb->tpool, host_handles, count);
+            if (cb && cb->tpool) textures_note_bound(cb->tpool, blob, count);
         }
     });
 }
@@ -116,18 +123,24 @@ void nvnCommandBufferBindVertexAttribState(NVNcommandBuffer* c, int count, const
     if (count <= 0 || !states) return;
     const P_BindVertexAttribs p{static_cast<uint32_t>(count), 0};
     const uint32_t bytes = static_cast<uint32_t>(count) * static_cast<uint32_t>(sizeof(NVNvertexAttribState));
-    std::vector<uint8_t> blob(bytes);
-    host_read(states, blob.data(), bytes);
-    with_rec(c, [&](CmdList& l) { l.emit(Op::BindVertexAttribs, p, blob.data(), bytes); });
+    NVNvertexAttribState stack_blob[8];
+    std::vector<NVNvertexAttribState> heap_blob;
+    NVNvertexAttribState* blob = stack_blob;
+    if (count > 8) { heap_blob.resize(static_cast<size_t>(count)); blob = heap_blob.data(); }
+    host_read(states, blob, bytes);
+    with_rec(c, [&](CmdList& l) { l.emit(Op::BindVertexAttribs, p, blob, bytes); });
 }
 
 void nvnCommandBufferBindVertexStreamState(NVNcommandBuffer* c, int count, const NVNvertexStreamState* states) {
     if (count <= 0 || !states) return;
     const P_BindVertexStreams p{static_cast<uint32_t>(count), 0};
     const uint32_t bytes = static_cast<uint32_t>(count) * static_cast<uint32_t>(sizeof(NVNvertexStreamState));
-    std::vector<uint8_t> blob(bytes);
-    host_read(states, blob.data(), bytes);
-    with_rec(c, [&](CmdList& l) { l.emit(Op::BindVertexStreams, p, blob.data(), bytes); });
+    NVNvertexStreamState stack_blob[8];
+    std::vector<NVNvertexStreamState> heap_blob;
+    NVNvertexStreamState* blob = stack_blob;
+    if (count > 8) { heap_blob.resize(static_cast<size_t>(count)); blob = heap_blob.data(); }
+    host_read(states, blob, bytes);
+    with_rec(c, [&](CmdList& l) { l.emit(Op::BindVertexStreams, p, blob, bytes); });
 }
 
 void nvnCommandBufferBindProgram(NVNcommandBuffer* c, const NVNprogram* program, int stages) {

@@ -68,12 +68,15 @@ def main() -> int:
     args = sys.argv[1:]
     jobs = 8
     force = False
+    prof = False
     i = 0
     while i < len(args):
         if args[i] == "--jobs" and i + 1 < len(args):
             jobs = int(args[i + 1]); i += 2
         elif args[i] == "--force":
             force = True; i += 1
+        elif args[i] == "--prof":
+            prof = True; i += 1
         else:
             print("unknown argument", args[i]); return 2
     repo = pathlib.Path(__file__).resolve().parents[2]
@@ -134,7 +137,7 @@ def main() -> int:
         if not force and o.exists() and o.stat().st_size > 0 and o.stat().st_mtime >= src.stat().st_mtime:
             return src.name, 0, "", True
         cmd = [emxx, "-std=c++20", "-O2", "-fwasm-exceptions", "-fno-rtti", "-fno-strict-aliasing",
-               "-ffp-contract=off", "-sMEMORY64=1", "-pthread", "-DNX_GUEST_PAGED"] + job["defs"] + \
+               "-ffp-contract=off", "-sMEMORY64=1", "-pthread", "-DNX_GUEST_PAGED"] + (["-DNX_WEB_PROF=1"] if prof else []) + job["defs"] + \
               ["--use-port=emdawnwebgpu"] + [f"-I{d}" for d in inc] + [f"-I{d}" for d in job["incs"]] + job["extra"] + \
               ["-c", str(src), "-o", str(o)]
         p = subprocess.run(cmd, capture_output=True, text=True, env=env)
