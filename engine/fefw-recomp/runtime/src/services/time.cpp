@@ -582,7 +582,9 @@ std::shared_ptr<ipc::Service> make_tz(uint32_t perm) {
             if (!rule.addr || rule.size < tz::kRuleSize) return err_tz_conversion();
             tz::CalendarTime cal{};
             tz::CalendarAdditionalInfo info{};
-            if (!tz::to_calendar(buf_ptr(rule), posix, &cal, &info)) return err_tz_conversion();
+            uint8_t rule_host[tz::kRuleSize];
+            nxrt::guest::read(rule.addr, rule_host, sizeof rule_host);
+            if (!tz::to_calendar(rule_host, posix, &cal, &info)) return err_tz_conversion();
             rsp.push(cal);
             rsp.push(info);
             return 0;
@@ -602,7 +604,9 @@ std::shared_ptr<ipc::Service> make_tz(uint32_t perm) {
             const ipc::Buffer rule = req.in_buf(0);
             if (!rule.addr || rule.size < tz::kRuleSize) return err_tz_conversion();
             int64_t times[2] = {0, 0};
-            int n = tz::to_posix(buf_ptr(rule), cal, times);
+            uint8_t rule_host[tz::kRuleSize];
+            nxrt::guest::read(rule.addr, rule_host, sizeof rule_host);
+            int n = tz::to_posix(rule_host, cal, times);
             if (n < 0 || n > 2) n = 0;
             if (n > 0) buf_write(req.out_buf(0), times, static_cast<uint64_t>(n) * 8);
             rsp.push<uint32_t>(static_cast<uint32_t>(n));

@@ -56,8 +56,12 @@ struct ArgReader {
     ::Ctx* c;
     int ni = 0, nf = 0, nstack = 0;
     uint64_t next_stack() {
-        const uint64_t* st = reinterpret_cast<const uint64_t*>(static_cast<uintptr_t>(c->x[31]));
-        return st[nstack++];
+        const uint64_t addr = c->x[31] + static_cast<uint64_t>(nstack++) * 8u;
+#if defined(NX_GUEST_PAGED)
+        return nx_guest_ld64(addr);   // c->x[31] is a guest address; read the argument through the page table
+#else
+        return *reinterpret_cast<const uint64_t*>(static_cast<uintptr_t>(addr));
+#endif
     }
     uint64_t next_int() {
         if (ni < 8) return c->x[ni++];
