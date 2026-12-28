@@ -1078,18 +1078,21 @@ struct VsOut { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
         return;
       }
       let pipe = null;
-      device.pushErrorScope('validation');
       try {
         const pl = device.createPipelineLayout({ label: 'nvn compute layout ' + c.id, bindGroupLayouts: layouts, usesResourceTable: !!c.rt });
-        pipe = device.createComputePipeline({ label: 'nvn compute ' + c.id + ' ' + c.cs, layout: pl, compute: { module: csMod, entryPoint: c.ce || 'main' } });
+        const cdesc = { label: 'nvn compute ' + c.id + ' ' + c.cs, layout: pl, compute: { module: csMod, entryPoint: c.ce || 'main' } };
+        // Async creation keeps WGSL/driver compilation off the presenter thread and lets a batch compile its new
+        // pipelines concurrently instead of blocking serially on each one.
+        pipe = device.createComputePipelineAsync ? await device.createComputePipelineAsync(cdesc) : device.createComputePipeline(cdesc);
       } catch (e) {
-        reportError('compute pipeline ' + c.id + ' createComputePipeline threw: ' + e);
-      }
-      const err = await device.popErrorScope();
-      if (err || !pipe) {
         stats.pipeErrors++;
         if (stats.pipeErrors <= 16)
-          log('C2 PRESENTER: cpipe ' + c.id + ' failed (' + c.cs + ', layout=' + JSON.stringify(effLayout) + '): ' + (err ? err.message : 'no pipe'));
+          log('C2 PRESENTER: cpipe ' + c.id + ' failed (' + c.cs + ', layout=' + JSON.stringify(effLayout) + '): ' + e);
+        pipelines.set(c.id, null);
+        return;
+      }
+      if (!pipe) {
+        stats.pipeErrors++;
         pipelines.set(c.id, null);
         return;
       }
@@ -1148,7 +1151,6 @@ struct VsOut { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
       if (t.blend) st.blend = makeBlend(t.blend);
       return st;
     });
-    device.pushErrorScope('validation');
     try {
       pipelineLayout = device.createPipelineLayout({ label: 'nvn pipeline layout ' + c.id, bindGroupLayouts: layouts, usesResourceTable: !!c.rt });
       const desc = {
@@ -1172,16 +1174,17 @@ struct VsOut { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
           depthBias: d.bias, depthBiasSlopeScale: d.slope, depthBiasClamp: d.clamp,
         };
       }
-      pipe = device.createRenderPipeline(desc);
+      pipe = device.createRenderPipelineAsync ? await device.createRenderPipelineAsync(desc) : device.createRenderPipeline(desc);
     } catch (e) {
-      reportError('pipeline ' + c.id + ' createRenderPipeline threw: ' + e);
-    }
-    const err = await device.popErrorScope();
-    if (err || !pipe) {
       stats.pipeErrors++;
       if (stats.pipeErrors <= 24)
         log('C2 PRESENTER: pipeline ' + c.id + ' failed (' + c.vs + ' + ' + c.fs + ', topo=' + c.topo + ', targets=' +
-          JSON.stringify(c.targets) + ', depth=' + JSON.stringify(c.depth || null) + ', layout=' + JSON.stringify(c.layout) + '): ' + (err ? err.message : 'no pipe'));
+          JSON.stringify(c.targets) + ', depth=' + JSON.stringify(c.depth || null) + ', layout=' + JSON.stringify(c.layout) + '): ' + e);
+      pipelines.set(c.id, null);
+      return;
+    }
+    if (!pipe) {
+      stats.pipeErrors++;
       pipelines.set(c.id, null);
       return;
     }
@@ -2573,10 +2576,30 @@ struct VsOut { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
     { const _n = performance.now(); _T.post += _n - (_ts || _n); }
   }
 
+  let batchTd = null;
+  function decodeBatchText(msg) {
+    if (msg.text) return msg.text;
+    if (!msg.textOff || !msg.textLen) return '';
+    // Ring-staged UTF-8 JSON: copy out of the shared wasm memory (TextDecoder rejects SharedArrayBuffer views), then decode.
+    const wm = window.__nxWasmMemory;
+    const src = new Uint8Array(wm.buffer, msg.textOff, msg.textLen);
+    const copy = new Uint8Array(src.length);
+    copy.set(src);
+    if (!batchTd) { try { batchTd = new TextDecoder('utf-8'); } catch (_) { batchTd = null; } }
+    if (batchTd) return batchTd.decode(copy);
+    let s = '';
+    for (let i = 0; i < copy.length; i += 0x8000) s += String.fromCharCode.apply(null, copy.subarray(i, i + 0x8000));
+    try { return decodeURIComponent(escape(s)); } catch (_) { return s; }
+  }
   async function processBatch(msg) {
     stats.batches++;
     curBatchGbufSync.clear();
-    const cmds = msg.cmds || (msg.text ? JSON.parse(msg.text) : []);
+    let cmds;
+    if (msg.cmds) cmds = msg.cmds;
+    else {
+      const batchText = decodeBatchText(msg);
+      cmds = batchText ? JSON.parse(batchText) : [];
+    }
     let bin;
     if (msg.bin) bin = msg.bin;
     else if (msg.binLen > 0) {
@@ -2584,13 +2607,36 @@ struct VsOut { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
       bin = new Uint8Array(wm.buffer, msg.binOff, msg.binLen);
     } else bin = new Uint8Array(0);
     arenaReset(cmds, bin);
+    // Register shader modules and kick off all new pipelines of this batch concurrently before running the ordered
+    // command stream: scene loads create dozens of pipelines in one batch, which used to compile them strictly serially.
+    {
+      let needPipe = false;
+      for (const c of cmds) {
+        if (c.op === 'shader') handleShader(c);
+        else if (c.op === 'pipe' && !pipelines.has(c.id)) needPipe = true;
+      }
+      if (needPipe) {
+        const started = new Set();
+        const jobs = [];
+        for (const c of cmds) {
+          if (c.op !== 'pipe' || pipelines.has(c.id) || started.has(c.id)) continue;
+          started.add(c.id);
+          jobs.push(buildPipeline(c).catch((e) => {
+            stats.pipeErrors++;
+            reportError('pipeline ' + c.id + ' build: ' + ((e && e.stack) || e));
+            pipelines.set(c.id, null);
+          }));
+        }
+        if (jobs.length) await Promise.all(jobs);
+      }
+    }
     for (const c of cmds) {
       stats.cmds++;
       stats.opCnt[c.op] = (stats.opCnt[c.op] || 0) + 1;
       const tCmd0 = performance.now();
       try {
         switch (c.op) {
-          case 'shader': handleShader(c); break;
+          case 'shader': break;   // registered in the pre-pass above
           case 'tex': handleTex(c); break;
           case 'upload': handleUpload(c, bin); break;
           case 'clearc': handleColClear(c); break;
@@ -2601,7 +2647,7 @@ struct VsOut { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
           case 'writetex': handleWriteTex(c, bin); break;
           case 'tableTex': if (!tableTexQuick(c)) await handleTableTex(c); break;
           case 'tableSmp': await handleTableSmp(c); break;
-          case 'pipe': stats.pipeCmds = (stats.pipeCmds || 0) + 1; if (!stats.pipeCmdIds) stats.pipeCmdIds = []; if (stats.pipeCmdIds.length < 60) stats.pipeCmdIds.push(c.id + (c.kind === 'compute' ? 'c' : 'g')); await buildPipeline(c); break;
+          case 'pipe': stats.pipeCmds = (stats.pipeCmds || 0) + 1; if (!stats.pipeCmdIds) stats.pipeCmdIds = []; if (stats.pipeCmdIds.length < 60) stats.pipeCmdIds.push(c.id + (c.kind === 'compute' ? 'c' : 'g')); if (!pipelines.has(c.id)) await buildPipeline(c); break;
           case 'draw': handleDraw(c, bin); break;
           case 'dispatch': handleDispatch(c, bin); break;
           default: reportError('unknown cmd ' + c.op); break;

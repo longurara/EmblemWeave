@@ -337,7 +337,11 @@ bool block_on_wake(KThread& t, int64_t timeout_ns, int kind, platform::Mutex* lo
         int64_t end = t0 + wt.spin;
         if (timeout_ns > 0 && timeout_ns < 1000000000) end = std::min(end, t0 + timeout_ns * wt.hz / 1000000000);
         nxrt::platform::mutex_unlock(lock);
-        while (!__atomic_load_n(&t.wake, __ATOMIC_ACQUIRE) && qpc_now() < end) nxrt::platform::yield_cpu();
+        // The host yield is cheap on web: poll the clock every 64 iterations instead of every spin.
+        for (int spin = 0; !__atomic_load_n(&t.wake, __ATOMIC_ACQUIRE); ++spin) {
+            if ((spin & 63) == 63 && qpc_now() >= end) break;
+            nxrt::platform::yield_cpu();
+        }
         nxrt::platform::mutex_lock(lock);
         spun = t.wake;
     }
@@ -629,7 +633,7 @@ uint32_t arbitrate_lock_until(uint32_t owner, uint64_t addr, uint32_t tag, int64
     if (wt.lock_spin && (wt.lock_names.empty() || self().lock_spin_ok)) {
         const int64_t end = qpc_now() + wt.lock_spin;
         for (uint32_t i = 0; load32(addr) == (owner | kHandleWaitMask); i++) {
-            if ((i & 15) == 15) {
+            if ((i & 127) == 127) {
                 if (qpc_now() >= end) break;
                 if (until > 0 && now_ns() >= until) return kTimedOut;
             }

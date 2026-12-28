@@ -855,7 +855,17 @@ void* thread_native_handle(Thread* t) {
     return t ? reinterpret_cast<void*>(t->thread) : nullptr;
 }
 
-void yield_cpu() { std::this_thread::yield(); }
+void yield_cpu() {
+#if defined(__EMSCRIPTEN__)
+    // Kernel spin loops (30 us lock/cv polls) call this every iteration. Emscripten's sched_yield() maps to an
+    // emscripten_thread_sleep(0) JS round trip with its own timer read, which cost more than the spin itself. Guest threads
+    // are separate Web Workers, so yielding the JS event loop does not run another guest thread; a tiny local backoff
+    // (plus a cheaper clock-check interval in the callers) avoids the JS call without burning time in the spin loop.
+    for (volatile int spin = 0; spin < 2; ++spin) {}
+#else
+    std::this_thread::yield();
+#endif
+}
 
 bool ensure_main_stack_limit(std::size_t, std::size_t* actual) {
     if (actual) *actual = 0;

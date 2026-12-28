@@ -136,7 +136,7 @@ def main() -> int:
         o = out / (src.stem + ".o")
         if not force and o.exists() and o.stat().st_size > 0 and o.stat().st_mtime >= src.stat().st_mtime:
             return src.name, 0, "", True
-        cmd = [emxx, "-std=c++20", "-O2", "-fwasm-exceptions", "-fno-rtti", "-fno-strict-aliasing",
+        cmd = [emxx, "-std=c++20", "-O3", "-fwasm-exceptions", "-fno-rtti", "-fno-strict-aliasing",
                "-ffp-contract=off", "-sMEMORY64=1", "-pthread", "-DNX_GUEST_PAGED"] + (["-DNX_WEB_PROF=1"] if prof else []) + job["defs"] + \
               ["--use-port=emdawnwebgpu"] + [f"-I{d}" for d in inc] + [f"-I{d}" for d in job["incs"]] + job["extra"] + \
               ["-c", str(src), "-o", str(o)]

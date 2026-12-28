@@ -73,6 +73,8 @@ constexpr const char* kTag = "nvn.webgpu";
 // The presenter stores the highest fully processed batch sequence into g_batch_ack_word (shared wasm memory).
 constexpr size_t kBatchRingSlots = 4;
 constexpr size_t kBatchRingSlotCap = 24ull << 20;
+constexpr size_t kBatchTextCap = 4ull << 20;             // JSON text bytes staged after each slot's blob area
+constexpr size_t kBatchRingSlotStride = kBatchRingSlotCap + kBatchTextCap;
 alignas(64) uint32_t g_batch_ack_word = 0;
 // Wait for the presenter to ack a batch: the page stores the ack word and calls Atomics.notify on it, so a wasm
 // atomic wait wakes immediately instead of a 200 us nanosleep poll (which overshoots by up to ~1 ms under load).
@@ -110,36 +112,37 @@ struct GpuSyncBlock {
 };
 static GpuSyncBlock g_gpu_sync = {};
 
-EM_JS(void, nx_wgpu_post_batch, (const char* js, int js_len, const void* bin_ptr, int bin_len, uint32_t seq,
-                                 const void* ack_ptr, int in_ring), {
+EM_JS(void, nx_wgpu_post_batch, (const char* js, int js_len, const void* text_ptr, const void* bin_ptr, int bin_len,
+                                 uint32_t seq, const void* ack_ptr, int in_ring), {
     try {
         if (typeof BroadcastChannel === 'undefined') return;
         if (!self.__nxNvnBc) self.__nxNvnBc = new BroadcastChannel('nxrt-nvn-webgpu');
-        // Decode the UTF-8 command JSON with the browser's native decoder (UTF8ToString walks byte-by-byte and dominated
-        // batch posts with ~MB JSON during scene loads / pipeline bursts). TextDecoder rejects views over shared memory
-        // (wasm memory is a SharedArrayBuffer), so stage the bytes in a reusable non-shared scratch buffer first.
-        if (!self.__nxTd) { try { self.__nxTd = new TextDecoder('utf-8'); } catch (e) { self.__nxTd = null; } }
-        let text;
-        if (self.__nxTd) {
-            const n = js_len >>> 0, from = Number(js);
-            if (!self.__nxTdb || self.__nxTdb.length < n) self.__nxTdb = new Uint8Array(n < 65536 ? 65536 : n);
-            self.__nxTdb.set(HEAPU8.subarray(from, from + n), 0);
-            text = self.__nxTd.decode(self.__nxTdb.subarray(0, n));
-        } else {
-            text = UTF8ToString(Number(js), js_len);
-        }
-        const base = Number(bin_ptr);
-        if (in_ring && bin_len > 0) {
-            // The blob stays in the worker's shared wasm memory ring; the page reads it zero-copy until it acks the batch.
-            self.__nxNvnBc.postMessage({ type: 'batch', text: text, bin: null, binOff: base, binLen: bin_len, seq: seq >>> 0,
-                                         ackAddr: Number(ack_ptr) });
-            return;
-        }
+        const base = Number(bin_ptr), textAt = text_ptr ? Number(text_ptr) : 0;
+        const inRing = !!in_ring && bin_len > 0;
         let payload = null;
-        if (bin_len > 0) payload = HEAPU8.slice(base, base + bin_len).buffer;
-        // Keep the worker thread light: the page parses the JSON command list inside its ordered task queue.
-        self.__nxNvnBc.postMessage({ type: 'batch', text: text, bin: payload, seq: seq >>> 0, ackAddr: Number(ack_ptr) },
-                                   payload ? [payload] : []);
+        if (!inRing && bin_len > 0) payload = HEAPU8.slice(base, base + bin_len).buffer;
+        let text = null;
+        if (!textAt) {
+            // Fallback when the JSON did not fit the ring text area: decode with the browser's native decoder
+            // (UTF8ToString walks byte-by-byte). TextDecoder rejects views over shared memory, so stage the bytes in a
+            // reusable non-shared scratch buffer first.
+            if (!self.__nxTd) { try { self.__nxTd = new TextDecoder('utf-8'); } catch (e) { self.__nxTd = null; } }
+            if (self.__nxTd) {
+                const n = js_len >>> 0, from = Number(js);
+                if (!self.__nxTdb || self.__nxTdb.length < n) self.__nxTdb = new Uint8Array(n < 65536 ? 65536 : n);
+                self.__nxTdb.set(HEAPU8.subarray(from, from + n), 0);
+                text = self.__nxTd.decode(self.__nxTdb.subarray(0, n));
+            } else {
+                text = UTF8ToString(Number(js), js_len);
+            }
+        }
+        // With ring staging the message stays tiny: both the JSON text and the blob live in shared wasm memory until the
+        // page copies/decodes them (TextDecoder on the page needs a non-shared copy anyway) and acks the batch.
+        const msg = { type: 'batch', text: text, textOff: textAt, textLen: textAt ? (js_len >>> 0) : 0,
+                      bin: inRing ? null : payload, binOff: inRing ? base : 0, binLen: inRing ? bin_len : 0,
+                      seq: seq >>> 0, ackAddr: Number(ack_ptr) };
+        if (payload) self.__nxNvnBc.postMessage(msg, [payload]);
+        else self.__nxNvnBc.postMessage(msg);
     } catch (e) {
         console.error('nx_wgpu_post_batch failed: ' + (e && e.stack || e));
     }
@@ -787,10 +790,10 @@ GpuState& S() {
         ring_init = true;
         // Shared-memory batch staging ring, allocated at the very start of the runtime so its wasm-memory offsets stay
         // low (the page creates zero-copy Uint8Array views over window.__nxWasmMemory for each batch blob).
-        void* p = std::malloc(kBatchRingSlotCap * kBatchRingSlots);
+        void* p = std::malloc(kBatchRingSlotStride * kBatchRingSlots);
         if (p) {
             g_batch_ring_base = static_cast<uint8_t*>(p);
-            s->batch.blob.use_external(g_batch_ring_base + (1 % kBatchRingSlots) * kBatchRingSlotCap, kBatchRingSlotCap);
+            s->batch.blob.use_external(g_batch_ring_base + (1 % kBatchRingSlots) * kBatchRingSlotStride, kBatchRingSlotCap);
         }
     }
     return *s;
@@ -5428,8 +5431,16 @@ void flush_batch(GpuState& g) {
     g_batch_pending_bytes[seq & 255u] = bytes;
     g_batch_out_bytes += bytes;
     const bool ringBlob = g_batch_ring_base != nullptr && !g.batch.blob.owns;
+    // Stage the JSON text in this slot's text area so the JS boundary only passes offsets instead of cloning a ~MB string.
+    const void* ringTextPtr = nullptr;
+    if (g_batch_ring_base && text.size() <= kBatchTextCap) {
+        uint8_t* slotBase = g_batch_ring_base + (seq % kBatchRingSlots) * kBatchRingSlotStride;
+        std::memcpy(slotBase + kBatchRingSlotCap, text.data(), text.size());
+        ringTextPtr = slotBase + kBatchRingSlotCap;
+    }
     const double fl_post0 = prof_ms();
-    nx_wgpu_post_batch(text.data(), static_cast<int>(text.size()), g.batch.blob.empty() ? nullptr : g.batch.blob.data(),
+    nx_wgpu_post_batch(ringTextPtr ? nullptr : text.data(), static_cast<int>(text.size()), ringTextPtr,
+                       g.batch.blob.empty() ? nullptr : g.batch.blob.data(),
                        static_cast<int>(g.batch.blob.size()), seq, &g_batch_ack_word, ringBlob ? 1 : 0);
     g.prof_flush_post += prof_ms() - fl_post0;
     g.prof_flush_serial += fl_ser0 - flush_t0;   // includes wait; subtract later via prof_flush_wait
@@ -5447,7 +5458,7 @@ void flush_batch(GpuState& g) {
             wait_batch_ack_slice();
         }
         if (w2t0 != 0) { const double w = prof_ms() - w2t0; g.prof_flush_wait += w; g.prof_fw_ring += w; }
-        g.batch.blob.use_external(g_batch_ring_base + (nextSeq % kBatchRingSlots) * kBatchRingSlotCap, kBatchRingSlotCap);
+        g.batch.blob.use_external(g_batch_ring_base + (nextSeq % kBatchRingSlots) * kBatchRingSlotStride, kBatchRingSlotCap);
     } else {
         g.batch.blob.shrink(24ull << 20);
     }
