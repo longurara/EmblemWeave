@@ -34,18 +34,18 @@ namespace {
 template <class T>
 inline T rd(const void* base, size_t off) {
     T v;
-    std::memcpy(&v, static_cast<const uint8_t*>(base) + off, sizeof v);
+    host_read(static_cast<const uint8_t*>(base) + off, &v, sizeof v);
     return v;
 }
 template <class T>
 inline void wr(void* base, size_t off, T v) {
-    std::memcpy(static_cast<uint8_t*>(base) + off, &v, sizeof v);
+    host_write(static_cast<uint8_t*>(base) + off, &v, sizeof v);
 }
 inline uint64_t bits_of(const void* p) { return static_cast<uint64_t>(reinterpret_cast<uintptr_t>(p)); }
 template <class T>
 inline T* ptr_of(uint64_t v) { return reinterpret_cast<T*>(static_cast<uintptr_t>(v)); }
 template <class T>
-inline void zero_object(T* o) { std::memset(static_cast<void*>(o), 0, sizeof(T)); }
+inline void zero_object(T* o) { host_memset(o, 0, sizeof(T)); }
 
 // ---- layout offsets -------------------------------------------------------------------------------------------------------
 constexpr size_t kDevFlags = 0;
@@ -180,7 +180,7 @@ void nvnWindowBuilderGetHdrDisplayMetadata(const NVNwindowBuilder* b, float* rx,
     const WindowHdrInfo h = builder_hdr(b);
     float* out[10] = {rx, ry, gx, gy, bx, by, wx, wy, max_lum, min_lum};
     for (int i = 0; i < 10; ++i)
-        if (out[i]) *out[i] = h.display[i];
+        if (out[i]) host_store<float>(out[i], h.display[i]);
 }
 void nvnWindowBuilderSetHdrContentMetadata(NVNwindowBuilder* b, float max_cll, float max_fall) {
     edit_builder_hdr(b, [&](WindowHdrInfo& h) {
@@ -191,8 +191,8 @@ void nvnWindowBuilderSetHdrContentMetadata(NVNwindowBuilder* b, float max_cll, f
 }
 void nvnWindowBuilderGetHdrContentMetadata(const NVNwindowBuilder* b, float* max_cll, float* max_fall) {
     const WindowHdrInfo h = builder_hdr(b);
-    if (max_cll) *max_cll = h.content[0];
-    if (max_fall) *max_fall = h.content[1];
+    if (max_cll) host_store<float>(max_cll, h.content[0]);
+    if (max_fall) host_store<float>(max_fall, h.content[1]);
 }
 void nvnWindowBuilderSetNativeWindow(NVNwindowBuilder* b, NVNnativeWindow w) { wr<uint64_t>(b, kWNative, bits_of(w)); }
 NVNnativeWindow nvnWindowBuilderGetNativeWindow(const NVNwindowBuilder* b) {
@@ -271,7 +271,7 @@ ptrdiff_t nvnEventBuilderGetMemoryOffset(const NVNeventBuilder* b) {
 }
 // NVN2 (sdk 0x5E0D00): const NVNmemoryPool* (const NVNeventBuilder*, int64_t* offset): the pool and offset given to SetStorage.
 const NVNmemoryPool* nvnEventBuilderGetStorage(const NVNeventBuilder* b, int64_t* offset) {
-    if (offset) *offset = rd<int64_t>(b, kEOffset);
+    if (offset) host_store<int64_t>(offset, rd<int64_t>(b, kEOffset));
     return ptr_of<const NVNmemoryPool>(rd<uint64_t>(b, kEPool));
 }
 

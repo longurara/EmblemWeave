@@ -240,6 +240,9 @@ std::recursive_mutex g_guest_mu;
 std::map<uint64_t, uint64_t> g_fixed_ranges;                  // guest base -> end
 std::unordered_map<uint64_t, FixedChunk> g_fixed_chunks;      // guest chunk index -> chunk
 std::map<uint64_t, GuestView> g_guest_views;                  // guest view base -> view
+// Reverse of the chunk table: host chunk base -> guest chunk bases that map it. Used by nx_guest_host_read/write when a
+// host pointer (obtained from nx_guest_host for a translated API argument) straddles a 64 KiB chunk boundary.
+std::unordered_map<uint64_t, std::vector<uint64_t>> g_host_chunks;
 
 inline bool is_guest_addr(uintptr_t a) { return a >= kGuestWindowBase && a < kGuestWindowEnd; }
 inline uint64_t chunk_guest(size_t idx) { return kGuestWindowBase + (static_cast<uint64_t>(idx) << kGuestChunkShift); }
@@ -264,9 +267,22 @@ void ensure_guest_table_locked() {
     if (!nx_guest_page_table) std::abort();
 }
 
+void untrack_host_chunk_locked(uint8_t *host, uint64_t guest_chunk_start) {
+    auto it = g_host_chunks.find(static_cast<uint64_t>(reinterpret_cast<uintptr_t>(host)));
+    if (it == g_host_chunks.end()) return;
+    auto &v = it->second;
+    v.erase(std::remove(v.begin(), v.end(), guest_chunk_start), v.end());
+    if (v.empty()) g_host_chunks.erase(it);
+}
+
 void set_guest_chunk_host_locked(uint64_t guest_chunk_start, uint8_t *host) {
     ensure_guest_table_locked();
-    nx_guest_page_table[guest_chunk_index(guest_chunk_start)] = host;
+    const size_t idx = guest_chunk_index(guest_chunk_start);
+    uint8_t *old = nx_guest_page_table[idx];
+    if (old == host) return;
+    if (old) untrack_host_chunk_locked(old, guest_chunk_start);
+    nx_guest_page_table[idx] = host;
+    if (host) g_host_chunks[static_cast<uint64_t>(reinterpret_cast<uintptr_t>(host))].push_back(guest_chunk_start);
 }
 
 GuestView *find_view_locked(uint64_t guest) {
@@ -388,8 +404,8 @@ bool decommit_guest_locked(uint64_t addr, size_t bytes) {
                 if (fc.host) for (unsigned p = p0; p < p1; ++p) std::memset(fc.host + p * kGuestPage, 0, kGuestPage);
                 fc.valid &= static_cast<uint16_t>(~mask);
                 if (fc.valid == 0) {
+                    if (nx_guest_page_table && nx_guest_page_table[cidx] == fc.host) set_guest_chunk_host_locked(cstart, nullptr);
                     if (fc.host) free_guest_chunk(fc.host);
-                    if (nx_guest_page_table) nx_guest_page_table[cidx] = nullptr;
                     g_fixed_chunks.erase(fit);
                 }
             }
@@ -488,6 +504,52 @@ extern "C" uint8_t *nx_guest_resolve(uint64_t a) {
     uint8_t *p = nx_guest_page_table[cidx];
     if (!p) nx_guest_unmapped(a);
     return p;
+}
+
+// Host-pointer variants of nx_guest_read/write for the NVN front end: the API thunks hand out host pointers into one guest
+// chunk (nvn_host_ptr), and a small NVN struct on a guest stack or heap can sit at the end of a 64 KiB chunk and continue in the
+// next one. Accesses wholly inside the chunk copy straight from the host pointer; an access that straddles the chunk edge is
+// translated through the reverse chunk map and split across guest chunks like nx_guest_read/write. Pointers that are not inside
+// a tracked guest chunk (host heap objects) are copied as-is (linear memory is contiguous there).
+extern "C" void nx_guest_host_read(const void *p, void *dst, size_t n) {
+    if (n == 0) return;
+    const uintptr_t v = static_cast<uintptr_t>(reinterpret_cast<uintptr_t>(p));
+    const size_t off = static_cast<size_t>(v & 0xFFFFu);
+    if (off + n <= 0x10000u) {
+        std::memcpy(dst, p, n);
+        return;
+    }
+    uint64_t g = 0;
+    {
+        std::lock_guard<std::recursive_mutex> lk(g_guest_mu);
+        auto it = g_host_chunks.find(static_cast<uint64_t>(v & ~static_cast<uintptr_t>(0xFFFFu)));
+        if (it != g_host_chunks.end() && !it->second.empty()) g = it->second.front() + off;
+    }
+    if (!g) {
+        std::memcpy(dst, p, n);
+        return;
+    }
+    nx_guest_read(g, dst, n);
+}
+extern "C" void nx_guest_host_write(void *p, const void *src, size_t n) {
+    if (n == 0) return;
+    const uintptr_t v = static_cast<uintptr_t>(reinterpret_cast<uintptr_t>(p));
+    const size_t off = static_cast<size_t>(v & 0xFFFFu);
+    if (off + n <= 0x10000u) {
+        std::memcpy(p, src, n);
+        return;
+    }
+    uint64_t g = 0;
+    {
+        std::lock_guard<std::recursive_mutex> lk(g_guest_mu);
+        auto it = g_host_chunks.find(static_cast<uint64_t>(v & ~static_cast<uintptr_t>(0xFFFFu)));
+        if (it != g_host_chunks.end() && !it->second.empty()) g = it->second.front() + off;
+    }
+    if (!g) {
+        std::memcpy(p, src, n);
+        return;
+    }
+    nx_guest_write(g, src, n);
 }
 #endif
 
@@ -1182,7 +1244,7 @@ bool release_fixed(void* addr, std::size_t bytes) {
         const size_t idx = guest_chunk_index(c);
         auto fit = g_fixed_chunks.find(idx);
         if (fit == g_fixed_chunks.end()) continue;
-        if (nx_guest_page_table && nx_guest_page_table[idx] == fit->second.host) nx_guest_page_table[idx] = nullptr;
+        if (nx_guest_page_table && nx_guest_page_table[idx] == fit->second.host) set_guest_chunk_host_locked(c, nullptr);
         if (fit->second.host) free_guest_chunk(fit->second.host);
         g_fixed_chunks.erase(fit);
         if (c + kGuestChunkSize < c) break;   // overflow guard

@@ -99,7 +99,9 @@ namespace {
 std::mutex g_web_guest_mu;
 uint8_t* g_web_guest_host = nullptr;
 uint32_t g_web_guest_off = 0;
-constexpr uint64_t kWebGuestBase = 0x7E00000000ull;
+// Top 64 KiB of the guest window, outside every reserved region (stack 0x7c.., kernel 0x7e..): the kernel region starts at
+// 0x7e00000000, where the main guest thread's stack lives, so a chunk mapped there would replace the stack's page-table entry.
+constexpr uint64_t kWebGuestBase = 0x7FFFFF0000ull;
 constexpr uint32_t kWebGuestSize = 65536;
 }  // namespace
 uint64_t web_guest_alloc(uint32_t bytes, const void* init = nullptr) {

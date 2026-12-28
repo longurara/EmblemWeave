@@ -43,7 +43,7 @@ template <class S>
 P_RawState raw_state(const S* s) {
     static_assert(sizeof(S) <= 0x18, "state objects fit the record payload");
     P_RawState p{};
-    std::memcpy(p.bytes, s, sizeof(S));
+    host_read(s, p.bytes, sizeof(S));
     p.size = static_cast<uint32_t>(sizeof(S));
     return p;
 }
@@ -70,7 +70,9 @@ void emit_buffers(NVNcommandBuffer* c, uint32_t kind, uint32_t stage, int first,
     if (count <= 0 || !ranges) return;
     const P_BindBuffers p{kind, stage, static_cast<uint32_t>(first), static_cast<uint32_t>(count)};
     const uint32_t bytes = static_cast<uint32_t>(count) * static_cast<uint32_t>(sizeof(NVNbufferRange));
-    with_rec(c, [&](CmdList& l) { l.emit(Op::BindBuffers, p, ranges, bytes); });
+    std::vector<uint8_t> blob(bytes);
+    host_read(ranges, blob.data(), bytes);
+    with_rec(c, [&](CmdList& l) { l.emit(Op::BindBuffers, p, blob.data(), bytes); });
 }
 
 void emit_buffer(NVNcommandBuffer* c, uint32_t kind, uint32_t stage, int index, NVNbufferAddress addr, size_t size) {
@@ -83,11 +85,14 @@ void emit_handles(NVNcommandBuffer* c, Op op, NVNshaderStage stage, int first, i
     if (count <= 0 || !handles) return;
     const P_BindTextures p{static_cast<uint32_t>(stage), static_cast<uint32_t>(first), static_cast<uint32_t>(count), 0};
     const uint32_t bytes = static_cast<uint32_t>(count) * 8u;
+    std::vector<uint8_t> blob(bytes);
+    host_read(handles, blob.data(), bytes);
+    const uint64_t* host_handles = reinterpret_cast<const uint64_t*>(blob.data());
     with_rec(c, [&](CmdList& l) {
-        l.emit(op, p, handles, bytes);
+        l.emit(op, p, blob.data(), bytes);
         if (op == Op::BindTextures) {      // background texture preparation (nvn_texprep.h): the textures behind these handles are about to be sampled
             CommandBuffer* cb = cb_of(c);
-            if (cb && cb->tpool) textures_note_bound(cb->tpool, handles, count);
+            if (cb && cb->tpool) textures_note_bound(cb->tpool, host_handles, count);
         }
     });
 }
@@ -111,14 +116,18 @@ void nvnCommandBufferBindVertexAttribState(NVNcommandBuffer* c, int count, const
     if (count <= 0 || !states) return;
     const P_BindVertexAttribs p{static_cast<uint32_t>(count), 0};
     const uint32_t bytes = static_cast<uint32_t>(count) * static_cast<uint32_t>(sizeof(NVNvertexAttribState));
-    with_rec(c, [&](CmdList& l) { l.emit(Op::BindVertexAttribs, p, states, bytes); });
+    std::vector<uint8_t> blob(bytes);
+    host_read(states, blob.data(), bytes);
+    with_rec(c, [&](CmdList& l) { l.emit(Op::BindVertexAttribs, p, blob.data(), bytes); });
 }
 
 void nvnCommandBufferBindVertexStreamState(NVNcommandBuffer* c, int count, const NVNvertexStreamState* states) {
     if (count <= 0 || !states) return;
     const P_BindVertexStreams p{static_cast<uint32_t>(count), 0};
     const uint32_t bytes = static_cast<uint32_t>(count) * static_cast<uint32_t>(sizeof(NVNvertexStreamState));
-    with_rec(c, [&](CmdList& l) { l.emit(Op::BindVertexStreams, p, states, bytes); });
+    std::vector<uint8_t> blob(bytes);
+    host_read(states, blob.data(), bytes);
+    with_rec(c, [&](CmdList& l) { l.emit(Op::BindVertexStreams, p, blob.data(), bytes); });
 }
 
 void nvnCommandBufferBindProgram(NVNcommandBuffer* c, const NVNprogram* program, int stages) {
@@ -216,7 +225,9 @@ void nvnCommandBufferSetViewports(NVNcommandBuffer* c, int first, int count, con
     if (count <= 0 || !rects) return;
     const P_Rects p{static_cast<uint32_t>(first), static_cast<uint32_t>(count)};
     const uint32_t bytes = static_cast<uint32_t>(count) * 16u;
-    with_rec(c, [&](CmdList& l) { l.emit(Op::SetViewports, p, rects, bytes); });
+    std::vector<uint8_t> blob(bytes);
+    host_read(rects, blob.data(), bytes);
+    with_rec(c, [&](CmdList& l) { l.emit(Op::SetViewports, p, blob.data(), bytes); });
 }
 void nvnCommandBufferSetViewportSwizzles(NVNcommandBuffer*, int, int, const NVNviewportSwizzle*) {}   // not recorded
 
@@ -229,7 +240,9 @@ void nvnCommandBufferSetScissors(NVNcommandBuffer* c, int first, int count, cons
     if (count <= 0 || !rects) return;
     const P_Rects p{static_cast<uint32_t>(first), static_cast<uint32_t>(count)};
     const uint32_t bytes = static_cast<uint32_t>(count) * 16u;
-    with_rec(c, [&](CmdList& l) { l.emit(Op::SetScissors, p, rects, bytes); });
+    std::vector<uint8_t> blob(bytes);
+    host_read(rects, blob.data(), bytes);
+    with_rec(c, [&](CmdList& l) { l.emit(Op::SetScissors, p, blob.data(), bytes); });
 }
 
 void nvnCommandBufferSetDepthRange(NVNcommandBuffer* c, float near_, float far_) {
@@ -241,7 +254,9 @@ void nvnCommandBufferSetDepthRanges(NVNcommandBuffer* c, int first, int count, c
     if (count <= 0 || !ranges) return;
     const P_DepthRanges p{static_cast<uint32_t>(first), static_cast<uint32_t>(count)};
     const uint32_t bytes = static_cast<uint32_t>(count) * 8u;
-    with_rec(c, [&](CmdList& l) { l.emit(Op::SetDepthRanges, p, ranges, bytes); });
+    std::vector<uint8_t> blob(bytes);
+    host_read(ranges, blob.data(), bytes);
+    with_rec(c, [&](CmdList& l) { l.emit(Op::SetDepthRanges, p, blob.data(), bytes); });
 }
 void nvnCommandBufferSetDepthBounds(NVNcommandBuffer* c, NVNboolean enable, float near_, float far_) {
     const P_DepthBounds p{static_cast<uint32_t>(enable), near_, far_, 0};
@@ -261,7 +276,7 @@ void nvnCommandBufferSetStencilMask(NVNcommandBuffer* c, NVNface face, int mask)
 void nvnCommandBufferSetBlendColor(NVNcommandBuffer* c, const float* rgba) {
     if (!rgba) return;
     P_BlendColor p{};
-    std::memcpy(p.c, rgba, sizeof p.c);
+    host_read(rgba, p.c, sizeof p.c);
     with_rec(c, [&](CmdList& l) { l.emit(Op::SetBlendColor, p); });
 }
 void nvnCommandBufferSetPointSize(NVNcommandBuffer* c, float size) { emit_f32(c, Op::SetPointSize, size); }
@@ -292,15 +307,15 @@ void nvnCommandBufferSetInnerTessellationLevels(NVNcommandBuffer* c, const float
     if (!v) return;
     P_TessLevels p{};
     p.outer = 0;
-    p.v[0] = v[0];
-    p.v[1] = v[1];
+    p.v[0] = host_load<float>(v);
+    p.v[1] = host_load<float>(v + 1);
     with_rec(c, [&](CmdList& l) { l.emit(Op::SetTessLevels, p); });
 }
 void nvnCommandBufferSetOuterTessellationLevels(NVNcommandBuffer* c, const float* v) {
     if (!v) return;
     P_TessLevels p{};
     p.outer = 1;
-    std::memcpy(p.v, v, sizeof p.v);
+    host_read(v, p.v, sizeof p.v);
     with_rec(c, [&](CmdList& l) { l.emit(Op::SetTessLevels, p); });
 }
 
@@ -320,8 +335,8 @@ void nvnCommandBufferSetRenderTargets(NVNcommandBuffer* c, int count, const NVNt
     p.count = static_cast<uint32_t>(std::clamp(count, 0, 8));
     for (uint32_t i = 0; i < p.count; ++i) {
         TargetRef& t = p.color[i];
-        t.tex = colors ? host_of<Texture>(colors[i]) : nullptr;
-        set_view(t, views ? views[i] : nullptr);
+        t.tex = colors ? host_of<Texture>(host_load<const NVNtexture*>(colors + i)) : nullptr;
+        set_view(t, views ? host_load<const NVNtextureView*>(views + i) : nullptr);
     }
     p.depth.tex = host_of<Texture>(depth);
     set_view(p.depth, depth_view);
@@ -335,7 +350,9 @@ void nvnCommandBufferSetRenderTargets(NVNcommandBuffer* c, int count, const NVNt
 void nvnCommandBufferBindCoverageModulationTable(NVNcommandBuffer* c, const float* table) {
     if (!table) return;
     const P_U32 unused{0, 0};
-    with_rec(c, [&](CmdList& l) { l.emit(Op::SetCoverageModulationTable, unused, table, static_cast<uint32_t>(16 * sizeof(float))); });
+    float host_table[16];
+    host_read(table, host_table, sizeof host_table);
+    with_rec(c, [&](CmdList& l) { l.emit(Op::SetCoverageModulationTable, unused, host_table, static_cast<uint32_t>(sizeof host_table)); });
 }
 
 // ---- accepted and not recorded ----------------------------------------------------------------------------------------------------

@@ -79,9 +79,9 @@ static_assert(sizeof(GuestHeader) == 16, "header layout");
 template <class T>
 inline T* host_of(const void* guest) {
     if (!guest) return nullptr;
-    const GuestHeader* h = static_cast<const GuestHeader*>(nvn_host_ptr(guest));
-    if (h->magic != kGuestMagic || h->kind != static_cast<uint32_t>(T::kKind) || !h->host) return nullptr;
-    return static_cast<T*>(h->host);
+    const GuestHeader h = host_load<GuestHeader>(nvn_host_ptr(guest));
+    if (h.magic != kGuestMagic || h.kind != static_cast<uint32_t>(T::kKind) || !h.host) return nullptr;
+    return static_cast<T*>(h.host);
 }
 // Installs obj (one reference is handed over to the guest object). An object that was there is released first.
 void bind_guest(void* guest, Obj* obj);
