@@ -18,24 +18,44 @@
   </div>
 </div>
 <script>
+// Capture the shared wasm memory object so the page-side presenter can write controller state into g_web_input_state.
+(function () {
+  try {
+    var OM = WebAssembly.Memory;
+    if (!OM || OM.__nxWrapped) return;
+    var W = function (d) { var m = new OM(d); if (d && d.shared) window.__nxWasmMemory = m; return m; };
+    W.prototype = OM.prototype;
+    W.__nxWrapped = true;
+    WebAssembly.Memory = W;
+  } catch (e) { console.error('wasm memory capture failed: ' + e); }
+})();
 window.__NxUsePresenter = true;   // wg_pre.js: page-side presenter.js owns WebGPU/canvas
 var Module = {
   canvas: document.getElementById('canvas'),
-  print: function (t) {
-    var o = document.getElementById('output');
-    if (o) { o.textContent += t + '\n'; }
-    console.log(t);
-  },
-  printErr: function (t) {
-    var o = document.getElementById('output');
-    if (o) { o.textContent += 'ERR ' + t + '\n'; }
-    console.error(t);
-  },
+  print: function (t) { if (window.__nxLog) window.__nxLog(t + '\n'); },
+  printErr: function (t) { if (window.__nxLog) window.__nxLog('ERR ' + t + '\n'); },
   setStatus: function (t) {
     var s = document.getElementById('status');
     if (s) s.textContent = t || '';
   }
 };
+(function () {
+  // Buffer wasm log lines: appending every line to a <pre> and console.log per line made the page
+  // main thread O(n^2) during shader-cache loading and starved CDP/WebGPU presentation.
+  var pending = [];
+  function flush() {
+    if (!pending.length) return;
+    var o = document.getElementById('output');
+    if (o) o.textContent += pending.join('');
+    pending.length = 0;
+  }
+  window.__nxLog = function (line) {
+    pending.push(line);
+    if (pending.length >= 512) flush();
+  };
+  setInterval(flush, 100);
+  window.__nxFlushLog = flush;
+})();
 window.addEventListener('error', function (e) {
   var o = document.getElementById('output');
   if (o) o.textContent += 'JSERR ' + e.message + '\n';

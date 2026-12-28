@@ -100,7 +100,10 @@ try {
   });
   const init = await sendOn(null, 'Runtime.enable');
   mainSession = undefined;
-  await sendOn(null, 'Target.setAutoAttach', { autoAttach: true, waitForDebuggerOnStart: false, flatten: true });
+  // Auto-attaching to the ~45 Emscripten pthread workers can starve page-target Runtime.evaluate in Chrome;
+  // pass "noattach" as argv[6] to poll the page only.
+  if (process.argv[6] !== 'noattach')
+    await sendOn(null, 'Target.setAutoAttach', { autoAttach: true, waitForDebuggerOnStart: false, flatten: true });
   await sendOn(null, 'Runtime.enable');
   await sendOn(null, 'Log.enable');
   const evaluate = async (expression) => {
@@ -123,6 +126,10 @@ try {
   if (events.length) {
     console.log(`--- worker/page events (${events.length}, last 30) ---`);
     console.log(events.slice(-30).join('\n'));
+    if (!output.includes(marker) && events.length > 30) {
+      console.log('--- first 8 events ---');
+      console.log(events.slice(0, 8).join('\n'));
+    }
   }
 } catch (err) {
   console.error(err?.stack ?? String(err));

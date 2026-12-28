@@ -22,6 +22,7 @@ class Handler(http.server.SimpleHTTPRequestHandler):
         ".mjs": "text/javascript",
     }
     romfs_dir = None
+    shader_dir = None
 
     def end_headers(self):
         self.send_header("Cross-Origin-Opener-Policy", "same-origin")
@@ -34,15 +35,20 @@ class Handler(http.server.SimpleHTTPRequestHandler):
         sys.stderr.write("%s - %s\n" % (self.address_string(), fmt % args))
 
     def _is_romfs(self):
-        return urllib.parse.urlsplit(self.path).path.startswith("/__romfs/")
+        path = urllib.parse.urlsplit(self.path).path
+        return path.startswith("/__romfs/") or path.startswith("/__shadercache/")
 
     def _serve_romfs(self, head_only):
-        root = self.romfs_dir
-        if root is None:
-            self.send_error(404, "no romfs dir configured")
-            return
         raw = urllib.parse.urlsplit(self.path).path
-        rel = urllib.parse.unquote(raw[len("/__romfs/"):])
+        if raw.startswith("/__shadercache/"):
+            root = self.shader_dir
+            rel = urllib.parse.unquote(raw[len("/__shadercache/"):])
+        else:
+            root = self.romfs_dir
+            rel = urllib.parse.unquote(raw[len("/__romfs/"):])
+        if root is None:
+            self.send_error(404, "no directory configured for this route")
+            return
         parts = [p for p in rel.split("/") if p not in ("", ".")]
         if any(p == ".." for p in parts) or any("\\" in p or "\x00" in p for p in parts):
             self.send_error(403, "bad romfs path")
@@ -124,15 +130,50 @@ class Handler(http.server.SimpleHTTPRequestHandler):
             return self._serve_romfs(True)
         return super().do_HEAD()
 
+    def do_POST(self):
+        # Debug sink: the web runtime posts missing shader code blocks here (/__missingshader/<hash>?code=&ctrl=)
+        # so they can be translated offline and added to the local shader cache.
+        raw = urllib.parse.urlsplit(self.path)
+        if not raw.path.startswith("/__missingshader/"):
+            self.send_error(404, "unknown POST route")
+            return
+        h = raw.path[len("/__missingshader/"):].strip("/")
+        if len(h) != 16 or any(c not in "0123456789abcdef" for c in h.lower()):
+            self.send_error(400, "bad hash")
+            return
+        q = urllib.parse.parse_qs(raw.query)
+        try:
+            code_len = int(q.get("code", ["0"])[0]); ctrl_len = int(q.get("ctrl", ["0"])[0])
+            n = int(self.headers.get("Content-Length", "0"))
+        except ValueError:
+            self.send_error(400, "bad lengths")
+            return
+        if n <= 0 or code_len <= 0 or code_len + ctrl_len != n or code_len > 16 << 20:
+            self.send_error(400, "bad body")
+            return
+        body = self.rfile.read(n)
+        out = pathlib.Path(__file__).resolve().parents[2] / "work" / "shaders" / "missing"
+        out.mkdir(parents=True, exist_ok=True)
+        (out / ("code_" + h + ".bin")).write_bytes(body[:code_len])
+        if ctrl_len > 0:
+            (out / ("ctrl_" + h + ".bin")).write_bytes(body[code_len:code_len + ctrl_len])
+        self.send_response(200)
+        self.send_header("Content-Length", "2")
+        self.end_headers()
+        self.wfile.write(b"ok")
+
 
 def main():
     directory = pathlib.Path(sys.argv[1] if len(sys.argv) > 1 else ".").resolve()
     port = int(sys.argv[2]) if len(sys.argv) > 2 else 8765
     romfs_arg = sys.argv[3] if len(sys.argv) > 3 else os.environ.get("NXRT_ROMFS_DIR", "")
+    shader_arg = sys.argv[4] if len(sys.argv) > 4 else os.environ.get("NXRT_SHADER_CACHE_DIR", "")
     Handler.romfs_dir = pathlib.Path(romfs_arg).resolve() if romfs_arg else None
+    Handler.shader_dir = pathlib.Path(shader_arg).resolve() if shader_arg else None
     handler = functools.partial(Handler, directory=str(directory))
     server = http.server.ThreadingHTTPServer(("127.0.0.1", port), handler)
     extra = f", /__romfs/ -> {Handler.romfs_dir}" if Handler.romfs_dir else ""
+    if Handler.shader_dir: extra += f", /__shadercache/ -> {Handler.shader_dir}"
     print(f"serving {directory} at http://127.0.0.1:{port}/ (COOP/COEP on{extra})", flush=True)
     server.serve_forever()
 

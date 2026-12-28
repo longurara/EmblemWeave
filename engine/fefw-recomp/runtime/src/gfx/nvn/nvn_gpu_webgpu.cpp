@@ -1,61 +1,56 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// WebGPU back end of the NVN boundary for the paged wasm64 runtime (C2).
+// C2 WebGPU back end of the NVN boundary for the paged wasm64 runtime.
 //
-// Replays recorded command lists (nvn_cmd.h) directly on Dawn's Emscripten C API (webgpu.h) inside
-// the Emscripten main pthread worker. The first slice tracks render targets and colour clears,
-// presents the game's window texture to the transferred OffscreenCanvas through a WebGPU render
-// pass. Draws, pipelines, shader cache and texture uploads are layered on next.
-//
-// Device acquisition: web/c2/wg_pre.js pre-requests adapter/device in the tagged main pthread
-// worker before wasm main() starts and wg_post.js exposes Module.__nxWgImportDevice/Adapter. This
-// file calls those helpers synchronously (emdawnwebgpu's emscripten_webgpu_get_device() passes a
-// Number 0 to wasm64 exports expecting BigInt in importJsDevice(), so the JS bridge imports the
-// objects itself with 0n).
+// The game's wasm runs in a pthread worker whose synchronous main() never returns to the JS event loop, so
+// this back end records and resolves NVN work into a compact stream (JSON metadata + one binary blob) posted
+// over BroadcastChannel to web/c2/presenter.js, which owns the WebGPU device and the visible canvas.
+// Every texture upload / draw / clear / copy is executed there in order; `present` blits a display texture.
+#include <set>
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <cstdarg>
+#include <cstdio>
 #include <cstring>
+#include <map>
 #include <mutex>
+#include <shared_mutex>
+#include <string>
+#include <thread>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include <emscripten.h>
+#include <emscripten/heap.h>
 #include <webgpu/webgpu.h>
 
+#include "nxrt/config.h"
 #include "nxrt/guest_memory.h"
 #include "nxrt/log.h"
 #include "nvn_cmd.h"
 #include "nvn_core.h"
+#include "nvn_decoded.h"
 #include "nvn_format.h"
 #include "nvn_gpu.h"
+#include "nvn_shaders.h"
+#include "nvn_texdata.h"
 
 namespace nxrt::nvn::be {
-struct TexGpu;  // forward declared in nvn_core.h (WebGPU side not allocated yet for non-display textures)
-}
-
-namespace nxrt::nvn::be {
-
-// Host objects own GPU wrappers; this slice keeps the WebGPU resources in the backend maps until
-// texture creation/upload lands, so these wrappers are just bookkeeping for now.
 struct TexGpu {
     WGPUTexture tex = nullptr;
-    WGPUTextureView view = nullptr;
-    uint32_t width = 0, height = 0;
-    WGPUTextureFormat format = WGPUTextureFormat_Undefined;
 };
-
 Texture::~Texture() {
     lifetime_texture_freed(this);
     if (gpu) gpu::destroy_texture_gpu(gpu);
     gpu = nullptr;
 }
-
 MemoryPool::~MemoryPool() {
     lifetime_pool_freed(this);
     if (gpu) gpu::destroy_pool_gpu(gpu);
     gpu = nullptr;
 }
-
 }  // namespace nxrt::nvn::be
 
 namespace nxrt::nvn::be::gpu {
@@ -63,403 +58,759 @@ namespace {
 
 constexpr const char* kTag = "nvn.webgpu";
 
-EM_JS(WGPUDevice, nx_wgpu_import_device, (), {
-    return (typeof Module !== 'undefined' && Module.__nxWgImportDevice) ? Module.__nxWgImportDevice() : 0n;
+// Flow control between the wasm game worker and the page presenter.  BroadcastChannel copies every batch into the
+// renderer's queue; without a limit a slow presenter lets movie frames and scene-loading uploads pile up to gigabytes.
+// The presenter stores the highest fully processed batch sequence into g_batch_ack_word (shared wasm memory).
+alignas(64) uint32_t g_batch_ack_word = 0;
+uint32_t g_batch_post_seq = 0, g_batch_ack_seen = 0;
+uint64_t g_batch_out_bytes = 0, g_batch_pending_bytes[256] = {};
+constexpr uint32_t kMaxInflightBatches = 8;
+constexpr uint64_t kMaxInflightBytes = 64ull << 20;
+
+EM_JS(void, nx_wgpu_post_batch, (const char* js, int js_len, const void* bin_ptr, int bin_len, uint32_t seq,
+                                 const void* ack_ptr), {
+    try {
+        if (typeof BroadcastChannel === 'undefined') return;
+        if (!self.__nxNvnBc) self.__nxNvnBc = new BroadcastChannel('nxrt-nvn-webgpu');
+        const text = UTF8ToString(Number(js), js_len);
+        const cmds = JSON.parse(text);
+        // NB: do not name the local buffer `bin`: it would shadow the wasm pointer parameter (which arrives as a BigInt),
+        // making the read address Number(null) == 0 and silently copying bytes from the start of linear memory.
+        let payload = null;
+        if (bin_len > 0) {
+            const base = Number(bin_ptr);
+            payload = HEAPU8.slice(base, base + bin_len).buffer;
+        }
+        self.__nxNvnBc.postMessage({ type: 'batch', cmds: cmds, bin: payload, seq: seq >>> 0, ackAddr: Number(ack_ptr) },
+                                   payload ? [payload] : []);
+    } catch (e) {
+        console.error('nx_wgpu_post_batch failed: ' + (e && e.stack || e));
+    }
 });
 
-EM_JS(WGPUAdapter, nx_wgpu_import_adapter, (), {
-    return (typeof Module !== 'undefined' && Module.__nxWgImportAdapter) ? Module.__nxWgImportAdapter() : 0n;
+#if defined(__EMSCRIPTEN__)
+extern "C" size_t nx_guest_chunk_bytes();
+extern "C" volatile uint32_t g_web_input_state[16];
+extern "C" volatile uint32_t g_web_movie_ctrl[];
+extern "C" uint8_t g_web_movie_cfg[];
+extern "C" uint8_t g_web_movie_pkt[];
+extern "C" uint8_t g_web_movie_slots[][6u << 20];
+#endif
+EM_JS(void, nx_wgpu_post_present, (int id, int w, int h, int cx, int cy, int cw, int ch, const void* input_addr,
+                                  const void* movie_ctrl, const void* movie_cfg, const void* movie_pkt, const void* movie_slots), {
+    try {
+        if (typeof BroadcastChannel === 'undefined') return;
+        if (!self.__nxNvnBc) self.__nxNvnBc = new BroadcastChannel('nxrt-nvn-webgpu');
+        // The page holds the shared WebAssembly.Memory object; publishing the input state address lets it write state via Atomics.
+        self.__nxNvnBc.postMessage({ type: 'present', id: id, w: w, h: h, cx: cx, cy: cy, cw: cw, ch: ch,
+            inputAddr: Number(input_addr), movieCtrl: Number(movie_ctrl), movieCfg: Number(movie_cfg),
+            moviePkt: Number(movie_pkt), movieSlots: Number(movie_slots) });
+    } catch (e) {
+        console.error('nx_wgpu_post_present failed: ' + (e && e));
+    }
 });
 
-EM_JS(int, nx_wgpu_preferred_format, (), {
-    var s = (typeof Module !== 'undefined' && Module.__nxWgCanvasFormat) || 'bgra8unorm';
-    // WGPUTextureFormat_RGBA8Unorm = 0x16, WGPUTextureFormat_BGRA8Unorm = 0x1b
-    return s === 'rgba8unorm' ? 22 : 27;
-});
-
-EM_JS(int, nx_wgpu_worker_device_available, (), {
-    return (typeof Module !== 'undefined' && Module.__nxWgImportDevice) ? 1 : 0;
-});
-
-EM_JS(void, nx_wgpu_presenter_frame, (int w, int h, float r, float g, float b, float a), {
-    if (typeof BroadcastChannel === 'undefined') return;
-    if (!self.__nxNvnBc) self.__nxNvnBc = new BroadcastChannel('nxrt-nvn-webgpu');
-    self.__nxNvnBc.postMessage({ type: 'frame', w: w, h: h, r: r, g: g, b: b, a: a });
-});
-
-WGPUStringView sv(const char* s) {
-    WGPUStringView v{};
-    v.data = s;
-    v.length = s ? std::strlen(s) : 0;
-    return v;
+// ---- small JSON + blob batch writer ---------------------------------------------------------------------------
+void json_escape(std::string& out, const std::string& s) {
+    out += '"';
+    for (unsigned char c : s) {
+        switch (c) {
+        case '"': out += "\\\""; break;
+        case '\\': out += "\\\\"; break;
+        case '\n': out += "\\n"; break;
+        case '\r': out += "\\r"; break;
+        case '\t': out += "\\t"; break;
+        default:
+            if (c < 0x20) {
+                char b[8];
+                std::snprintf(b, sizeof b, "\\u%04x", c);
+                out += b;
+            } else {
+                out += static_cast<char>(c);
+            }
+        }
+    }
+    out += '"';
 }
 
+struct Batch {
+    std::string js;
+    std::vector<uint8_t> blob;
+    int cmds = 0;
+
+    void open(const char* op) {
+        if (cmds++) js += ',';
+        js += "{\"op\":\"";
+        js += op;
+        js += '"';
+    }
+    void close() { js += '}'; }
+    Batch& k(const char* key) {
+        js += ",\"";
+        js += key;
+        js += "\":";
+        return *this;
+    }
+    Batch& key(const char* key) { return k(key); }
+    Batch& i(long long v) { js += std::to_string(v); return *this; }
+    Batch& u(uint32_t v) { js += std::to_string(v); return *this; }
+    Batch& b(bool v) { js += v ? "true" : "false"; return *this; }
+    Batch& f(double v) {
+        if (!std::isfinite(v)) v = 0.0;
+        char buf[64];
+        std::snprintf(buf, sizeof buf, "%.9g", v);
+        js += buf;
+        return *this;
+    }
+    Batch& s(const std::string& v) { json_escape(js, v); return *this; }
+    Batch& raw(const char* text) { js += text; return *this; }
+    Batch& keyi(const char* key, long long v) { return k(key).i(v); }
+    Batch& keyu(const char* key, uint32_t v) { return k(key).u(v); }
+    Batch& keyb(const char* key, bool v) { return k(key).b(v); }
+    Batch& keyf(const char* key, double v) { return k(key).f(v); }
+    Batch& keys(const char* key, const std::string& v) { return k(key).s(v); }
+    size_t add(const void* p, size_t n) {
+        const size_t off = blob.size();
+        if (n) {
+            blob.resize(off + n);
+            std::memcpy(blob.data() + off, p, n);
+        }
+        return off;
+    }
+};
+
+// ---- WebGPU format mapping (from Vulkan formats, which FormatInfo / prepare_texture produce) -------------------
+struct FmtInfo {
+    const char* name = nullptr;
+    bool filterable = false;
+    bool depth = false;
+    bool stencil = false;
+};
+
+FmtInfo vk_to_wgpu(VkFormat f) {
+    switch (f) {
+    case VK_FORMAT_R8_UNORM: return {"r8unorm", true};
+    case VK_FORMAT_R8_SNORM: return {"r8snorm", true};
+    case VK_FORMAT_R8_UINT: return {"r8uint"};
+    case VK_FORMAT_R8_SINT: return {"r8sint"};
+    case VK_FORMAT_R8G8_UNORM: return {"rg8unorm", true};
+    case VK_FORMAT_R8G8_SNORM: return {"rg8snorm", true};
+    case VK_FORMAT_R8G8_UINT: return {"rg8uint"};
+    case VK_FORMAT_R8G8_SINT: return {"rg8sint"};
+    case VK_FORMAT_R8G8B8A8_UNORM: return {"rgba8unorm", true};
+    case VK_FORMAT_R8G8B8A8_SRGB: return {"rgba8unorm-srgb", true};
+    case VK_FORMAT_R8G8B8A8_SNORM: return {"rgba8snorm", true};
+    case VK_FORMAT_R8G8B8A8_UINT: return {"rgba8uint"};
+    case VK_FORMAT_R8G8B8A8_SINT: return {"rgba8sint"};
+    case VK_FORMAT_B8G8R8A8_UNORM: return {"bgra8unorm", true};
+    case VK_FORMAT_B8G8R8A8_SRGB: return {"bgra8unorm-srgb", true};
+    case VK_FORMAT_R16_UINT: return {"r16uint"};
+    case VK_FORMAT_R16_SINT: return {"r16sint"};
+    case VK_FORMAT_R16_SFLOAT: return {"r16float", true};
+    case VK_FORMAT_R16G16_UINT: return {"rg16uint"};
+    case VK_FORMAT_R16G16_SINT: return {"rg16sint"};
+    case VK_FORMAT_R16G16_SFLOAT: return {"rg16float", true};
+    case VK_FORMAT_R16G16B16A16_UINT: return {"rgba16uint"};
+    case VK_FORMAT_R16G16B16A16_SINT: return {"rgba16sint"};
+    case VK_FORMAT_R16G16B16A16_SFLOAT: return {"rgba16float", true};
+    case VK_FORMAT_R32_UINT: return {"r32uint"};
+    case VK_FORMAT_R32_SINT: return {"r32sint"};
+    case VK_FORMAT_R32_SFLOAT: return {"r32float", true};
+    case VK_FORMAT_R32G32_UINT: return {"rg32uint"};
+    case VK_FORMAT_R32G32_SINT: return {"rg32sint"};
+    case VK_FORMAT_R32G32_SFLOAT: return {"rg32float", true};
+    case VK_FORMAT_R32G32B32A32_UINT: return {"rgba32uint"};
+    case VK_FORMAT_R32G32B32A32_SINT: return {"rgba32sint"};
+    case VK_FORMAT_R32G32B32A32_SFLOAT: return {"rgba32float", true};
+    case VK_FORMAT_A2B10G10R10_UNORM_PACK32: return {"rgb10a2unorm", true};
+    case VK_FORMAT_A2B10G10R10_UINT_PACK32: return {"rgb10a2uint"};
+    case VK_FORMAT_B10G11R11_UFLOAT_PACK32: return {"rg11b10ufloat", true};
+    case VK_FORMAT_E5B9G9R9_UFLOAT_PACK32: return {"rgb9e5ufloat"};
+    case VK_FORMAT_BC1_RGB_UNORM_BLOCK:
+    case VK_FORMAT_BC1_RGBA_UNORM_BLOCK: return {"bc1-rgba-unorm", true};
+    case VK_FORMAT_BC1_RGB_SRGB_BLOCK:
+    case VK_FORMAT_BC1_RGBA_SRGB_BLOCK: return {"bc1-rgba-unorm-srgb", true};
+    case VK_FORMAT_BC2_UNORM_BLOCK: return {"bc2-rgba-unorm", true};
+    case VK_FORMAT_BC2_SRGB_BLOCK: return {"bc2-rgba-unorm-srgb", true};
+    case VK_FORMAT_BC3_UNORM_BLOCK: return {"bc3-rgba-unorm", true};
+    case VK_FORMAT_BC3_SRGB_BLOCK: return {"bc3-rgba-unorm-srgb", true};
+    case VK_FORMAT_BC4_UNORM_BLOCK: return {"bc4-r-unorm", true};
+    case VK_FORMAT_BC4_SNORM_BLOCK: return {"bc4-r-snorm", true};
+    case VK_FORMAT_BC5_UNORM_BLOCK: return {"bc5-rg-unorm", true};
+    case VK_FORMAT_BC5_SNORM_BLOCK: return {"bc5-rg-snorm", true};
+    case VK_FORMAT_BC6H_UFLOAT_BLOCK: return {"bc6h-rgb-ufloat", true};
+    case VK_FORMAT_BC6H_SFLOAT_BLOCK: return {"bc6h-rgb-float", true};
+    case VK_FORMAT_BC7_UNORM_BLOCK: return {"bc7-rgba-unorm", true};
+    case VK_FORMAT_BC7_SRGB_BLOCK: return {"bc7-rgba-unorm-srgb", true};
+    case VK_FORMAT_D16_UNORM: return {"depth16unorm", false, true};
+    case VK_FORMAT_D32_SFLOAT: return {"depth32float", false, true};
+    case VK_FORMAT_X8_D24_UNORM_PACK32: return {"depth32float", false, true};
+    case VK_FORMAT_D24_UNORM_S8_UINT: return {"depth24plus-stencil8", false, true, true};
+    case VK_FORMAT_D32_SFLOAT_S8_UINT: return {"depth32float-stencil8", false, true, true};
+    case VK_FORMAT_S8_UINT: return {"stencil8", false, false, true};
+    default: return {};
+    }
+}
+
+struct VFmt {
+    const char* name = nullptr;
+    int cls = 0;   // 0 float (incl unorm/snorm), 1 sint, 2 uint
+};
+VFmt vk_vertex_format(VkFormat f) {
+    switch (f) {
+    case VK_FORMAT_R8G8_UNORM: return {"unorm8x2", 0};
+    case VK_FORMAT_R8G8_SNORM: return {"snorm8x2", 0};
+    case VK_FORMAT_R8G8_UINT: return {"uint8x2", 2};
+    case VK_FORMAT_R8G8_SINT: return {"sint8x2", 1};
+    case VK_FORMAT_R8G8B8A8_UNORM: return {"unorm8x4", 0};
+    case VK_FORMAT_R8G8B8A8_SNORM: return {"snorm8x4", 0};
+    case VK_FORMAT_R8G8B8A8_UINT: return {"uint8x4", 2};
+    case VK_FORMAT_R8G8B8A8_SINT: return {"sint8x4", 1};
+    case VK_FORMAT_B8G8R8A8_UNORM: return {"unorm8x4-bgra", 0};
+    case VK_FORMAT_R16_UNORM: return {"unorm16", 0};
+    case VK_FORMAT_R16_SNORM: return {"snorm16", 0};
+    case VK_FORMAT_R16_UINT: return {"uint16", 2};
+    case VK_FORMAT_R16_SINT: return {"sint16", 1};
+    case VK_FORMAT_R16_SFLOAT: return {"float16", 0};
+    case VK_FORMAT_R16G16_UNORM: return {"unorm16x2", 0};
+    case VK_FORMAT_R16G16_SNORM: return {"snorm16x2", 0};
+    case VK_FORMAT_R16G16_UINT: return {"uint16x2", 2};
+    case VK_FORMAT_R16G16_SINT: return {"sint16x2", 1};
+    case VK_FORMAT_R16G16_SFLOAT: return {"float16x2", 0};
+    case VK_FORMAT_R16G16B16A16_UNORM: return {"unorm16x4", 0};
+    case VK_FORMAT_R16G16B16A16_SNORM: return {"snorm16x4", 0};
+    case VK_FORMAT_R16G16B16A16_UINT: return {"uint16x4", 2};
+    case VK_FORMAT_R16G16B16A16_SINT: return {"sint16x4", 1};
+    case VK_FORMAT_R16G16B16A16_SFLOAT: return {"float16x4", 0};
+    case VK_FORMAT_R32_UINT: return {"uint32", 2};
+    case VK_FORMAT_R32_SINT: return {"sint32", 1};
+    case VK_FORMAT_R32_SFLOAT: return {"float32", 0};
+    case VK_FORMAT_R32G32_UINT: return {"uint32x2", 2};
+    case VK_FORMAT_R32G32_SINT: return {"sint32x2", 1};
+    case VK_FORMAT_R32G32_SFLOAT: return {"float32x2", 0};
+    case VK_FORMAT_R32G32B32_UINT: return {"uint32x3", 2};
+    case VK_FORMAT_R32G32B32_SINT: return {"sint32x3", 1};
+    case VK_FORMAT_R32G32B32_SFLOAT: return {"float32x3", 0};
+    case VK_FORMAT_R32G32B32A32_UINT: return {"uint32x4", 2};
+    case VK_FORMAT_R32G32B32A32_SINT: return {"sint32x4", 1};
+    case VK_FORMAT_R32G32B32A32_SFLOAT: return {"float32x4", 0};
+    case VK_FORMAT_A2B10G10R10_UNORM_PACK32: return {"unorm10-10-10-2", 0};
+    default: return {};
+    }
+}
+
+// ---- state -----------------------------------------------------------------------------------------------------
 struct ClearState {
     bool has = false;
     float color[4] = {0, 0, 0, 1};
     uint32_t mask = 0;
-    int kind = 0;   // 0 float, 1 int, 2 uint
-    bool from_texture_op = false;
+    int kind = 0;
     uint64_t serial = 0;
 };
 
-struct TexGpuNode {
-    WGPUTexture tex = nullptr;
-    WGPUTextureView render_view = nullptr;
-    WGPUTextureView sample_view = nullptr;
-    WGPUBindGroup bind_group = nullptr;
-    WGPUTextureFormat format = WGPUTextureFormat_Undefined;
-    uint32_t width = 0, height = 0;
-    bool initialized = false;
-    Ref<Texture> keep;   // keeps the host texture alive while the GPU image is mapped
+struct BufRange {
+    uint64_t addr = 0, size = 0;
 };
 
-struct PendingClear {
-    Ref<Texture> tex;
-    float color[4] = {0, 0, 0, 1};
-};
-
-// Present blit: one WGSL fullscreen triangle sampling a game texture onto the canvas swapchain.
-constexpr const char* kBlitWgsl = R"WGSL(
-struct VsOut {
-  @builtin(position) pos: vec4f,
-  @location(0) uv: vec2f,
-};
-@vertex fn vs(@builtin(vertex_index) vi: u32) -> VsOut {
-  var p = array<vec2f, 3>(vec2f(-1.0, -1.0), vec2f(3.0, -1.0), vec2f(-1.0, 3.0));
-  var o: VsOut;
-  o.pos = vec4f(p[vi], 0.0, 1.0);
-  o.uv = vec2f((p[vi].x + 1.0) * 0.5, 1.0 - (p[vi].y + 1.0) * 0.5);
-  return o;
-}
-@group(0) @binding(0) var src_tex: texture_2d<f32>;
-@group(0) @binding(1) var src_sampler: sampler;
-@fragment fn fs(in: VsOut) -> @location(0) vec4f {
-  return textureSample(src_tex, src_sampler, in.uv);
-}
-)WGSL";
-
-struct BlitState {
-    WGPUShaderModule shader = nullptr;
-    WGPURenderPipeline pipeline = nullptr;
-    WGPUBindGroupLayout layout = nullptr;
-    WGPUSampler sampler = nullptr;
-    WGPUTextureFormat target_format = WGPUTextureFormat_Undefined;
-    bool attempted = false;
+struct RTex {
+    bool created = false;
     bool failed = false;
+    bool depth = false;
+    bool filterable = false;
+    bool full = false;  // created with render-attachment/copy/storage usage (not sample-only)
+    int texClass = 0;   // 0 float, 1 sint, 2 uint, 3 depth/stencil
+    bool touched = false;
+    bool uploadedOnce = false;
+    uint32_t w = 0, h = 0, layers = 0, mips = 1;
+    std::string format;
+};
+
+struct AttrState {
+    int format = 0, stream = 0;
+    ptrdiff_t offset = 0;
 };
 
 struct GpuState {
-    std::mutex mu;                 // protects backend state for the GPU worker
-    WGPUInstance instance = nullptr;
-    WGPUAdapter adapter = nullptr;
-    WGPUDevice device = nullptr;
-    WGPUQueue queue = nullptr;
-    WGPUSurface surface = nullptr;
-    WGPUTextureFormat surface_format = WGPUTextureFormat_BGRA8Unorm;
-    int surface_w = 0, surface_h = 0;
-    bool init_attempted = false;
-    bool ready = false;
-    bool failed = false;
-    bool presenter_mode = false;
-    BlitState blit;
-    std::unordered_map<Texture*, TexGpuNode> textures;
-    std::vector<PendingClear> pending_clears;
+    std::mutex mu;
+    Batch batch;
+    uint64_t last_flush_ms = 0;
+    bool warned_no_bc = false;
+    std::atomic<uint64_t> serial{0}, submits{0}, presents{0}, clears{0}, draws{0}, ops{0};
 
-    // Replay state (persists across command lists like the console's GPU state).
+    // replay state (persists across command lists like the console's GPU state)
     Ref<Texture> color_target[8];
-    Ref<Texture> depth_target;
+    TextureViewInfo color_view[8];
+    bool color_has_view[8] = {};
     uint32_t color_targets = 0;
-    bool window_modes_set = false;
+    Ref<Texture> depth_target;
+    TextureViewInfo depth_view;
+    bool depth_has_view = false;
+    Ref<Program> bound_program;
+    Ref<TexturePool> tpool;
+    Ref<SamplerPool> spool;
+    BufRange vtx[16], ubo[6][16], ssbo[6][16];
+    uint64_t tex[6][64] = {};
+    uint64_t img[6][16] = {};
+    AttrState attr[16];
+    uint32_t attr_count = 0;
+    VertexStreamInfo stream[16];
+    uint32_t stream_count = 0;
+    BlendInfo blend[8];
+    ColorInfo color;
+    ChannelMaskInfo chmask;
+    DepthStencilInfo ds;
+    PolygonInfo poly;
+    MultisampleInfo ms;
+    float vp[16][4] = {};
+    uint32_t nvp = 0;
+    int32_t sc[16][4] = {};
+    uint32_t nsc = 0;
+    float dr[16][2] = {};
+    uint32_t ndr = 0;
+    uint32_t stencil_ref[2] = {0, 0}, stencil_vmask[2] = {0xff, 0xff}, stencil_wmask[2] = {0xff, 0xff};
+    float blend_color[4] = {};
+    float alpha_ref = 0, line_width = 1, point_size = 1;
+    float bias_factor = 0, bias_units = 0, bias_clamp = 0;
+    uint32_t sample_mask = 0xffffffffu;
+    bool rasterizer_discard = false, depth_clamp = false, prim_restart = false;
+    uint32_t restart_index = 0;
+    uint8_t push_gfx[8][256] = {};
+    uint8_t push_cmp[8 * 256] = {};
+    std::unordered_map<Texture*, ClearState> clear_by_texture;
     int window_origin = 0, depth_mode = 0;
 
-    std::unordered_map<Texture*, ClearState> clear_by_texture;
-    std::atomic<uint64_t> serial{0};
-    std::atomic<uint64_t> submits{0};
-    std::atomic<uint64_t> presents{0};
-    std::atomic<uint64_t> clears{0};
-    std::atomic<uint64_t> ops{0};
+    std::unordered_map<uint32_t, RTex> rtex;
+    struct PoolSyncState {
+        uint64_t t_uid = 0, t_ver = ~0ull, t_seen = 0;
+        uint64_t s_uid = 0, s_ver = ~0ull, s_seen = 0;
+        bool has_tpool = false, has_spool = false;
+    };
+    std::unordered_map<const void*, PoolSyncState> pool_sync;
+    std::unordered_map<uint32_t, Ref<Texture>> table_textures;   // textures placed in the page resource table
+    std::unordered_set<uint32_t> table_rt_dirty;                  // table textures rendered to since last tableTex
+    std::mutex dirty_mu;
+    std::vector<Texture*> dirty_queue;
+    std::unordered_map<std::string, uint32_t> pipelines;
+    std::unordered_set<std::string> shaders_sent;
+    std::unordered_set<std::string> gpu_buf_dirty;   // storage buffer ranges the GPU wrote (persistent page-side buffers hold the data)
+    std::unordered_set<uint32_t> depth_target_ids;   // textures ever bound as a depth attachment
+    uint32_t next_pipeline = 1;
+    std::unordered_map<std::string, bool> logged_once;
+
+    struct Stats {
+        uint64_t start_ms = 0, next_dump_ms = 0;
+        uint64_t op_counts[static_cast<int>(Op::Count)] = {};
+        uint64_t draws = 0, draws_sent = 0;
+        std::map<std::string, uint64_t> draws_by_shaders;
+        std::map<std::string, uint64_t> disp_by_pipe;
+        std::map<std::string, uint64_t> skip_reasons;
+        std::map<std::string, uint64_t> tex_formats;
+        uint64_t uploads = 0, pipelines = 0, uploadBytes = 0, drawBytes = 0;
+        bool bindings_printed = false;
+        std::unordered_map<std::string, const ShaderInfo*> stages;
+    } st;
 };
 
 GpuState& S() {
-    static GpuState* s = new GpuState();   // intentionally leaked: lives for the process/wasm
+    static GpuState* s = new GpuState();
     return *s;
 }
 
-bool ensure_device_locked() {
-    GpuState& g = S();
-    if (g.ready) return true;
-    if (g.init_attempted) return false;
-    g.init_attempted = true;
-    if (!nx_wgpu_worker_device_available()) {
-        // The page presenter owns the WebGPU device/canvas: the blocking wasm main worker sends
-        // present frames over BroadcastChannel (presenter.js renders them on the page event loop).
-        g.presenter_mode = true;
-        NXLOG_I(kTag, "WebGPU page presenter mode (wasm main worker has no local device; frames go to BroadcastChannel)");
-        return false;
+uint64_t mono_ms() {
+    return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
+                                     std::chrono::steady_clock::now().time_since_epoch())
+                                     .count());
+}
+
+void once_log(GpuState& g, const std::string& key, const char* fmt, ...) {
+    if (g.logged_once.count(key)) return;
+    g.logged_once[key] = true;
+    char buf[1024];
+    va_list ap;
+    va_start(ap, fmt);
+    std::vsnprintf(buf, sizeof buf, fmt, ap);
+    va_end(ap);
+    NXLOG_I(kTag, "%s", buf);
+}
+
+void guest_read_logged(GpuState& g, int line, uint64_t addr, void* dst, size_t n) {
+    if (addr < 0x100000000ull) {
+        once_log(g, "badread:" + std::to_string(line) + ":" + std::to_string(addr),
+                 "guest_read invalid addr=0x%llx len=%zu at line %d", static_cast<unsigned long long>(addr), n, line);
+        if (n) std::memset(dst, 0, n);
+        return;
     }
-    g.device = nx_wgpu_import_device();
-    if (!g.device) {
-        g.failed = true;
-        NXLOG_W(kTag, "no preinitialized WebGPU device (run with web/c2/wg_pre.js + wg_post.js and the transferred canvas); rendering falls back to clears only");
-        return false;
+    nx_guest_read(addr, dst, n);
+}
+#define GREED(g, a, d, n) guest_read_logged(g, __LINE__, (a), (d), (n))
+void guest_write_logged(GpuState& g, int line, uint64_t addr, const void* src, size_t n) {
+    if (addr < 0x100000000ull) {
+        once_log(g, "badwrite:" + std::to_string(line) + ":" + std::to_string(addr),
+                 "guest_write invalid addr=0x%llx len=%zu at line %d", static_cast<unsigned long long>(addr), n, line);
+        return;
     }
-    g.adapter = nx_wgpu_import_adapter();
-    g.queue = wgpuDeviceGetQueue(g.device);
-    g.instance = wgpuCreateInstance(nullptr);
-    if (!g.instance) {
-        g.failed = true;
-        NXLOG_W(kTag, "wgpuCreateInstance failed");
-        return false;
-    }
-    WGPUSurfaceDescriptor sd = WGPU_SURFACE_DESCRIPTOR_INIT;
-    WGPUEmscriptenSurfaceSourceCanvasHTMLSelector sel = WGPU_EMSCRIPTEN_SURFACE_SOURCE_CANVAS_HTML_SELECTOR_INIT;
-    sel.selector = sv("#canvas");
-    sd.nextInChain = &sel.chain;
-    g.surface = wgpuInstanceCreateSurface(g.instance, &sd);
-    if (!g.surface) {
-        g.failed = true;
-        NXLOG_W(kTag, "wgpuInstanceCreateSurface(#canvas) failed; rendering falls back to clears only");
-        return false;
-    }
-    g.surface_format = static_cast<WGPUTextureFormat>(nx_wgpu_preferred_format());
-    g.ready = true;
-    NXLOG_I(kTag, "WebGPU back end ready: device=%p adapter=%p surface=%p format=%d", static_cast<void*>(g.device),
-            static_cast<void*>(g.adapter), static_cast<void*>(g.surface), static_cast<int>(g.surface_format));
+    nx_guest_write(addr, src, n);
+}
+#define GWRITE(g, a, s, n) guest_write_logged(g, __LINE__, (a), (s), (n))
+
+// ---- WGSL variable declarations (Tint output is one global per line) --------------------------------------------
+struct WgslVar {
+    uint32_t group = 0, binding = 0;
+    std::string name;
+    std::string space;   // "", "uniform", "storage" / "storage, read" / "storage, read_write"
+    std::string type;    // "tint_symbol_10", "texture_2d<f32>", "sampler", ...
+};
+
+bool parse_u32_prefix(const std::string& s, size_t& p, uint32_t& out) {
+    size_t q = p;
+    uint64_t v = 0;
+    bool any = false;
+    while (q < s.size() && s[q] >= '0' && s[q] <= '9') { v = v * 10 + (s[q] - '0'); ++q; any = true; }
+    if (!any) return false;
+    if (q < s.size() && (s[q] == 'u' || s[q] == 'U')) ++q;
+    p = q;
+    out = static_cast<uint32_t>(v);
     return true;
 }
 
-WGPUTextureFormat wgpu_format_of(int nvn_format) {
-    switch (nvn_format) {
-    case NVN_FORMAT_RGBA8: return WGPUTextureFormat_RGBA8Unorm;
-    case NVN_FORMAT_RGBA8_SRGB: return WGPUTextureFormat_RGBA8UnormSrgb;
-    case NVN_FORMAT_RGB10A2: return WGPUTextureFormat_RGB10A2Unorm;
-    case NVN_FORMAT_R11G11B10F: return WGPUTextureFormat_RGBA16Float;   // WebGPU core has no R11G11B10UFloat; clear/blit stand-in
-    case NVN_FORMAT_RGBA16F: return WGPUTextureFormat_RGBA16Float;
-    case NVN_FORMAT_RGBA32F: return WGPUTextureFormat_RGBA32Float;
-    case NVN_FORMAT_R8: return WGPUTextureFormat_R8Unorm;
-    case NVN_FORMAT_RG8: return WGPUTextureFormat_RG8Unorm;
-    default: return WGPUTextureFormat_Undefined;
-    }
-}
-
-void destroy_gpu_texture_node(GpuState& g, TexGpuNode& n) {
-    if (n.bind_group) { wgpuBindGroupRelease(n.bind_group); n.bind_group = nullptr; }
-    if (n.sample_view) { wgpuTextureViewRelease(n.sample_view); n.sample_view = nullptr; }
-    if (n.render_view) { wgpuTextureViewRelease(n.render_view); n.render_view = nullptr; }
-    if (n.tex) { wgpuTextureRelease(n.tex); n.tex = nullptr; }
-    (void)g;
-}
-
-TexGpuNode* ensure_gpu_texture_locked(GpuState& g, Texture* t) {
-    if (!t || !g.ready) return nullptr;
-    const uint32_t w = static_cast<uint32_t>(t->b.width > 0 ? t->b.width : 0);
-    const uint32_t h = static_cast<uint32_t>(t->b.height > 0 ? t->b.height : 0);
-    const WGPUTextureFormat fmt = wgpu_format_of(t->b.format);
-    if (fmt == WGPUTextureFormat_Undefined || w == 0 || h == 0) {
-        static std::atomic<uint32_t> logged{0};
-        if (logged.fetch_add(1, std::memory_order_relaxed) < 8)
-            NXLOG_W(kTag, "no WebGPU texture for NVN format %d (%ux%u, id %u): unsupported by this slice", t->b.format, w, h, t->id);
-        return nullptr;
-    }
-    auto it = g.textures.find(t);
-    if (it != g.textures.end() && it->second.tex && it->second.width == w && it->second.height == h && it->second.format == fmt)
-        return &it->second;
-    TexGpuNode fresh;
-    fresh.width = w;
-    fresh.height = h;
-    fresh.format = fmt;
-    fresh.keep = Ref<Texture>::share(t);
-    WGPUTextureDescriptor td = WGPU_TEXTURE_DESCRIPTOR_INIT;
-    td.label = sv("nxrt nvn texture");
-    td.usage = WGPUTextureUsage_RenderAttachment | WGPUTextureUsage_TextureBinding | WGPUTextureUsage_CopySrc | WGPUTextureUsage_CopyDst;
-    td.dimension = WGPUTextureDimension_2D;
-    td.size.width = w;
-    td.size.height = h;
-    td.size.depthOrArrayLayers = 1;
-    td.format = fmt;
-    td.mipLevelCount = 1;
-    td.sampleCount = 1;
-    fresh.tex = wgpuDeviceCreateTexture(g.device, &td);
-    if (!fresh.tex) {
-        static std::atomic<uint32_t> logged{0};
-        if (logged.fetch_add(1, std::memory_order_relaxed) < 8)
-            NXLOG_W(kTag, "wgpuDeviceCreateTexture failed for texture id %u %ux%u format %d", t->id, w, h, static_cast<int>(fmt));
-        return nullptr;
-    }
-    WGPUTextureViewDescriptor rv = WGPU_TEXTURE_VIEW_DESCRIPTOR_INIT;
-    rv.format = fmt;
-    rv.dimension = WGPUTextureViewDimension_2D;
-    rv.mipLevelCount = 1;
-    rv.arrayLayerCount = 1;
-    rv.aspect = WGPUTextureAspect_All;
-    rv.usage = WGPUTextureUsage_RenderAttachment;
-    fresh.render_view = wgpuTextureCreateView(fresh.tex, &rv);
-    WGPUTextureViewDescriptor svd = WGPU_TEXTURE_VIEW_DESCRIPTOR_INIT;
-    svd.format = fmt;
-    svd.dimension = WGPUTextureViewDimension_2D;
-    svd.mipLevelCount = 1;
-    svd.arrayLayerCount = 1;
-    svd.aspect = WGPUTextureAspect_All;
-    svd.usage = WGPUTextureUsage_TextureBinding;
-    fresh.sample_view = wgpuTextureCreateView(fresh.tex, &svd);
-    if (!fresh.render_view || !fresh.sample_view) {
-        NXLOG_W(kTag, "wgpuTextureCreateView failed for texture id %u", t->id);
-        destroy_gpu_texture_node(g, fresh);
-        return nullptr;
-    }
-    if (it != g.textures.end()) {
-        destroy_gpu_texture_node(g, it->second);
-        it->second = std::move(fresh);
-        return &it->second;
-    }
-    auto [ins, ok] = g.textures.emplace(t, std::move(fresh));
-    static std::atomic<uint32_t> logged{0};
-    if (logged.fetch_add(1, std::memory_order_relaxed) < 8)
-        NXLOG_I(kTag, "created WebGPU texture for NVN texture id %u: %ux%u format %d", t->id, w, h, static_cast<int>(fmt));
-    return ok ? &ins->second : nullptr;
-}
-
-void clear_gpu_texture_locked(GpuState& g, TexGpuNode& n, const float rgba[4]) {
-    WGPUCommandEncoderDescriptor ced = WGPU_COMMAND_ENCODER_DESCRIPTOR_INIT;
-    WGPUCommandEncoder enc = wgpuDeviceCreateCommandEncoder(g.device, &ced);
-    if (!enc) return;
-    WGPURenderPassColorAttachment att = WGPU_RENDER_PASS_COLOR_ATTACHMENT_INIT;
-    att.view = n.render_view;
-    att.loadOp = WGPULoadOp_Clear;
-    att.storeOp = WGPUStoreOp_Store;
-    att.clearValue.r = rgba[0];
-    att.clearValue.g = rgba[1];
-    att.clearValue.b = rgba[2];
-    att.clearValue.a = rgba[3];
-    WGPURenderPassDescriptor rp = WGPU_RENDER_PASS_DESCRIPTOR_INIT;
-    rp.colorAttachmentCount = 1;
-    rp.colorAttachments = &att;
-    WGPURenderPassEncoder pass = wgpuCommandEncoderBeginRenderPass(enc, &rp);
-    if (pass) {
-        wgpuRenderPassEncoderEnd(pass);
-        wgpuRenderPassEncoderRelease(pass);
-    }
-    WGPUCommandBufferDescriptor cbd = WGPU_COMMAND_BUFFER_DESCRIPTOR_INIT;
-    WGPUCommandBuffer cmd = wgpuCommandEncoderFinish(enc, &cbd);
-    if (cmd) {
-        wgpuQueueSubmit(g.queue, 1, &cmd);
-        wgpuCommandBufferRelease(cmd);
-    }
-    wgpuCommandEncoderRelease(enc);
-    n.initialized = true;
-}
-
-bool init_blit_locked(GpuState& g) {
-    if (g.blit.attempted) return g.blit.pipeline != nullptr;
-    g.blit.attempted = true;
-    WGPUShaderSourceWGSL wgsl = WGPU_SHADER_SOURCE_WGSL_INIT;
-    wgsl.code = sv(kBlitWgsl);
-    WGPUShaderModuleDescriptor smd = WGPU_SHADER_MODULE_DESCRIPTOR_INIT;
-    wgsl.chain.sType = WGPUSType_ShaderSourceWGSL;
-    smd.nextInChain = &wgsl.chain;
-    smd.label = sv("nxrt blit shader");
-    WGPUShaderModule mod = wgpuDeviceCreateShaderModule(g.device, &smd);
-    if (!mod) {
-        NXLOG_W(kTag, "blit shader creation failed; presenting the clear colour only");
-        return false;
-    }
-    WGPUColorTargetState target = WGPU_COLOR_TARGET_STATE_INIT;
-    target.format = g.surface_format;
-    WGPUFragmentState frag = WGPU_FRAGMENT_STATE_INIT;
-    frag.module = mod;
-    frag.entryPoint = sv("fs");
-    frag.targetCount = 1;
-    frag.targets = &target;
-    WGPURenderPipelineDescriptor rpd = WGPU_RENDER_PIPELINE_DESCRIPTOR_INIT;
-    rpd.label = sv("nxrt blit pipeline");
-    rpd.vertex.module = mod;
-    rpd.vertex.entryPoint = sv("vs");
-    rpd.primitive.topology = WGPUPrimitiveTopology_TriangleList;
-    rpd.primitive.frontFace = WGPUFrontFace_CCW;
-    rpd.primitive.cullMode = WGPUCullMode_None;
-    rpd.multisample.count = 1;
-    rpd.multisample.mask = 0xFFFFFFFFu;
-    rpd.fragment = &frag;
-    WGPURenderPipeline pipe = wgpuDeviceCreateRenderPipeline(g.device, &rpd);
-    if (!pipe) {
-        NXLOG_W(kTag, "blit render pipeline creation failed; presenting the clear colour only");
-        wgpuShaderModuleRelease(mod);
-        return false;
-    }
-    WGPUSamplerDescriptor sd = WGPU_SAMPLER_DESCRIPTOR_INIT;
-    sd.label = sv("nxrt blit sampler");
-    sd.addressModeU = WGPUAddressMode_ClampToEdge;
-    sd.addressModeV = WGPUAddressMode_ClampToEdge;
-    sd.addressModeW = WGPUAddressMode_ClampToEdge;
-    sd.magFilter = WGPUFilterMode_Linear;
-    sd.minFilter = WGPUFilterMode_Linear;
-    sd.mipmapFilter = WGPUMipmapFilterMode_Linear;
-    sd.lodMinClamp = 0.0f;
-    sd.lodMaxClamp = 32.0f;
-    WGPUSampler sampler = wgpuDeviceCreateSampler(g.device, &sd);
-    if (!sampler) {
-        NXLOG_W(kTag, "blit sampler creation failed; presenting the clear colour only");
-        wgpuRenderPipelineRelease(pipe);
-        wgpuShaderModuleRelease(mod);
-        return false;
-    }
-    g.blit.shader = mod;
-    g.blit.pipeline = pipe;
-    g.blit.layout = wgpuRenderPipelineGetBindGroupLayout(pipe, 0);
-    g.blit.sampler = sampler;
-    g.blit.target_format = g.surface_format;
-    NXLOG_I(kTag, "blit render pipeline ready (WGSL, target format %d, layout=%p)", static_cast<int>(g.surface_format),
-            static_cast<void*>(g.blit.layout));
-    return true;
-}
-
-WGPUBindGroup ensure_bind_group_locked(GpuState& g, TexGpuNode& n) {
-    if (n.bind_group) return n.bind_group;
-    if (!g.blit.layout || !g.blit.sampler || !n.sample_view) return nullptr;
-    WGPUBindGroupEntry entries[2] = {WGPU_BIND_GROUP_ENTRY_INIT, WGPU_BIND_GROUP_ENTRY_INIT};
-    entries[0].binding = 0;
-    entries[0].textureView = n.sample_view;
-    entries[1].binding = 1;
-    entries[1].sampler = g.blit.sampler;
-    WGPUBindGroupDescriptor bgd = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
-    bgd.label = sv("nxrt blit bind group");
-    bgd.layout = g.blit.layout;
-    bgd.entryCount = 2;
-    bgd.entries = entries;
-    n.bind_group = wgpuDeviceCreateBindGroup(g.device, &bgd);
-    return n.bind_group;
-}
-
-void clear_state_to_rgba(const P_ClearColor& p, ClearState& out) {
-    out.has = true;
-    out.mask = p.mask;
-    out.kind = static_cast<int>(p.kind);
-    out.from_texture_op = false;
-    if (p.kind == 0) {
-        std::memcpy(out.color, p.value, sizeof out.color);
-    } else if (p.kind == 1) {
-        for (int i = 0; i < 4; ++i) {
-            int32_t iv = 0;
-            std::memcpy(&iv, &p.value[i], sizeof iv);
-            out.color[i] = static_cast<float>(iv);
+void parse_wgsl_vars(const std::string& code, std::vector<WgslVar>& out) {
+    size_t pos = 0;
+    while ((pos = code.find("@group(", pos)) != std::string::npos) {
+        size_t p = pos + 7;
+        uint32_t group = 0, binding = 0;
+        if (!parse_u32_prefix(code, p, group)) { ++pos; continue; }
+        auto skipws = [&] {
+            while (p < code.size() && (code[p] == ' ' || code[p] == '\t' || code[p] == '\n' || code[p] == '\r')) ++p;
+        };
+        skipws();
+        if (p >= code.size() || code[p] != ')') { ++pos; continue; }
+        ++p;
+        skipws();
+        if (code.compare(p, 8, "@binding") != 0) { ++pos; continue; }
+        p += 8;
+        skipws();
+        if (p >= code.size() || code[p] != '(') { ++pos; continue; }
+        ++p;
+        if (!parse_u32_prefix(code, p, binding)) { ++pos; continue; }
+        skipws();
+        if (p >= code.size() || code[p] != ')') { ++pos; continue; }
+        ++p; skipws();
+        if (code.compare(p, 3, "var") != 0) { ++pos; continue; }
+        p += 3;
+        WgslVar v;
+        v.group = group;
+        v.binding = binding;
+        if (p < code.size() && code[p] == '<') {
+            size_t e = code.find('>', p);
+            if (e == std::string::npos) { ++pos; continue; }
+            v.space = code.substr(p + 1, e - p - 1);
+            p = e + 1;
         }
-    } else {
-        for (int i = 0; i < 4; ++i) out.color[i] = static_cast<float>(p.value[i]);
+        skipws();
+        size_t name_begin = p;
+        while (p < code.size() && (std::isalnum(static_cast<unsigned char>(code[p])) || code[p] == '_')) ++p;
+        v.name = code.substr(name_begin, p - name_begin);
+        skipws();
+        if (p >= code.size() || code[p] != ':') { ++pos; continue; }
+        ++p; skipws();
+        size_t type_begin = p;
+        while (p < code.size() && code[p] != ';') ++p;
+        v.type = code.substr(type_begin, p - type_begin);
+        while (!v.type.empty() && (v.type.back() == ' ' || v.type.back() == '\t' || v.type.back() == '\n' || v.type.back() == '\r'))
+            v.type.pop_back();
+        if (!v.name.empty() && !v.type.empty()) out.push_back(v);
+        pos = p;
     }
 }
 
-void clear_state_from_texture(const P_ClearTexture& p, ClearState& out) {
+struct ShaderWgslInfo {
+    bool parsed = false;
+    std::vector<WgslVar> vars;
+    std::vector<const DescriptorBinding*> matched;
+};
+
+std::unordered_map<const ShaderInfo*, ShaderWgslInfo> g_wgsl_info;
+
+const ShaderWgslInfo& wgsl_info(GpuState& g, const ShaderInfo* si) {
+    auto it = g_wgsl_info.find(si);
+    if (it != g_wgsl_info.end() && it->second.parsed) return it->second;
+    ShaderWgslInfo& info = g_wgsl_info[si];
+    info.parsed = true;
+    parse_wgsl_vars(si->wgsl, info.vars);
+    const bool naga = si->wgsl.compare(0, 15, "// nxrt-naga-rt") == 0;
+    for (const WgslVar& v : info.vars) {
+        const DescriptorBinding* hit = nullptr;
+        if (naga) {
+            // Naga WGSL: uniform/storage/fixed-texture variables keep the SPIR-V (set, binding); opaque names.
+            for (const DescriptorBinding& b : si->refl.bindings) {
+                if (b.set == v.group && b.binding == v.binding) { hit = &b; break; }
+            }
+            if (!hit && (v.type == "sampler" || v.type == "sampler_comparison") && v.binding >= 700) {
+                const uint32_t tb = 128u + (v.binding - 700u);
+                for (const DescriptorBinding& b : si->refl.bindings) {
+                    if (b.set == v.group && b.binding == tb &&
+                        (b.type == DescriptorType::CombinedImageSampler || b.type == DescriptorType::SampledImage)) { hit = &b; break; }
+                }
+            }
+        }
+        if (!hit) {
+            for (const DescriptorBinding& b : si->refl.bindings) {
+                if (b.name.empty()) continue;
+                if (b.name == v.name) {
+                    if (b.used) { hit = &b; break; }
+                    if (!hit) hit = &b;
+                }
+            }
+        }
+        if (!hit) {
+            auto try_suffix = [&](const char* suf) -> const DescriptorBinding* {
+                const size_t n = std::strlen(suf);
+                if (v.name.size() > n && v.name.compare(v.name.size() - n, n, suf) == 0) {
+                    const std::string base = v.name.substr(0, v.name.size() - n);
+                    for (const DescriptorBinding& b : si->refl.bindings)
+                        if (b.name == base &&
+                            (b.type == DescriptorType::CombinedImageSampler || b.type == DescriptorType::SampledImage ||
+                             b.type == DescriptorType::StorageImage))
+                            return &b;
+                }
+                return nullptr;
+            };
+            if (v.type.compare(0, 8, "texture_") == 0) {
+                hit = try_suffix("_image");
+                if (!hit) hit = try_suffix("_texture");
+                if (!hit) hit = try_suffix("_tex");
+            } else if (v.type == "sampler" || v.type == "sampler_comparison") {
+                hit = try_suffix("_sampler");
+                if (!hit) hit = try_suffix("_smp");
+            }
+        }
+        info.matched.push_back(hit);
+        if (!hit && v.name != "nxrt_sids")
+            once_log(g, "wgsl-unmatched:" + si->hash + ":" + v.name,
+                     "WGSL binding %u:%u %s (%s) of stage %s has no reflection match", v.group, v.binding, v.name.c_str(),
+                     v.type.c_str(), si->hash.c_str());
+    }
+    return info;
+}
+
+int nxrt_sids_count(const ShaderInfo* si) {
+    static std::unordered_map<const ShaderInfo*, int> cache;
+    auto it = cache.find(si);
+    if (it != cache.end()) return it->second;
+    int n = 0;
+    const size_t p = si->wgsl.find("// nxrt-sampler-sids ");
+    if (p != std::string::npos && p < 64) n = std::atoi(si->wgsl.c_str() + p + 21);
+    cache[si] = n;
+    return n;
+}
+
+std::string view_dim_of_texture_type(const std::string& rawType) {
+    std::string type = rawType;
+    if (type.compare(0, 16, "texture_storage_") == 0) type = "texture_" + type.substr(16);
+    if (type.find("texture_cube_array") != std::string::npos) return "cube-array";
+    if (type.find("texture_cube") != std::string::npos) return "cube";
+    if (type.find("texture_3d") != std::string::npos) return "3d";
+    if (type.find("texture_2d_array") != std::string::npos) return "2d-array";
+    if (type.find("texture_1d_array") != std::string::npos) return "1d-array";
+    if (type.find("texture_1d") != std::string::npos) return "1d";
+    return "2d";
+}
+
+bool texture_type_is_depth(const std::string& type) { return type.compare(0, 14, "texture_depth_") == 0; }
+
+std::string wgsl_texture_scalar(const std::string& type) {
+    if (type.find("<i32>") != std::string::npos) return "sint";
+    if (type.find("<u32>") != std::string::npos) return "uint";
+    return "float";
+}
+
+// ---- remote texture management ------------------------------------------------------------------------------------
+int wgpu_fmt_class(const std::string& f) {
+    if (f.find("depth") != std::string::npos || f.find("stencil") != std::string::npos) return 3;
+    if (f.size() >= 4 && f.compare(f.size() - 4, 4, "uint") == 0) return 2;
+    if (f.size() >= 4 && f.compare(f.size() - 4, 4, "sint") == 0) return 1;
+    return 0;
+}
+
+bool wgpu_fmt_compressed(const std::string& f) {
+    return f.compare(0, 2, "bc") == 0 || f.compare(0, 3, "etc") == 0 || f.compare(0, 4, "astc") == 0;
+}
+
+bool ensure_remote_tex_shape(GpuState& g, Texture* t, const std::string& fmt, uint32_t w, uint32_t h, uint32_t depthOrLayers,
+                             uint32_t mips, bool is3d, bool depth, bool filterable, bool fullWanted) {
+    if (wgpu_fmt_compressed(fmt)) {   // WebGPU block-compressed textures need block-aligned base size; use mip 0 only
+        w = (w + 3u) & ~3u;
+        h = (h + 3u) & ~3u;
+        mips = 1;
+    }
+    RTex& rt = g.rtex[t->id];
+    const bool wantFull = rt.created ? (rt.full || fullWanted) : fullWanted;
+    if (rt.created && rt.format == fmt && rt.w == w && rt.h == h && rt.layers == depthOrLayers && rt.mips == mips &&
+        rt.full == wantFull)
+        return true;
+    if (rt.created) {
+        char det[256];
+        std::snprintf(det, sizeof det, "tex %u changed: old fmt=%s %ux%u layers=%u mips=%u full=%d depth=%d -> new fmt=%s %ux%u layers=%u mips=%u full=%d is3d=%d fullWanted=%d depthArg=%d",
+                      t->id, rt.format.c_str(), rt.w, rt.h, rt.layers, rt.mips, rt.full ? 1 : 0, rt.depth ? 1 : 0,
+                      fmt.c_str(), w, h, depthOrLayers, mips, wantFull ? 1 : 0, is3d ? 1 : 0, fullWanted ? 1 : 0, depth ? 1 : 0);
+        once_log(g, "texchg:" + std::to_string(t->id), "%s", det);
+    }
+    Batch& b = g.batch;
+    b.open("tex");
+    b.keyu("id", t->id);
+    b.keyu("w", w);
+    b.keyu("h", h);
+    b.key("d").u(is3d ? depthOrLayers : 1);
+    b.key("layers").u(is3d ? 1 : depthOrLayers);
+    b.key("mips").u(mips);
+    b.keys("fmt", fmt);
+    b.key("dim").s(is3d ? "3d" : "2d");
+    b.key("full").b(wantFull);
+    b.close();
+    rt.created = true;
+    rt.failed = false;
+    rt.format = fmt;
+    rt.w = w;
+    rt.h = h;
+    rt.layers = depthOrLayers;   // always the layer/slice count: a 3D texture's slice count is still part of its shape
+    rt.mips = mips;
+    rt.depth = depth;
+    rt.filterable = filterable;
+    rt.full = wantFull;
+    rt.texClass = wgpu_fmt_class(fmt);
+    rt.touched = false;
+    rt.uploadedOnce = false;
+    return true;
+}
+
+RTex* ensure_remote_texture(GpuState& g, Texture* t, bool fullWanted) {
+    if (!t) return nullptr;
+    auto it = g.rtex.find(t->id);
+    if (it != g.rtex.end() && it->second.failed) return nullptr;
+    const FormatInfo* fi = format_info(t->b.format);
+    if (!fi) return nullptr;
+    FmtInfo wi = vk_to_wgpu(fi->vk);
+    if (!wi.name && fi->vk_fallback != VK_FORMAT_UNDEFINED) wi = vk_to_wgpu(fi->vk_fallback);
+    if (!wi.name) {
+        once_log(g, "texfmt:" + std::to_string(t->b.format),
+                 "texture format %s (NVN %d, id %u) has no WebGPU format; texture skipped", fi->name, t->b.format, t->id);
+        RTex& rt = g.rtex[t->id];
+        rt.failed = true;
+        return nullptr;
+    }
+    uint32_t w = static_cast<uint32_t>(t->b.width > 0 ? t->b.width : 1);
+    uint32_t h = static_cast<uint32_t>(t->b.height > 0 ? t->b.height : 1);
+    bool is3d = t->b.target == NVN_TEXTURE_TARGET_3D;
+    uint32_t layers = is3d ? static_cast<uint32_t>(t->b.depth > 0 ? t->b.depth : 1)
+                           : static_cast<uint32_t>(t->layers > 0 ? t->layers : 1);
+    uint32_t mips = static_cast<uint32_t>(t->levels > 0 ? t->levels : 1);
+    if (mips > 16) mips = 16;
+    bool depth = fi->aspect == kAspectDepth || fi->aspect == kAspectDepthStencil;
+    ensure_remote_tex_shape(g, t, wi.name, w, h, layers, mips, is3d, depth, wi.filterable, fullWanted);
+    return &g.rtex[t->id];
+}
+
+void upload_remote_texture(GpuState& g, Texture* t, RTex& rt) {
+    if (rt.depth || rt.failed) return;
+    if (!t->mem && !t->vpool) return;
+    if (rt.uploadedOnce && !t->cpu_dirty.load(std::memory_order_relaxed)) return;
+    if (reinterpret_cast<uint64_t>(t->mem) < 0x100000000ull) {
+        once_log(g, "badmem:" + std::to_string(t->id), "texture %u mem pointer 0x%llx outside guest window; skipped",
+                 t->id, static_cast<unsigned long long>(reinterpret_cast<uint64_t>(t->mem)));
+        rt.failed = true;
+        return;
+    }
+    TexCaps caps;
+    caps.bc = true;
+    caps.astc = false;
+    caps.bc7_transcode = false;
+    PreparedTexture prep;
+    if (!prepare_texture(*t, caps, prep)) {
+        rt.failed = true;
+        rt.uploadedOnce = true;
+        once_log(g, "texprep:" + std::to_string(t->id), "texture %u (NVN fmt %d): prepare_texture failed: %s", t->id, t->b.format,
+                 prep.error.c_str());
+        return;
+    }
+    FmtInfo wi = vk_to_wgpu(prep.format);
+    if (!wi.name) {
+        rt.failed = true;
+        rt.uploadedOnce = true;
+        once_log(g, "texfmt2:" + std::to_string(t->b.format), "texture %u: prepared VkFormat %d (NVN fmt %d) has no WebGPU format",
+                 t->id, static_cast<int>(prep.format), t->b.format);
+        return;
+    }
+    const std::string fmt = wi.name;
+    bool is3d = t->b.target == NVN_TEXTURE_TARGET_3D;
+    uint32_t w = static_cast<uint32_t>(t->b.width);
+    uint32_t h = static_cast<uint32_t>(t->b.height);
+    uint32_t layers = is3d ? static_cast<uint32_t>(t->b.depth > 0 ? t->b.depth : 1)
+                           : static_cast<uint32_t>(prep.layers > 0 ? prep.layers : 1);
+    uint32_t mips = prep.levels > 0 ? prep.levels : 1;
+    ensure_remote_tex_shape(g, t, fmt, w, h, layers, mips, is3d, false, wi.filterable, rt.full);
+    Batch& b = g.batch;
+    size_t sent = 0;
+    for (uint32_t i = 0; i < prep.levels && i < prep.level.size(); ++i) {
+        const PreparedLevel& lv = prep.level[i];
+        if (lv.size == 0 || lv.offset > prep.data.size() || lv.offset + lv.size > prep.data.size()) continue;
+        const uint32_t rows = static_cast<uint32_t>((lv.height + prep.block_h - 1) / prep.block_h);
+        const uint64_t bpr = static_cast<uint64_t>(lv.row_blocks) * prep.block_bytes;
+        const size_t off = b.add(prep.data.data() + lv.offset, static_cast<size_t>(lv.size));
+        b.open("upload");
+        b.keyu("id", t->id);
+        b.keyu("mip", i);
+        b.keyu("w", lv.width);
+        b.keyu("h", lv.height);
+        b.keyu("layers", prep.layers > 0 ? prep.layers : 1);
+        b.keyu("d", lv.depth);
+        b.key("bpr").u(static_cast<uint32_t>(bpr));
+        b.keyu("rpi", rows);
+        b.key("off").u(static_cast<uint32_t>(off));
+        b.key("len").u(static_cast<uint32_t>(lv.size));
+        b.close();
+        sent += static_cast<size_t>(lv.size);
+    }
+    rt.uploadedOnce = true;
+    rt.touched = true;
+    ++g.st.uploads;
+    g.st.uploadBytes += sent;
+    once_log(g, "upl:" + std::to_string(t->id),
+             "UPLOAD id=%u nvnfmt=%d wgslfmt=%s w=%u h=%u layers=%u mips=%u full=%d bytes=%zu",
+             t->id, t->b.format, rt.format.c_str(), t->b.width, t->b.height, t->b.depth > 0 ? t->b.depth : t->layers, t->levels, rt.full ? 1 : 0, sent);
+    t->cpu_dirty.store(false, std::memory_order_relaxed);
+}
+
+RTex* remote_texture_for_use(GpuState& g, Texture* t, bool allowUpload, bool fullWanted = false) {
+    if (!t) return nullptr;
+    if (const FormatInfo* fi = format_info(t->b.format)) {
+        if (fi->astc) {
+            if (!allowUpload) return nullptr;
+            once_log(g, "astc:" + std::to_string(t->b.format), "ASTC texture format %s (id %u) needs CPU decode", fi->name, t->id);
+            return nullptr;
+        }
+    }
+    RTex* rt = ensure_remote_texture(g, t, fullWanted);
+    if (!rt) return nullptr;
+    if (allowUpload) {
+        auto it = g.rtex.find(t->id);
+        if (it != g.rtex.end()) upload_remote_texture(g, t, it->second);
+    }
+    auto it = g.rtex.find(t->id);
+    return it == g.rtex.end() ? nullptr : &it->second;
+}
+
+// ---- clear helpers -------------------------------------------------------------------------------------------------
+template <class P>
+void decode_clear_color(const P& p, ClearState& out) {
     out.has = true;
     out.mask = p.mask;
     out.kind = static_cast<int>(p.kind);
-    out.from_texture_op = true;
     if (p.kind == 0) {
         std::memcpy(out.color, p.value, sizeof out.color);
     } else if (p.kind == 1) {
         for (int i = 0; i < 4; ++i) {
             int32_t iv = 0;
-            std::memcpy(&iv, &p.value[i], sizeof iv);
+            std::memcpy(&iv, &p.value[i], 4);
             out.color[i] = static_cast<float>(iv);
         }
     } else {
@@ -471,26 +822,2892 @@ void note_clear(GpuState& g, Texture* t, ClearState cs, const char* why) {
     if (!t) return;
     g.clears.fetch_add(1, std::memory_order_relaxed);
     cs.serial = g.serial.load(std::memory_order_relaxed);
-    auto it = g.clear_by_texture.find(t);
-    if (it == g.clear_by_texture.end()) {
-        // Keep the texture alive while its clear record is tracked; the map is diagnostic/state for this slice.
-        g.clear_by_texture.emplace(t, cs);
-        it = g.clear_by_texture.find(t);
-    } else {
-        it->second = cs;
-    }
+    g.clear_by_texture[t] = cs;
     static std::atomic<uint32_t> logged{0};
-    const uint32_t n = logged.fetch_add(1, std::memory_order_relaxed);
-    if (n < 24) {
+    if (logged.fetch_add(1, std::memory_order_relaxed) < 10) {
         const char* fn = t->fmt && t->fmt->name ? t->fmt->name : "?";
-        NXLOG_I(kTag, "%s: clear %s (id %u, %dx%d, fmt %s[%d], flags 0x%x%s) -> rgba(%.4f, %.4f, %.4f, %.4f) mask 0x%x kind %d",
-                why, t->is_display ? "display texture" : "texture", t->id, t->b.width, t->b.height, fn, t->b.format,
-                static_cast<unsigned>(t->b.flags), (t->b.flags & NVN_TEXTURE_FLAGS_DISPLAY) ? " DISPLAY" : "",
-                cs.color[0], cs.color[1], cs.color[2], cs.color[3], cs.mask, cs.kind);
+        NXLOG_I(kTag, "%s: clear %s (id %u, %dx%d, fmt %s[%d]) rgba(%.4f, %.4f, %.4f, %.4f) mask 0x%x kind %d", why,
+                t->is_display ? "display texture" : "texture", t->id, t->b.width, t->b.height, fn, t->b.format, cs.color[0],
+                cs.color[1], cs.color[2], cs.color[3], cs.mask, cs.kind);
     }
 }
 
-void walk_list(GpuState& g, const CmdList& list, int depth);
+void emit_color_clear(GpuState& g, uint32_t id, uint32_t mip, uint32_t layer, uint32_t layers, const float rgba[4]) {
+    Batch& b = g.batch;
+    b.open("clearc");
+    b.keyu("id", id);
+    b.keyu("mip", mip);
+    b.keyu("layer", layer);
+    b.keyu("layers", layers);
+    b.keyf("r", rgba[0]);
+    b.keyf("g", rgba[1]);
+    b.keyf("b", rgba[2]);
+    b.keyf("a", rgba[3]);
+    b.close();
+    if (id) g.rtex[id].touched = true;
+}
+
+void emit_depth_clear(GpuState& g, uint32_t id, uint32_t mip, uint32_t layer, uint32_t layers, float depth, bool hasDepth,
+                      uint32_t stencil, bool hasStencil) {
+    Batch& b = g.batch;
+    b.open("cleard");
+    b.keyu("id", id);
+    b.keyu("mip", mip);
+    b.keyu("layer", layer);
+    b.keyu("layers", layers);
+    b.keyf("depth", depth);
+    b.keyu("stencil", stencil);
+    b.keyb("hd", hasDepth);
+    b.keyb("hs", hasStencil);
+    b.close();
+    if (id) g.rtex[id].touched = true;
+}
+
+void emit_sampler(Batch& b, const SamplerInfo& s) {
+    b.js += '[';
+    const bool linear = s.min_filter == NVN_MIN_FILTER_LINEAR || s.min_filter == NVN_MIN_FILTER_LINEAR_MIPMAP_NEAREST ||
+                        s.min_filter == NVN_MIN_FILTER_LINEAR_MIPMAP_LINEAR;
+    b.s(linear ? "linear" : "nearest");
+    b.raw(",");
+    b.s(s.mag_filter == NVN_MAG_FILTER_LINEAR ? "linear" : "nearest");
+    b.raw(",");
+    const bool mipLinear = s.min_filter == NVN_MIN_FILTER_NEAREST_MIPMAP_LINEAR || s.min_filter == NVN_MIN_FILTER_LINEAR_MIPMAP_LINEAR;
+    b.s(mipLinear ? "linear" : "nearest");
+    b.raw(",");
+    auto wrap = [](int w) -> const char* {
+        switch (w) {
+        case NVN_WRAP_MODE_REPEAT: return "repeat";
+        case NVN_WRAP_MODE_MIRRORED_REPEAT: return "mirror-repeat";
+        default: return "clamp-to-edge";
+        }
+    };
+    b.s(wrap(s.wrap_s));
+    b.raw(",");
+    b.s(wrap(s.wrap_t));
+    b.raw(",");
+    b.s(wrap(s.wrap_r));
+    b.raw(",");
+    b.f(s.lod_min < 0 ? 0 : s.lod_min);
+    b.raw(",");
+    b.f(s.lod_max > 32 ? 32 : (s.lod_max < 0 ? 0 : s.lod_max));
+    b.raw(",");
+    double aniso = s.max_anisotropy;
+    if (!(aniso >= 1.0)) aniso = 1.0;
+    if (aniso > 16.0) aniso = 16.0;
+    b.f(aniso);
+    b.raw(",");
+    const char* cmp = "none";
+    if (s.compare_mode == NVN_COMPARE_MODE_COMPARE_R_TO_TEXTURE) {
+        switch (s.compare_func) {
+        case NVN_COMPARE_FUNC_NEVER: cmp = "never"; break;
+        case NVN_COMPARE_FUNC_LESS: cmp = "less"; break;
+        case NVN_COMPARE_FUNC_EQUAL: cmp = "equal"; break;
+        case NVN_COMPARE_FUNC_LEQUAL: cmp = "less-equal"; break;
+        case NVN_COMPARE_FUNC_GREATER: cmp = "greater"; break;
+        case NVN_COMPARE_FUNC_NOTEQUAL: cmp = "not-equal"; break;
+        case NVN_COMPARE_FUNC_GEQUAL: cmp = "greater-equal"; break;
+        default: cmp = "always"; break;
+        }
+    }
+    b.s(cmp);
+    b.raw("]");
+}
+
+struct Frag {
+    std::string s;
+    bool first = true;
+    Frag& key(const char* k) {
+        if (!first) s += ',';
+        first = false;
+        s += '"';
+        s += k;
+        s += "\":";
+        return *this;
+    }
+    Frag& str(const char* k, const std::string& v) { key(k); json_escape(s, v); return *this; }
+    Frag& num(const char* k, long long v) { key(k); s += std::to_string(v); return *this; }
+    Frag& fl(const char* k, double v) {
+        key(k);
+        if (!std::isfinite(v)) v = 0;
+        char b[48];
+        std::snprintf(b, sizeof b, "%.9g", v);
+        s += b;
+        return *this;
+    }
+    Frag& boolean(const char* k, bool v) { key(k); s += v ? "true" : "false"; return *this; }
+    std::string done() const { return "{" + s + "}"; }
+};
+
+struct DrawInput {
+    bool indexed = false;
+    uint32_t mode = 0, count = 0, instances = 0, base_instance = 0, first = 0;
+    uint32_t index_type = 0;
+    uint64_t index_address = 0;
+    int32_t base_vertex = 0;
+};
+
+struct TexHandleRes {
+    Ref<Texture> hold;
+    TextureViewInfo view;
+    bool has_view = false;
+    SamplerInfo smp;
+    bool has_smp = false;
+    uint32_t sid = 0;
+    bool has_tex = false;
+};
+
+int stage_id_of(ShaderStage s) {
+    switch (s) {
+    case ShaderStage::Vertex: return 0;
+    case ShaderStage::Fragment: return 1;
+    case ShaderStage::Compute: return 5;
+    default: return 0;
+    }
+}
+
+const char* compare_name(int v) {
+    switch (v) {
+    case NVN_COMPARE_FUNC_NEVER: return "never";
+    case NVN_COMPARE_FUNC_LESS: return "less";
+    case NVN_COMPARE_FUNC_EQUAL: return "equal";
+    case NVN_COMPARE_FUNC_LEQUAL: return "less-equal";
+    case NVN_COMPARE_FUNC_GREATER: return "greater";
+    case NVN_COMPARE_FUNC_NOTEQUAL: return "not-equal";
+    case NVN_COMPARE_FUNC_GEQUAL: return "greater-equal";
+    case NVN_COMPARE_FUNC_ALWAYS: return "always";
+    default: return "always";
+    }
+}
+
+const char* stencil_op_name(int v) {
+    switch (v) {
+    case NVN_STENCIL_OP_KEEP: return "keep";
+    case NVN_STENCIL_OP_ZERO: return "zero";
+    case NVN_STENCIL_OP_REPLACE: return "replace";
+    case NVN_STENCIL_OP_INCR: return "increment-clamp";
+    case NVN_STENCIL_OP_DECR: return "decrement-clamp";
+    case NVN_STENCIL_OP_INVERT: return "invert";
+    case NVN_STENCIL_OP_INCR_WRAP: return "increment-wrap";
+    case NVN_STENCIL_OP_DECR_WRAP: return "decrement-wrap";
+    default: return "keep";
+    }
+}
+
+void resolve_tex_handle(GpuState& g, int stageId, const DescriptorBinding& rb, TexHandleRes& out) {
+    uint64_t handle = 0;
+    switch (rb.nvn.source) {
+    case NvnSource::SamplerBinding: {
+        const int idx = rb.nvn.index;
+        if (stageId >= 0 && stageId < 6 && idx >= 0 && idx < 64) handle = g.tex[stageId][idx];
+        break;
+    }
+    case NvnSource::HandleInUniform: {
+        const int bank = rb.nvn.bank - 3;
+        const int word = rb.nvn.word;
+        if (stageId >= 0 && stageId < 6 && bank >= 0 && bank < 16 && word >= 0) {
+            const BufRange& u = g.ubo[stageId][bank];
+            if (u.addr && static_cast<uint64_t>(word + 1) * 4 <= u.size) {
+                uint32_t w = 0;
+                GREED(g, u.addr + static_cast<uint64_t>(word) * 4, &w, 4);
+                handle = w;
+            }
+        }
+        break;
+    }
+    case NvnSource::ImageBinding: {
+        const int idx = rb.nvn.index;
+        if (stageId >= 0 && stageId < 6 && idx >= 0 && idx < 16) handle = g.img[stageId][idx];
+        break;
+    }
+    default: break;
+    }
+    const uint32_t tid = handle_texture_id(handle), sid = handle_sampler_id(handle);
+    out.sid = sid;
+    if (g.tpool) {
+        std::shared_lock<std::shared_mutex> lk(g.tpool->lock);
+        if (tid < static_cast<uint32_t>(g.tpool->count) && tid < g.tpool->entries.size()) {
+            const TexturePool::Entry& e = g.tpool->entries[tid];
+            if (e.used && e.tex) {
+                out.hold = Ref<Texture>::share(e.tex.get());
+                out.view = e.view;
+                out.has_view = e.has_view;
+                out.has_tex = true;
+            }
+        }
+    }
+    if (sid != 0 && g.spool) {
+        std::shared_lock<std::shared_mutex> lk(g.spool->lock);
+        if (sid < static_cast<uint32_t>(g.spool->count) && sid < g.spool->entries.size() && sid < g.spool->used.size() &&
+            g.spool->used[sid]) {
+            out.smp = g.spool->entries[sid];
+            out.has_smp = true;
+        }
+    }
+}
+
+std::vector<uint32_t> convert_prim_indices(int conv, const std::vector<uint32_t>& in) {
+    std::vector<uint32_t> out;
+    const size_t n = in.size();
+    switch (conv) {
+    case 1:   // TRIANGLE_FAN / POLYGON
+        for (size_t i = 1; i + 1 < n; ++i) {
+            out.push_back(in[0]);
+            out.push_back(in[i]);
+            out.push_back(in[i + 1]);
+        }
+        break;
+    case 2:   // QUADS
+        for (size_t i = 0; i + 3 < n; i += 4) {
+            out.push_back(in[i]); out.push_back(in[i + 1]); out.push_back(in[i + 2]);
+            out.push_back(in[i]); out.push_back(in[i + 2]); out.push_back(in[i + 3]);
+        }
+        break;
+    case 3:   // QUAD_STRIP
+        for (size_t i = 0; i + 3 < n; i += 2) {
+            out.push_back(in[i]); out.push_back(in[i + 1]); out.push_back(in[i + 2]);
+            out.push_back(in[i + 2]); out.push_back(in[i + 1]); out.push_back(in[i + 3]);
+        }
+        break;
+    case 4:   // LINE_LOOP
+        out = in;
+        if (!in.empty()) out.push_back(in[0]);
+        break;
+    default:
+        out = in;
+        break;
+    }
+    return out;
+}
+
+struct LBind {
+    uint32_t g = 0, b = 0;
+    WgslVar var;
+    const ShaderInfo* sh = nullptr;
+    int stageId = 0;
+    const DescriptorBinding* refl = nullptr;
+    int vis = 0;
+};
+
+void add_stage_binds(GpuState& g, const ShaderInfo* sh, int stageId, int visBit,
+                     std::map<std::pair<uint32_t, uint32_t>, LBind>& merged) {
+    const ShaderWgslInfo& wi = wgsl_info(g, sh);
+    for (size_t i = 0; i < wi.vars.size(); ++i) {
+        const WgslVar& v = wi.vars[i];
+        auto key = std::make_pair(v.group, v.binding);
+        auto it = merged.find(key);
+        if (it == merged.end()) {
+            LBind lb;
+            lb.g = v.group;
+            lb.b = v.binding;
+            lb.var = v;
+            lb.sh = sh;
+            lb.stageId = stageId;
+            lb.refl = wi.matched[i];
+            lb.vis = visBit;
+            merged.emplace(key, lb);
+        } else {
+            it->second.vis |= visBit;
+        }
+    }
+}
+
+void skip_draw(GpuState& g, const std::string& reason) {
+    ++g.st.skip_reasons[reason];
+    static std::unordered_map<std::string, bool> logged;
+    if (!logged[reason]) {
+        logged[reason] = true;
+        NXLOG_I(kTag, "draw skipped: %s (first time)", reason.c_str());
+    }
+}
+
+const char* cull_name(int face) {
+    switch (face) {
+    case NVN_FACE_FRONT: return "front";
+    case NVN_FACE_BACK: return "back";
+    default: return "none";
+    }
+}
+
+bool program_uses_resource_table(const Program* prog) {
+    if (!prog) return false;
+    for (int k = 0; k < 2; ++k) {
+        const ShaderInfo* si = prog->stage[k];
+        if (!si) continue;
+        if (si->wgsl.find("getResource<") != std::string::npos) return true;
+        for (const DescriptorBinding& b : si->refl.bindings) {
+            if (b.nvn.source == NvnSource::TexturePoolArray || b.nvn.source == NvnSource::SamplerPoolArray) return true;
+        }
+    }
+    return false;
+}
+
+void emit_table_texture(GpuState& g, Texture* t) {
+    if (!t) return;
+    RTex* rt = remote_texture_for_use(g, t, true, false);
+    if (!rt) return;
+    const char* dim = "2d";
+    if (t->b.target == NVN_TEXTURE_TARGET_CUBEMAP || t->b.target == NVN_TEXTURE_TARGET_CUBEMAP_ARRAY) dim = "cube";
+    else if (t->b.target == NVN_TEXTURE_TARGET_3D) dim = "3d";
+    Batch& b = g.batch;
+    b.open("tableTex");
+    b.keyu("id", t->id);
+    b.key("dim").s(dim);
+    b.close();
+    g.table_textures[t->id] = Ref<Texture>::share(t);
+    g.table_rt_dirty.erase(t->id);
+}
+
+void emit_table_sampler(GpuState& g, uint32_t sid, const SamplerInfo& s) {
+    Batch tmp;
+    emit_sampler(tmp, s);
+    Batch& b = g.batch;
+    b.open("tableSmp");
+    b.keyu("slot", 61440u + sid);
+    b.key("smp").raw(tmp.js.c_str());
+    b.close();
+}
+
+void sync_pools_for_table(GpuState& g) {
+    if (g.tpool) {
+        TexturePool* tp = g.tpool.get();
+        std::shared_lock<std::shared_mutex> lk(tp->lock);
+        GpuState::PoolSyncState& ps = g.pool_sync[tp];
+        if (!ps.has_tpool || ps.t_uid != tp->uid) {
+            ps.has_tpool = true;
+            ps.t_uid = tp->uid;
+            ps.t_ver = ~0ull;
+        }
+        if (ps.t_ver != tp->version) {
+            auto full_scan = [&] {
+                const int n = std::min<int>(tp->count, static_cast<int>(tp->entries.size()));
+                for (int i = 0; i < n; ++i) {
+                    const TexturePool::Entry& e = tp->entries[i];
+                    if (e.used && e.tex) emit_table_texture(g, e.tex.get());
+                }
+            };
+            if (ps.t_ver == ~0ull) {
+                full_scan();
+            } else {
+                const uint64_t diff = tp->version - ps.t_ver;
+                const uint64_t avail = tp->changes.size() >= ps.t_seen ? tp->changes.size() - ps.t_seen : 0;
+                if (diff == avail && ps.t_seen <= tp->changes.size()) {
+                    for (uint64_t k = ps.t_seen; k < tp->changes.size(); ++k) {
+                        const uint32_t id = tp->changes[k];
+                        if (id >= static_cast<uint32_t>(tp->count) || id >= tp->entries.size()) continue;
+                        const TexturePool::Entry& e = tp->entries[id];
+                        if (e.used && e.tex) emit_table_texture(g, e.tex.get());
+                    }
+                } else {
+                    full_scan();
+                }
+            }
+            ps.t_seen = tp->changes.size();
+            ps.t_ver = tp->version;
+        }
+    }
+    if (g.spool) {
+        SamplerPool* sp = g.spool.get();
+        std::shared_lock<std::shared_mutex> lk(sp->lock);
+        GpuState::PoolSyncState& ps = g.pool_sync[sp];
+        if (!ps.has_spool || ps.s_uid != sp->uid) {
+            ps.has_spool = true;
+            ps.s_uid = sp->uid;
+            ps.s_ver = ~0ull;
+        }
+        if (ps.s_ver != sp->version) {
+            auto full_scan = [&] {
+                const int n = std::min<int>(sp->count, static_cast<int>(sp->entries.size()));
+                for (int i = 0; i < n; ++i)
+                    if (i < static_cast<int>(sp->used.size()) && sp->used[i]) emit_table_sampler(g, static_cast<uint32_t>(i), sp->entries[i]);
+            };
+            if (ps.s_ver == ~0ull) {
+                full_scan();
+            } else {
+                const uint64_t diff = sp->version - ps.s_ver;
+                const uint64_t avail = sp->changes.size() >= ps.s_seen ? sp->changes.size() - ps.s_seen : 0;
+                if (diff == avail && ps.s_seen <= sp->changes.size()) {
+                    for (uint64_t k = ps.s_seen; k < sp->changes.size(); ++k) {
+                        const uint32_t id = sp->changes[k];
+                        if (id >= static_cast<uint32_t>(sp->count) || id >= sp->entries.size() || id >= sp->used.size()) continue;
+                        if (sp->used[id]) emit_table_sampler(g, id, sp->entries[id]);
+                    }
+                } else {
+                    full_scan();
+                }
+            }
+            ps.s_seen = sp->changes.size();
+            ps.s_ver = sp->version;
+        }
+    }
+    if (!g.table_rt_dirty.empty()) {
+        std::vector<uint32_t> ids(g.table_rt_dirty.begin(), g.table_rt_dirty.end());
+        g.table_rt_dirty.clear();
+        for (uint32_t id : ids) {
+            Batch& b = g.batch;
+            b.open("tableTex");
+            b.keyu("id", id);
+            b.close();
+        }
+    }
+}
+
+void drain_dirty_queue(GpuState& g) {
+    std::vector<Texture*> q;
+    {
+        std::lock_guard<std::mutex> lk(g.dirty_mu);
+        q.swap(g.dirty_queue);
+    }
+    for (Texture* t : q) {
+        if (!t) continue;
+        auto it = g.table_textures.find(t->id);
+        if (it == g.table_textures.end() || it->second.get() != t) continue;
+        auto rit = g.rtex.find(t->id);
+        if (rit != g.rtex.end()) upload_remote_texture(g, t, rit->second);
+        Batch& b = g.batch;
+        b.open("tableTex");
+        b.keyu("id", t->id);
+        b.close();
+    }
+}
+
+
+// ---- depth-as-float sampling specialization ------------------------------------------------------------------
+// NVN lets a shader sample a DEPTH32F texture through an ordinary float texture binding (texture_2d<f32> + textureSample).
+// WebGPU does not allow a depth format texture in a float binding, so such shaders get a per-binding variant that declares
+// the variable as texture_depth_2d and replaces textureSample/Level with a manual textureLoad filter helper.
+std::string trim_copy_str(const std::string& s) {
+    size_t a = 0, b = s.size();
+    while (a < b && (s[a] == ' ' || s[a] == '\t' || s[a] == '\r' || s[a] == '\n')) ++a;
+    while (b > a && (s[b - 1] == ' ' || s[b - 1] == '\t' || s[b - 1] == '\r' || s[b - 1] == '\n')) --b;
+    return s.substr(a, b - a);
+}
+
+std::string strip_ws_str(const std::string& s) {
+    std::string o;
+    o.reserve(s.size());
+    for (unsigned char c : s)
+        if (c != ' ' && c != '\t' && c != '\r' && c != '\n') o += static_cast<char>(c);
+    return o;
+}
+
+uint64_t fnv1a64_str(const std::string& s) {
+    uint64_t h = 1469598103934665603ull;
+    for (unsigned char c : s) { h ^= c; h *= 1099511628211ull; }
+    return h;
+}
+
+// WebGPU limits uniform buffers per shader stage to 12.  An nvn shader with many constant buffers can be moved to
+// read-only storage buffers instead, but only when its WGSL struct has the same layout in both address spaces (a single
+// array of vec4: uniform and storage both use a 16-byte stride).
+bool uniform_type_storage_safe(const ShaderInfo* si, const std::string& type) {
+    if (!si) return false;
+    const std::string pat = "struct " + type;
+    const size_t p = si->wgsl.find(pat);
+    if (p == std::string::npos) return false;
+    const size_t b = si->wgsl.find('{', p + pat.size());
+    if (b == std::string::npos) return false;
+    const size_t e = si->wgsl.find('}', b);
+    if (e == std::string::npos) return false;
+    std::string body = strip_ws_str(si->wgsl.substr(b + 1, e - b - 1));
+    if (!body.empty() && body.back() == ',') body.pop_back();
+    const size_t colon = body.find(':');
+    if (colon == std::string::npos) return false;
+    const std::string ty = body.substr(colon + 1);
+    if (ty.compare(0, 11, "array<vec4<") != 0) return false;
+    int depth = 0;
+    for (size_t i = 0; i < ty.size(); ++i) {
+        if (ty[i] == '<') ++depth;
+        else if (ty[i] == '>') {
+            --depth;
+            if (depth == 0) return i + 1 == ty.size();
+        }
+    }
+    return false;
+}
+
+// Rewrite "var<storage, read_write> name : T;" to "var<storage, read>" when the shader never writes through it.
+bool rewrite_storage_readonly(std::string& code, const std::string& name) {
+    const std::string needle = "var<storage, read_write>";
+    size_t pos = 0;
+    while ((pos = code.find(needle, pos)) != std::string::npos) {
+        size_t p = pos + needle.size();
+        while (p < code.size() && (code[p] == ' ' || code[p] == '\t' || code[p] == '\n' || code[p] == '\r')) ++p;
+        if (code.compare(p, name.size(), name) == 0) {
+            const size_t after = p + name.size();
+            if (after >= code.size() || !(std::isalnum(static_cast<unsigned char>(code[after])) || code[after] == '_')) {
+                code.replace(pos, needle.size(), "var<storage, read>");
+                return true;
+            }
+        }
+        pos = p;
+    }
+    return false;
+}
+
+// Rewrite "@group(g) @binding(b) var<uniform> name: T;" to "var<storage, read>".
+bool rewrite_uniform_to_storage(std::string& code, uint32_t g, uint32_t b) {
+    size_t pos = 0;
+    while ((pos = code.find("@group(", pos)) != std::string::npos) {
+        size_t p = pos + 7;
+        uint32_t rg = 0, rb = 0;
+        if (!parse_u32_prefix(code, p, rg)) { ++pos; continue; }
+        auto skipws = [&] {
+            while (p < code.size() && (code[p] == ' ' || code[p] == '\t' || code[p] == '\n' || code[p] == '\r')) ++p;
+        };
+        skipws();
+        if (p >= code.size() || code[p] != ')') { ++pos; continue; }
+        ++p; skipws();
+        if (code.compare(p, 8, "@binding") != 0) { ++pos; continue; }
+        p += 8; skipws();
+        if (p >= code.size() || code[p] != '(') { ++pos; continue; }
+        ++p;
+        if (!parse_u32_prefix(code, p, rb)) { ++pos; continue; }
+        skipws();
+        if (p >= code.size() || code[p] != ')') { ++pos; continue; }
+        ++p; skipws();
+        if (rg == g && rb == b && code.compare(p, 12, "var<uniform>") == 0) {
+            code.replace(p, 12, "var<storage, read>");
+            return true;
+        }
+        pos = p;
+    }
+    return false;
+}
+
+std::string rewrite_depth_sample_calls(const std::string& code, const std::set<std::string>& names, int& count, bool& unsupported) {
+    std::string out;
+    out.reserve(code.size() + 4096);
+    size_t i = 0;
+    const size_t npos = std::string::npos;
+    while (i < code.size()) {
+        size_t p = code.find("textureSample", i);
+        if (p == npos) { out.append(code, i, npos); break; }
+        if (p > 0 && (std::isalnum(static_cast<unsigned char>(code[p - 1])) || code[p - 1] == '_')) {
+            out.append(code, i, p + 1 - i); i = p + 1; continue;
+        }
+        size_t ne = 0;
+        bool isLevel = false;
+        if (code.compare(p, 18, "textureSampleLevel") == 0) { isLevel = true; ne = p + 18; }
+        else if (code.compare(p, 13, "textureSample") == 0) { isLevel = false; ne = p + 13; }
+        else { out.append(code, i, p + 1 - i); i = p + 1; continue; }
+        if (ne >= code.size() || code[ne] != '(') { out.append(code, i, ne - i); i = ne; continue; }
+        size_t j = ne + 1, astart = j;
+        int depth = 0;
+        std::vector<std::string> args;
+        bool closed = false;
+        for (; j < code.size(); ++j) {
+            const char c = code[j];
+            if (c == '(') ++depth;
+            else if (c == ')') {
+                if (depth == 0) { args.push_back(code.substr(astart, j - astart)); closed = true; break; }
+                --depth;
+            } else if (c == ',' && depth == 0) {
+                args.push_back(code.substr(astart, j - astart));
+                astart = j + 1;
+            }
+        }
+        if (!closed) { out.append(code, i, npos); break; }
+        const std::string a0 = trim_copy_str(args[0]);
+        if (!names.count(a0)) { out.append(code, i, j + 1 - i); i = j + 1; continue; }
+        const bool okArgs = (!isLevel && (args.size() == 3 || args.size() == 4)) || (isLevel && (args.size() == 4 || args.size() == 5));
+        if (!okArgs) { unsupported = true; out.append(code, i, j + 1 - i); i = j + 1; continue; }
+        const std::string coords = trim_copy_str(args[2]);
+        std::string lod = "0";
+        if (isLevel) lod = "i32(" + trim_copy_str(args[3]) + ")";
+        out.append(code, i, p - i);
+        out += "nxrt_depth_sample(" + a0 + ", " + coords + ", " + lod + ")";
+        ++count;
+        i = j + 1;
+    }
+    return out;
+}
+
+static bool wgsl_call_uses_var(const std::string& code, const char* fn, const std::string& var);
+
+// Chrome's Tint crashes in the GPU process when getResource<sampler>(...) is passed directly to textureSample or another
+// function. Hoisting each call into a local `let v: sampler = ...;` statement right before the line compiles and runs.
+static bool hoist_resource_samplers(std::string& code, int& count) {
+    count = 0;
+    if (code.find("getResource<sampler>") == std::string::npos) return false;
+    static const char* kPat = "getResource<sampler>";
+    const size_t kLen = std::strlen(kPat);
+    std::string out;
+    out.reserve(code.size() + code.size() / 8);
+    size_t lineStart = 0;
+    int idx = 0;
+    while (lineStart < code.size()) {
+        const size_t lineEnd = code.find('\n', lineStart);
+        const std::string line = code.substr(lineStart, lineEnd == std::string::npos ? std::string::npos : lineEnd - lineStart);
+        const bool hasPat = line.find(kPat) != std::string::npos;
+        if (!hasPat) {
+            out += line;
+            if (lineEnd != std::string::npos) out += '\n';
+            lineStart = lineEnd == std::string::npos ? code.size() : lineEnd + 1;
+            continue;
+        }
+        std::string indent;
+        for (char c : line) { if (c == ' ' || c == '\t') indent += c; else break; }
+        std::string newLine, decls;
+        size_t pos = 0;
+        bool changed = false, bad = false;
+        for (;;) {
+            size_t i = line.find(kPat, pos);
+            if (i == std::string::npos) break;
+            size_t j = i + kLen;
+            while (j < line.size() && (line[j] == ' ' || line[j] == '\t')) ++j;
+            if (j >= line.size() || line[j] != '(') { newLine.append(line, pos, i + 1 - pos); pos = i + 1; continue; }
+            int depth = 0;
+            size_t k = j + 1;
+            bool closed = false;
+            for (; k < line.size(); ++k) {
+                const char c = line[k];
+                if (c == '(') ++depth;
+                else if (c == ')') { if (depth == 0) { closed = true; break; } --depth; }
+            }
+            if (!closed) { bad = true; break; }
+            const std::string call = line.substr(i, k + 1 - i);
+            const std::string var = "nxrt_gs" + std::to_string(idx++);
+            decls += indent + "let " + var + ": sampler = " + call + ";\n";
+            newLine.append(line, pos, i - pos);
+            newLine += var;
+            pos = k + 1;
+            changed = true;
+            ++count;
+        }
+        if (!bad && changed) newLine.append(line, pos, std::string::npos);
+        if (bad || !changed) {
+            out += line;
+        } else {
+            out += decls;
+            out += newLine;
+        }
+        if (lineEnd != std::string::npos) out += '\n';
+        lineStart = lineEnd == std::string::npos ? code.size() : lineEnd + 1;
+    }
+    code.swap(out);
+    return count > 0;
+}
+
+static std::string wgpu_storage_format(const std::string& actual);
+
+std::string specialize_shader_wgsl(const ShaderInfo* si, const std::set<std::pair<uint32_t, uint32_t>>& depthKeys,
+                                   const std::map<std::pair<uint32_t, uint32_t>, std::string>& intKeys, bool& changed, int& callsOut) {
+    changed = false;
+    callsOut = 0;
+    if (!si || (depthKeys.empty() && intKeys.empty()) || si->wgsl.empty()) return si ? si->wgsl : std::string();
+    std::vector<WgslVar> vars;
+    parse_wgsl_vars(si->wgsl, vars);
+    std::set<std::string> names, intNames;
+    std::map<std::string, std::string> intScalar;
+    for (const WgslVar& v : vars) {
+        if (depthKeys.count({v.group, v.binding}) && strip_ws_str(v.type) == "texture_2d<f32>") names.insert(v.name);
+        auto ii = intKeys.find({v.group, v.binding});
+        if (ii != intKeys.end()) {
+            const std::string tyn = strip_ws_str(v.type);
+            if (tyn.compare(0, 8, "texture_") == 0 && tyn.size() > 5 && tyn.compare(tyn.size() - 5, 5, "<f32>") == 0) {
+                intNames.insert(v.name);
+                intScalar[v.name] = ii->second;
+            }
+        }
+    }
+    if (names.empty() && intNames.empty()) return si->wgsl;
+    std::string code = si->wgsl;
+    for (const std::string& n : intNames) {
+        size_t vp = code.find("var " + n);
+        if (vp == std::string::npos) continue;
+        size_t q = vp + 4 + n.size();
+        while (q < code.size() && (code[q] == ' ' || code[q] == '\t' || code[q] == '\r' || code[q] == '\n')) ++q;
+        if (q >= code.size() || code[q] != ':') continue;
+        size_t te = code.find(';', q);
+        if (te == std::string::npos) continue;
+        size_t lt = code.find("<f32>", q);
+        if (lt == std::string::npos || lt >= te) continue;
+        code.replace(lt, 5, "<" + intScalar[n] + ">");
+        changed = true;
+    }
+    bool depthChanged = false;
+    for (const std::string& n : names) {
+        size_t vp = code.find("var " + n);
+        if (vp == std::string::npos) continue;
+        size_t q = vp + 4 + n.size();
+        while (q < code.size() && (code[q] == ' ' || code[q] == '\t' || code[q] == '\r' || code[q] == '\n')) ++q;
+        if (q >= code.size() || code[q] != ':') continue;
+        size_t tb = q + 1;
+        while (tb < code.size() && (code[tb] == ' ' || code[tb] == '\t' || code[tb] == '\r' || code[tb] == '\n')) ++tb;
+        size_t te = code.find(';', tb);
+        if (te == std::string::npos) continue;
+        if (strip_ws_str(code.substr(tb, te - tb)) == "texture_2d<f32>") {
+            code.replace(tb, te - tb, " texture_depth_2d");
+            depthChanged = true;
+            changed = true;
+        }
+    }
+    if (!depthChanged) return code;
+    bool unsupported = false;
+    code = rewrite_depth_sample_calls(code, names, callsOut, unsupported);
+    static const char* helper = R"WGSL(
+fn nxrt_depth_sample(t: texture_depth_2d, uv: vec2<f32>, lvl: i32) -> vec4<f32> {
+  let lv = max(lvl, 0);
+  let dims = vec2<i32>(textureDimensions(t, lv));
+  let maxc = dims - vec2<i32>(1, 1);
+  let p = uv * vec2<f32>(dims) - vec2<f32>(0.5, 0.5);
+  let fl = floor(p);
+  let f = p - fl;
+  let i0 = vec2<i32>(fl);
+  let a = textureLoad(t, clamp(i0, vec2<i32>(0, 0), maxc), lv);
+  let b = textureLoad(t, clamp(i0 + vec2<i32>(1, 0), vec2<i32>(0, 0), maxc), lv);
+  let c = textureLoad(t, clamp(i0 + vec2<i32>(0, 1), vec2<i32>(0, 0), maxc), lv);
+  let d = textureLoad(t, clamp(i0 + vec2<i32>(1, 1), vec2<i32>(0, 0), maxc), lv);
+  let v = mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
+  return vec4<f32>(v, v, v, v);
+}
+)WGSL";
+    size_t ins = 0, pos = 0;
+    while (pos < code.size()) {
+        size_t eol = code.find('\n', pos);
+        if (eol == std::string::npos) break;
+        const std::string line = trim_copy_str(code.substr(pos, eol - pos));
+        if (line.empty() || line.rfind("//", 0) == 0 || line.rfind("enable ", 0) == 0 || line.rfind("diagnostic(", 0) == 0 || line.rfind("requires ", 0) == 0) {
+            pos = eol + 1; ins = pos; continue;
+        }
+        break;
+    }
+    code.insert(ins, helper);
+    if (unsupported) callsOut = -callsOut - 1;
+    return code;
+}
+
+static std::string storage_buf_key(uint64_t addr, uint32_t nbytes);
+
+void replay_graphics_draw(GpuState& g, const DrawInput& di) {
+    auto& st = g.st;
+    ++st.draws;
+    Program* prog = g.bound_program.get();
+    if (!prog || !prog->linked) { skip_draw(g, "no-program"); return; }
+    const ShaderInfo* vs = prog->stage[0];
+    const ShaderInfo* fs = prog->stage[1];
+    if (!vs || !fs) { skip_draw(g, vs ? "no-fs" : "no-vs"); return; }
+    if (vs->wgsl.empty() || fs->wgsl.empty()) {
+        skip_draw(g, vs->wgsl.empty() ? ("no-vs-wgsl:" + vs->hash) : ("no-fs-wgsl:" + fs->hash));
+        return;
+    }
+    const std::string pairKey = vs->hash + "/" + fs->hash;
+    ++st.draws_by_shaders[pairKey];
+    const bool usesRT = program_uses_resource_table(prog);
+
+    // topology
+    const char* topo = nullptr;
+    int conv = 0;
+    switch (di.mode) {
+    case NVN_DRAW_PRIMITIVE_POINTS: topo = "point-list"; break;
+    case NVN_DRAW_PRIMITIVE_LINES: topo = "line-list"; break;
+    case NVN_DRAW_PRIMITIVE_LINE_LOOP: topo = "line-list"; conv = 4; break;
+    case NVN_DRAW_PRIMITIVE_LINE_STRIP: topo = "line-strip"; break;
+    case NVN_DRAW_PRIMITIVE_TRIANGLES: topo = "triangle-list"; break;
+    case NVN_DRAW_PRIMITIVE_TRIANGLE_STRIP: topo = "triangle-strip"; break;
+    case NVN_DRAW_PRIMITIVE_TRIANGLE_FAN: topo = "triangle-list"; conv = 1; break;
+    case NVN_DRAW_PRIMITIVE_QUADS: topo = "triangle-list"; conv = 2; break;
+    case NVN_DRAW_PRIMITIVE_QUAD_STRIP: topo = "triangle-list"; conv = 3; break;
+    case NVN_DRAW_PRIMITIVE_POLYGON: topo = "triangle-list"; conv = 1; break;
+    default: skip_draw(g, "topo-unsupported"); return;
+    }
+    if (di.count == 0) { skip_draw(g, "zero-count"); return; }
+    const uint32_t instances = di.instances ? di.instances : 1;
+    const uint32_t firstInstance = di.base_instance;
+
+    bool indexed = di.indexed || conv != 0;
+    std::string indexFmt;
+    size_t indexOff = 0;
+    uint32_t indexLen = 0;
+    uint32_t drawCount = di.count;
+    int32_t baseVertex = 0;
+    uint32_t firstVertex = 0;
+    uint32_t maxIndexUsed = 0;
+    if (indexed) {
+        std::vector<uint32_t> idx;
+        if (di.indexed) {
+            const uint32_t isz = di.index_type == NVN_INDEX_TYPE_UNSIGNED_BYTE ? 1
+                                 : di.index_type == NVN_INDEX_TYPE_UNSIGNED_INT ? 4 : 2;
+            const uint64_t bytes = static_cast<uint64_t>(di.count) * isz;
+            if (!di.index_address) { skip_draw(g, "zero-index-address"); return; }
+            std::vector<uint8_t> raw(static_cast<size_t>(bytes));
+            GREED(g, di.index_address, raw.data(), static_cast<size_t>(bytes));
+            idx.resize(di.count);
+            for (uint32_t k = 0; k < di.count; ++k) {
+                if (isz == 1) idx[k] = raw[k];
+                else if (isz == 2) { uint16_t v; std::memcpy(&v, raw.data() + k * 2, 2); idx[k] = v; }
+                else { uint32_t v; std::memcpy(&v, raw.data() + k * 4, 4); idx[k] = v; }
+            }
+        } else {
+            idx.resize(di.count);
+            for (uint32_t k = 0; k < di.count; ++k) idx[k] = di.first + k;
+        }
+        if (conv) {
+            idx = convert_prim_indices(conv, idx);
+            if (idx.empty()) { skip_draw(g, "empty-conv"); return; }
+        }
+        for (uint32_t v : idx) if (v > maxIndexUsed) maxIndexUsed = v;
+        indexOff = g.batch.add(idx.data(), idx.size() * 4);
+        indexLen = static_cast<uint32_t>(idx.size() * 4);
+        indexFmt = "uint32";
+        drawCount = static_cast<uint32_t>(idx.size());
+        baseVertex = di.indexed ? di.base_vertex : 0;
+        firstVertex = 0;
+    } else {
+        firstVertex = di.first;
+        baseVertex = 0;
+    }
+
+    // vertex streams / attributes of the shader
+    struct VBB { int nvnSlot; bool dummy; uint32_t stride; bool inst; };
+    struct VBA { int loc; int slot; uint32_t off; const char* fmt; };
+    std::vector<VBB> vbs;
+    std::vector<VBA> vattrs;
+    int streamSlot[16];
+    for (int& s : streamSlot) s = -1;
+    bool needDummy = false;
+    std::unordered_map<int, bool> locSeen;
+    for (const ShaderIo& in : vs->refl.inputs) {
+        const uint32_t elems = in.array ? in.array : 1;
+        for (uint32_t e = 0; e < elems; ++e) {
+            const uint32_t loc = in.location + e;
+            if (loc >= 30) continue;
+            if (locSeen[loc]) continue;
+            locSeen[loc] = true;
+            bool ok = false;
+            VFmt vf{};
+            int stream = -1;
+            uint32_t off = 0, stride = 0;
+            bool inst = false;
+            if (loc < g.attr_count && loc < 16) {
+                const AttrState& a = g.attr[loc];
+                vf = vk_vertex_format(vertex_format(a.format));
+                stream = a.stream & 15;
+                off = static_cast<uint32_t>(a.offset);
+                const int wantCls = in.type == ScalarType::Uint ? 2 : in.type == ScalarType::Sint ? 1 : 0;
+                if (vf.name && stream >= 0 && stream < 16 && g.vtx[stream].addr && g.vtx[stream].size &&
+                    static_cast<uint32_t>(stream) < g.stream_count) {
+                    stride = static_cast<uint32_t>(g.stream[stream].stride);
+                    inst = g.stream[stream].divisor > 0;
+                    if (vf.cls != wantCls) {
+                        once_log(g, "attrclass:" + std::to_string(loc) + ":" + vs->hash,
+                                 "vertex attr loc %u class mismatch for %s (shader type %d, attr class %d); treated missing", loc,
+                                 vs->hash.c_str(), wantCls, vf.cls);
+                    } else if (stride > 0) {
+                        ok = true;
+                    }
+                }
+            }
+            if (ok) {
+                if (streamSlot[stream] < 0) {
+                    streamSlot[stream] = static_cast<int>(vbs.size());
+                    vbs.push_back({stream, false, stride, inst});
+                }
+                vattrs.push_back({static_cast<int>(loc), streamSlot[stream], off, vf.name});
+            } else {
+                needDummy = true;
+                VBA a;
+                a.loc = static_cast<int>(loc);
+                a.slot = -1;
+                a.off = 0;
+                a.fmt = in.type == ScalarType::Uint ? "uint32x4" : in.type == ScalarType::Sint ? "sint32x4" : "float32x4";
+                vattrs.push_back(a);
+            }
+        }
+    }
+    int dummySlot = -1;
+    if (needDummy) {
+        if (vbs.size() >= 8) {
+            skip_draw(g, "too-many-vbs");
+            std::string det = "vs=" + vs->hash + " fs=" + fs->hash + " vbs=" + std::to_string(vbs.size()) + " needDummy=1 attr_count=" + std::to_string(g.attr_count) + " streams=" + std::to_string(g.stream_count) + " strides:";
+            for (uint32_t k = 0; k < g.stream_count && k < 16; ++k) det += " s" + std::to_string(k) + "=" + std::to_string(g.stream[k].stride) + "/d" + std::to_string(g.stream[k].divisor);
+            det += " vs_in:";
+            for (const ShaderIo& in : vs->refl.inputs) det += " loc" + std::to_string(in.location) + "x" + std::to_string(in.components) + " ty" + std::to_string((int)in.type);
+            det += " attrs:";
+            for (uint32_t k = 0; k < g.attr_count && k < 16; ++k) det += " a" + std::to_string(k) + "=f" + std::to_string(g.attr[k].format) + "/s" + std::to_string(g.attr[k].stream);
+            once_log(g, "vbs-many:" + vs->hash, "draw skipped too-many-vbs: %s", det.c_str());
+            return;
+        }
+        dummySlot = static_cast<int>(vbs.size());
+        vbs.push_back({-1, true, 32, false});
+        for (VBA& a : vattrs)
+            if (a.slot < 0) a.slot = dummySlot;
+    }
+    if (vbs.size() > 8) {
+        skip_draw(g, "too-many-vbs");
+        once_log(g, "vbs-many2:" + vs->hash, "draw skipped too-many-vbs: vs=%s fs=%s vbs=%zu", vs->hash.c_str(), fs->hash.c_str(), vbs.size());
+        return;
+    }
+
+    // render targets
+    struct RTarget { uint32_t id = 0, mip = 0, layer = 0; std::string fmt; };
+    std::vector<RTarget> rts;
+    const uint32_t ncolor = std::min<uint32_t>(g.color_targets, 8);
+    uint32_t fbw = 0, fbh = 0;
+    for (uint32_t i = 0; i < ncolor; ++i) {
+        Texture* t = g.color_target[i].get();
+        if (!t) { rts.push_back({}); continue; }
+        RTex* rt = ensure_remote_texture(g, t, true);
+        if (!rt || rt->depth) { rts.push_back({}); continue; }
+        uint32_t mip = 0, layer = 0;
+        if (g.color_has_view[i]) {
+            const TextureViewInfo& v = g.color_view[i];
+            if (v.has_levels) mip = static_cast<uint32_t>(std::max(0, std::min<int>(v.min_level, static_cast<int>(rt->mips) - 1)));
+            if (v.has_layers) layer = static_cast<uint32_t>(std::max(0, v.min_layer));
+        }
+        rts.push_back({t->id, mip, layer, rt->format});
+        if (!fbw) { fbw = rt->w; fbh = rt->h; }
+    }
+    RTarget drt{};
+    bool hasDepthTarget = false;
+    if (g.depth_target) {
+        Texture* dt = g.depth_target.get();
+        RTex* rt = ensure_remote_texture(g, dt, true);
+        if (rt && rt->depth) {
+            g.depth_target_ids.insert(dt->id);
+            uint32_t mip = 0, layer = 0;
+            if (g.depth_has_view) {
+                if (g.depth_view.has_levels) mip = static_cast<uint32_t>(std::max(0, std::min<int>(g.depth_view.min_level, static_cast<int>(rt->mips) - 1)));
+                if (g.depth_view.has_layers) layer = static_cast<uint32_t>(std::max(0, g.depth_view.min_layer));
+            }
+            drt = {dt->id, mip, layer, rt->format};
+            hasDepthTarget = true;
+            if (!fbw) { fbw = rt->w; fbh = rt->h; }
+        }
+    }
+    bool anyColor = false;
+    for (const RTarget& t : rts) if (t.id) anyColor = true;
+    const bool zeroTarget = !anyColor && !hasDepthTarget;
+    if (zeroTarget) {
+        // NVN draws with no render targets: the fragment shader writes storage images/buffers only.  WebGPU needs at least
+        // one attachment, so the presenter binds a throwaway rgba8unorm target sized to the viewport/scissor.
+        const double vx0 = g.nvp > 0 ? g.vp[0][0] : 0.0, vy0 = g.nvp > 0 ? g.vp[0][1] : 0.0;
+        const double vw0 = g.nvp > 0 ? g.vp[0][2] : (g.nsc > 0 ? g.sc[0][2] : 0.0);
+        const double vh0 = g.nvp > 0 ? g.vp[0][3] : (g.nsc > 0 ? g.sc[0][3] : 0.0);
+        if (vw0 > 0 && vh0 > 0) {
+            fbw = static_cast<uint32_t>(std::ceil(std::max(vw0, vx0 + vw0)));
+            fbh = static_cast<uint32_t>(std::ceil(std::max(vh0, vy0 + vh0)));
+        }
+        if (!fbw || !fbh) { skip_draw(g, "zero-fb"); return; }
+        once_log(g, "zt:" + vs->hash + ":" + fs->hash, "zero-target draw vs=%s fs=%s fb=%ux%u nvp=%u nsc=%u", vs->hash.c_str(), fs->hash.c_str(), fbw, fbh, g.nvp, g.nsc);
+    }
+    if (!fbw || !fbh) { skip_draw(g, "zero-fb"); return; }
+    if (!g.table_textures.empty()) {
+        for (const RTarget& t : rts) if (t.id && g.table_textures.count(t.id)) g.table_rt_dirty.insert(t.id);
+        if (hasDepthTarget && g.table_textures.count(drt.id)) g.table_rt_dirty.insert(drt.id);
+    }
+
+    // pipeline color target state
+    uint32_t maxOut = 0;
+    for (const ShaderIo& o : fs->refl.outputs) {
+        const uint32_t e = o.array ? o.array : 1;
+        if (o.location + e > maxOut) maxOut = o.location + e;
+    }
+    maxOut = std::min<uint32_t>(maxOut, 8);
+    uint32_t nonNullColors = 0;
+    for (uint32_t i = 0; i < rts.size(); ++i) if (rts[i].id) nonNullColors = i + 1;
+    const uint32_t targetCount = std::min<uint32_t>(8, std::max(nonNullColors, maxOut));
+
+    // bindings
+    std::map<std::pair<uint32_t, uint32_t>, LBind> merged;
+    add_stage_binds(g, vs, 0, 1, merged);
+    add_stage_binds(g, fs, 1, 2, merged);
+    std::set<std::pair<uint32_t, uint32_t>> depthFloatKeys;
+    std::map<std::pair<uint32_t, uint32_t>, std::string> intFloatKeys;
+    struct StxVarRewrite { int stageId; std::string name, fmt; };
+    std::vector<StxVarRewrite> stxVarRewrites;   // storage texture declarations whose WGSL format/access must change
+    struct UniConv { uint32_t g, b; };
+    std::vector<UniConv> uniConvs;               // uniform bindings moved to read-only storage (WebGPU allows 12 per stage)
+    {
+        int cu[2] = {0, 0};
+        for (const auto& kv : merged) {
+            const LBind& lb = kv.second;
+            if (lb.var.space != "uniform") continue;
+            if (lb.vis & 1) ++cu[0];
+            if (lb.vis & 2) ++cu[1];
+        }
+        auto converted = [&](const LBind& lb) {
+            for (const UniConv& u : uniConvs) if (u.g == lb.g && u.b == lb.b) return true;
+            return false;
+        };
+        auto convert = [&](const LBind& lb, int bit) {
+            if (!(lb.vis & bit) || lb.var.space != "uniform" || converted(lb)) return false;
+            uniConvs.push_back({lb.g, lb.b});
+            if (lb.vis & 1) --cu[0];
+            if (lb.vis & 2) --cu[1];
+            return true;
+        };
+        for (int st = 0; st < 2; ++st) {
+            const int bit = 1 << st;
+            for (const auto& kv : merged) {
+                const LBind& lb = kv.second;
+                if (cu[st] <= 12) break;
+                if ((lb.vis & bit) && lb.var.space == "uniform" && lb.var.name == "nxrt_sids") convert(lb, bit);
+            }
+            for (int pass = 0; pass < 2 && cu[st] > 12; ++pass) {
+                for (const auto& kv : merged) {
+                    if (cu[st] <= 12) break;
+                    const LBind& lb = kv.second;
+                    if (!(lb.vis & bit) || lb.var.space != "uniform") continue;
+                    if (pass == 0 && lb.vis != bit) continue;
+                    if (lb.refl && (lb.refl->nvn.source == NvnSource::SupportBuffer || lb.refl->nvn.source == NvnSource::DriverConstants)) continue;
+                    if (!uniform_type_storage_safe(lb.sh, lb.var.type)) continue;
+                    convert(lb, bit);
+                }
+            }
+        }
+        if (!uniConvs.empty())
+            once_log(g, "uconv:" + vs->hash + ":" + fs->hash, "uniform overflow: converted %zu binding(s) to storage-read for %s/%s (v=%d f=%d)",
+                     uniConvs.size(), vs->hash.c_str(), fs->hash.c_str(), cu[0], cu[1]);
+        if (cu[0] > 12 || cu[1] > 12)
+            once_log(g, "uconvfail:" + vs->hash + ":" + fs->hash, "uniform limit still exceeded for %s/%s (v=%d f=%d)",
+                     vs->hash.c_str(), fs->hash.c_str(), cu[0], cu[1]);
+    }
+
+    Batch& b = g.batch;
+    std::string layoutJson, bindsJson, pkey = "v4|" + vs->hash + "|" + fs->hash + "|" + topo + "|";
+    std::map<std::string, std::string> varSampleType;   // WGSL texture var base name -> sample type (for paired samplers)
+    if (indexed && std::strcmp(topo, "triangle-strip") == 0) pkey += "s" + indexFmt;
+    auto addLayout = [&](const std::string& s) { if (!layoutJson.empty()) layoutJson += ','; layoutJson += s; };
+    auto addBind = [&](const std::string& s) { if (!bindsJson.empty()) bindsJson += ','; bindsJson += s; };
+
+    for (const auto& kv : merged) {
+        const LBind& lb = kv.second;
+        const WgslVar& v = lb.var;
+        const std::string& ty = v.type;
+        const DescriptorBinding* rb = lb.refl;
+        if (v.space == "uniform") {
+            bool zero = false;
+            int marker = 0;   // 1 support buffer, 2 driver constants
+            size_t off = 0;
+            uint32_t len = 0;
+            if (v.name == "nxrt_sids") {
+                const int N = nxrt_sids_count(lb.sh);
+                if (N > 0) {
+                    std::vector<uint32_t> sv(static_cast<size_t>(N) * 4, 0);
+                    for (int k = 0; k < N; ++k) {
+                        for (const DescriptorBinding& rbk : lb.sh->refl.bindings) {
+                            if (rbk.set == 2 && rbk.binding == static_cast<uint32_t>(128 + k) &&
+                                (rbk.type == DescriptorType::CombinedImageSampler || rbk.type == DescriptorType::SampledImage)) {
+                                TexHandleRes tr;
+                                resolve_tex_handle(g, lb.stageId, rbk, tr);
+                                sv[static_cast<size_t>(k) * 4] = tr.sid;
+                                break;
+                            }
+                        }
+                    }
+                    off = b.add(sv.data(), sv.size() * 4);
+                    len = static_cast<uint32_t>(sv.size() * 4);
+                } else zero = true;
+            } else if (rb && rb->nvn.source == NvnSource::SupportBuffer) marker = 1;
+            else if (rb && rb->nvn.source == NvnSource::DriverConstants) marker = 2;
+            else if (rb && rb->nvn.source == NvnSource::ConstantData) {
+                if (!lb.sh->constants.empty()) {
+                    off = b.add(lb.sh->constants.data(), lb.sh->constants.size());
+                    len = static_cast<uint32_t>(lb.sh->constants.size());
+                } else zero = true;
+            } else if (rb && rb->nvn.source == NvnSource::UniformBlock) {
+                const int idx = rb->nvn.index;
+                if (idx >= 0 && idx < 16 && lb.stageId >= 0 && lb.stageId < 6 && g.ubo[lb.stageId][idx].addr &&
+                    g.ubo[lb.stageId][idx].size) {
+                    const uint32_t n = static_cast<uint32_t>(std::min<uint64_t>(g.ubo[lb.stageId][idx].size, 65536));
+                    std::vector<uint8_t> tmp(n);
+                    GREED(g, g.ubo[lb.stageId][idx].addr, tmp.data(), n);
+                    off = b.add(tmp.data(), n);
+                    len = n;
+                } else zero = true;
+            } else if (rb && rb->nvn.source == NvnSource::PushConstants) {
+                const int slot = rb->nvn.index;
+                if (slot >= 0 && slot < 8) {
+                    off = b.add(g.push_gfx[slot], 256);
+                    len = 256;
+                } else zero = true;
+            } else zero = true;
+            const bool uniConv = [&] {
+                for (const UniConv& u : uniConvs) if (u.g == lb.g && u.b == lb.b) return true;
+                return false;
+            }();
+            Frag lf;
+            lf.num("g", lb.g).num("b", lb.b).str("k", uniConv ? "s" : "u");
+            if (uniConv) lf.boolean("ro", true);
+            lf.num("vis", lb.vis);
+            addLayout(lf.done());
+            Frag bf;
+            bf.num("g", lb.g).num("b", lb.b);
+            if (marker == 1) bf.boolean("sup", true);
+            else if (marker == 2) bf.boolean("drv", true);
+            else if (zero) bf.boolean("z", true);
+            else bf.num("off", off).num("len", len);
+            if (uniConv && !zero) bf.boolean("sread", true);
+            addBind(bf.done());
+            pkey += uniConv ? "|us" : "|u";
+            continue;
+        }
+        if (v.space.compare(0, 7, "storage") == 0) {
+            const bool ro = v.space.find("read_write") == std::string::npos;
+            bool zero = false;
+            size_t off = 0;
+            uint32_t len = 0;
+            const int idx = rb ? rb->nvn.index : -1;
+            std::string dirtyAddr;
+            uint32_t dirtySize = 0;
+            if (rb && rb->nvn.source == NvnSource::UniformAsStorage && idx >= 0 && idx < 16 && lb.stageId >= 0 && lb.stageId < 6 &&
+                g.ubo[lb.stageId][idx].addr && g.ubo[lb.stageId][idx].size) {
+                const uint64_t want = std::min<uint64_t>(g.ubo[lb.stageId][idx].size, 64ull << 20);
+                const uint32_t n = static_cast<uint32_t>((want + 3) & ~3ull);
+                const std::string key = storage_buf_key(g.ubo[lb.stageId][idx].addr, n);
+                if (g.gpu_buf_dirty.count(key)) { dirtyAddr = key; dirtySize = n; }
+                else {
+                    std::vector<uint8_t> tmp(n, 0);
+                    GREED(g, g.ubo[lb.stageId][idx].addr, tmp.data(), static_cast<size_t>(want));
+                    off = b.add(tmp.data(), n); len = n;
+                }
+                if (n == 0) zero = true;
+            } else if (idx >= 0 && idx < 16 && lb.stageId >= 0 && lb.stageId < 6 && g.ssbo[lb.stageId][idx].addr &&
+                g.ssbo[lb.stageId][idx].size) {
+                const uint64_t want = std::min<uint64_t>(g.ssbo[lb.stageId][idx].size, 64ull << 20);
+                if (g.ssbo[lb.stageId][idx].size > (64ull << 20))
+                    once_log(g, "ssbo-cap:" + lb.sh->hash, "storage buffer of %s larger than 64 MiB (%llu) truncated", lb.sh->hash.c_str(),
+                             static_cast<unsigned long long>(g.ssbo[lb.stageId][idx].size));
+                const uint32_t n = static_cast<uint32_t>((want + 3) & ~3ull);
+                const std::string key = storage_buf_key(g.ssbo[lb.stageId][idx].addr, n);
+                if (g.gpu_buf_dirty.count(key)) { dirtyAddr = key; dirtySize = n; }
+                else {
+                    std::vector<uint8_t> tmp(n, 0);
+                    GREED(g, g.ssbo[lb.stageId][idx].addr, tmp.data(), static_cast<size_t>(want));
+                    off = b.add(tmp.data(), n);
+                    len = n;
+                    if (n == 0) zero = true;
+                }
+            } else zero = true;
+            Frag lf;
+            lf.num("g", lb.g).num("b", lb.b).str("k", "s").boolean("ro", ro).num("vis", lb.vis);
+            addLayout(lf.done());
+            Frag bf;
+            bf.num("g", lb.g).num("b", lb.b);
+            if (zero) bf.boolean("z", true);
+            else if (!dirtyAddr.empty()) bf.str("addr", dirtyAddr).num("size", dirtySize);
+            else bf.num("off", off).num("len", len);
+            addBind(bf.done());
+            pkey += ro ? "|sr" : "|sw";
+            continue;
+        }
+        const bool is_sampler = (ty == "sampler" || ty == "sampler_comparison");
+        const bool is_stx = ty.compare(0, 16, "texture_storage_") == 0;
+        const bool is_tex = !is_sampler && !is_stx && ty.compare(0, 8, "texture_") == 0;
+        if (is_sampler) {
+            TexHandleRes res;
+            if (rb) resolve_tex_handle(g, lb.stageId, *rb, res);
+            const bool cmp = ty == "sampler_comparison";
+            bool nonFiltering = false;
+            {
+                std::string base = v.name;
+                if (base.size() > 8 && base.compare(base.size() - 8, 8, "_sampler") == 0) base.resize(base.size() - 8);
+                else if (base.size() > 4 && base.compare(base.size() - 4, 4, "_smp") == 0) base.resize(base.size() - 4);
+                auto stit = varSampleType.find(base);
+                if (stit != varSampleType.end() && (stit->second == "unfilterable-float" || stit->second == "sint" || stit->second == "uint"))
+                    nonFiltering = true;
+            }
+            SamplerInfo smp{};
+            bool have = res.has_smp;
+            {
+                std::string key = "smpres:" + lb.sh->hash + ":" + std::to_string(lb.stageId) + ":" + std::to_string(lb.b);
+                const RTex* srt = nullptr;
+                if (res.hold) { auto rit = g.rtex.find(res.hold->id); if (rit != g.rtex.end()) srt = &rit->second; }
+                std::string msg = std::string("SAMPLER ") + lb.sh->hash + " " + v.name + " b" + std::to_string(lb.b) +
+                                  ": tex=" + std::to_string(res.hold ? res.hold->id : 0) + " " +
+                                  std::to_string(res.hold ? res.hold->b.width : 0) + "x" + std::to_string(res.hold ? res.hold->b.height : 0) +
+                                  " layers=" + std::to_string(res.has_view ? res.view.min_layer : -1) + "/" +
+                                  std::to_string(res.has_view ? res.view.num_layers : -1) + " mip=" +
+                                  std::to_string(res.has_view ? res.view.min_level : -1) + "/" +
+                                  std::to_string(res.has_view ? res.view.num_levels : -1) + " sid=" + std::to_string(res.sid) +
+                                  " wgslfmt=" + std::string(srt ? srt->format.c_str() : "none") + (srt ? (srt->full ? " full" : " ro") : "") +
+                                  (srt ? (srt->uploadedOnce ? " upl" : " noupl") : "");
+                once_log(g, key, "%s", msg.c_str());
+            }
+            if (have) smp = res.smp;
+            else { smp.mag_filter = NVN_MAG_FILTER_LINEAR; smp.min_filter = NVN_MIN_FILTER_LINEAR; smp.wrap_s = smp.wrap_t = smp.wrap_r = NVN_WRAP_MODE_CLAMP_TO_EDGE; smp.lod_min = 0; smp.lod_max = 32; smp.max_anisotropy = 1; }
+            if (cmp && smp.compare_mode != NVN_COMPARE_MODE_COMPARE_R_TO_TEXTURE) {
+                smp.compare_mode = NVN_COMPARE_MODE_COMPARE_R_TO_TEXTURE;
+                smp.compare_func = NVN_COMPARE_FUNC_LESS;
+            } else if (!cmp) {
+                smp.compare_mode = NVN_COMPARE_MODE_NONE;
+            }
+            if (nonFiltering) {
+                smp.mag_filter = NVN_MAG_FILTER_NEAREST;
+                smp.min_filter = NVN_MIN_FILTER_NEAREST;
+                smp.max_anisotropy = 1;
+            }
+            Frag lf;
+            lf.num("g", lb.g).num("b", lb.b).str("k", "sm").boolean("cmp", cmp).boolean("nf", nonFiltering).num("vis", lb.vis);
+            addLayout(lf.done());
+            std::string frag = "{\"g\":" + std::to_string(lb.g) + ",\"b\":" + std::to_string(lb.b) + ",\"sm\":";
+            const size_t before = b.js.size();
+            emit_sampler(b, smp);
+            frag += b.js.substr(before) + "}";
+            b.js.resize(before);
+            addBind(frag);
+            pkey += cmp ? "|mc" : "|m";
+            continue;
+        }
+        if (is_stx) {
+            // texture_storage_2d<rgba8unorm, write>
+            std::string fmt, acc = "write";
+            const size_t lt = ty.find('<');
+            if (lt != std::string::npos) {
+                const size_t gt = ty.find('>', lt);
+                const std::string inner = ty.substr(lt + 1, gt == std::string::npos ? std::string::npos : gt - lt - 1);
+                const size_t comma = inner.find(',');
+                if (comma != std::string::npos) {
+                    fmt = inner.substr(0, comma);
+                    acc = inner.substr(comma + 1);
+                    while (!fmt.empty() && fmt.back() == ' ') fmt.pop_back();
+                    while (!acc.empty() && acc.front() == ' ') acc.erase(acc.begin());
+                } else fmt = inner;
+            }
+            const std::string dim = view_dim_of_texture_type(ty);
+            TexHandleRes res;
+            if (rb) resolve_tex_handle(g, lb.stageId, *rb, res);
+            RTex* rt = nullptr;
+            uint32_t id = 0, mip = 0, layer = 0;
+            std::string useFmt = fmt;
+            bool useMirror = false;
+            if (res.hold) {
+                rt = remote_texture_for_use(g, res.hold.get(), true, true);
+                if (rt) {
+                    const std::string targetFmt = wgpu_storage_format(rt->format);
+                    const bool srgbView = (targetFmt == "rgba8unorm") && (rt->format == "rgba8unorm-srgb" || rt->format == "bgra8unorm" || rt->format == "bgra8unorm-srgb");
+                    once_log(g, "gstx:" + lb.sh->hash + ":" + v.name,
+                             "graphics storage texture %s %s tex=%u actual=%s target=%s wgslfmt=%s acc=%s dim=%s", lb.sh->hash.c_str(), v.name.c_str(),
+                             res.hold->id, rt->format.c_str(), targetFmt.c_str(), fmt.c_str(), acc.c_str(), dim.c_str());
+                    if (targetFmt != rt->format && !srgbView) useMirror = true;   // non-storage format (e.g. rg16float): write a rgba16float mirror
+                    useFmt = targetFmt;
+                    id = res.hold->id;
+                    if (res.has_view && res.view.has_levels) mip = static_cast<uint32_t>(std::max(0, res.view.min_level));
+                    if (res.has_view && res.view.has_layers) layer = static_cast<uint32_t>(std::max(0, res.view.min_layer));
+                }
+            }
+            bool stxRewrite = false;
+            if (acc == "read_write") { acc = "write"; stxRewrite = true; }
+            if (useFmt != fmt) {
+                if (acc != "write") { skip_draw(g, "stx-format-mismatch"); return; }
+                stxRewrite = true;
+            }
+            if (stxRewrite) stxVarRewrites.push_back({lb.stageId, v.name, useFmt});
+            Frag lf;
+            lf.num("g", lb.g).num("b", lb.b).str("k", "stx").str("fmt", useFmt).str("acc", acc).str("dim", dim).num("vis", lb.vis);
+            addLayout(lf.done());
+            Frag bf;
+            bf.num("g", lb.g).num("b", lb.b).num("id", id).num("mip", mip).num("layer", layer).str("dim", dim);
+            if (useMirror) { bf.boolean("mir", true); bf.boolean("wr", true); }
+            addBind(bf.done());
+            pkey += "|x:" + useFmt + ":" + acc + ":" + dim + (useMirror ? "M" : "D");
+            continue;
+        }
+        if (is_tex) {
+            const std::string dim = view_dim_of_texture_type(ty);
+            const bool isDepth = texture_type_is_depth(ty);
+            const std::string scalar = wgsl_texture_scalar(ty);
+            TexHandleRes res;
+            if (rb) resolve_tex_handle(g, lb.stageId, *rb, res);
+            RTex* rt = nullptr;
+            uint32_t id = 0, mip = 0, mips = 1, layer = 0, layers = 1, texLayers = 1, texMips = 1;
+            if (res.hold) {
+                rt = remote_texture_for_use(g, res.hold.get(), true);
+                if (rt) {
+                    const bool hasView = res.has_view;
+                    const TextureViewInfo& vw = res.view;
+                    texMips = rt->mips > 0 ? rt->mips : 1;
+                    texLayers = rt->layers > 0 ? rt->layers : 1;
+                    mip = (hasView && vw.has_levels) ? static_cast<uint32_t>(std::max(0, std::min<int>(vw.min_level, static_cast<int>(texMips) - 1))) : 0;
+                    mips = (hasView && vw.has_levels && vw.num_levels > 0)
+                               ? static_cast<uint32_t>(std::min<int>(vw.num_levels, static_cast<int>(texMips) - static_cast<int>(mip)))
+                               : (texMips - mip);
+                    if (mips == 0) mips = 1;
+                    if (dim == "2d-array") {
+                        layer = (hasView && vw.has_layers) ? static_cast<uint32_t>(std::max(0, vw.min_layer)) : 0;
+                        layers = (hasView && vw.has_layers && vw.num_layers > 0) ? static_cast<uint32_t>(vw.num_layers) : texLayers;
+                    } else if (dim == "cube") {
+                        layer = (hasView && vw.has_layers) ? static_cast<uint32_t>(std::max(0, vw.min_layer)) : 0;
+                        layers = 6;
+                    } else if (dim == "cube-array") {
+                        layer = (hasView && vw.has_layers) ? static_cast<uint32_t>(std::max(0, vw.min_layer)) : 0;
+                        layers = (hasView && vw.has_layers && vw.num_layers > 0) ? static_cast<uint32_t>(vw.num_layers) : texLayers;
+                    } else {
+                        layer = (hasView && vw.has_layers) ? static_cast<uint32_t>(std::max(0, vw.min_layer)) : 0;
+                        layers = 1;
+                    }
+                    if (dim == "cube" && texLayers < 6) {
+                        once_log(g, "cube-short:" + std::to_string(id), "texture %u used as cube has only %u layers; binding fallback", id, texLayers);
+                        rt = nullptr;
+                    } else {
+                        id = res.hold->id;
+                    }
+                }
+            }
+            {
+                std::string key = "texres:" + lb.sh->hash + ":" + std::to_string(lb.stageId) + ":" + std::to_string(lb.b);
+                std::string msg = std::string("TEX ") + lb.sh->hash + " " + v.name + " b" + std::to_string(lb.b) +
+                                  ": tex=" + std::to_string(res.hold ? res.hold->id : 0) + " " +
+                                  std::to_string(res.hold ? res.hold->b.width : 0) + "x" + std::to_string(res.hold ? res.hold->b.height : 0) +
+                                  " dim=" + dim + " mip=" + std::to_string(mip) + "/" + std::to_string(mips) + " layer=" +
+                                  std::to_string(layer) + "/" + std::to_string(layers) + " sid=" + std::to_string(res.sid) +
+                                  " wgslfmt=" + std::string(rt ? rt->format.c_str() : "none") + (rt ? (rt->full ? " full" : " ro") : "") +
+                                  (rt ? (rt->uploadedOnce ? " upl" : " noupl") : "");
+                once_log(g, key, "%s", msg.c_str());
+            }
+            const std::string tyn = strip_ws_str(ty);
+            const bool depthAsFloat = rt && rt->depth && !isDepth && tyn == "texture_2d<f32>";
+            bool intAsFloat = false;
+            const int texCls = rt ? rt->texClass : 0;
+            if (rt && !isDepth && !depthAsFloat && scalar == "float" && (texCls == 1 || texCls == 2) &&
+                tyn.compare(0, 8, "texture_") == 0 && tyn.size() > 5 && tyn.compare(tyn.size() - 5, 5, "<f32>") == 0 &&
+                !wgsl_call_uses_var(lb.sh->wgsl, "textureSample", v.name)) {
+                intAsFloat = true;
+            }
+            if (rt) {
+                if (depthAsFloat) {
+                    once_log(g, "depthvar:" + lb.sh->hash + ":" + std::to_string(lb.b),
+                             "depth-as-float binding: sh=%s stage=%d b=%u var=%s tex=%u %dx%d nvnfmt=%d wgsl=%s -> r32float depth mirror",
+                             lb.sh->hash.c_str(), lb.stageId, lb.b, v.name.c_str(), res.hold->id, res.hold->b.width, res.hold->b.height,
+                             res.hold->b.format, rt->format.c_str());
+                } else if (intAsFloat) {
+                    intFloatKeys[{lb.g, lb.b}] = texCls == 2 ? "u32" : "i32";
+                    once_log(g, "intvar:" + lb.sh->hash + ":" + std::to_string(lb.b),
+                             "int-as-float binding: sh=%s stage=%d b=%u var=%s tex=%u type=%s wgslfmt=%s -> integer texture variant",
+                             lb.sh->hash.c_str(), lb.stageId, lb.b, v.name.c_str(), res.hold->id, ty.c_str(), rt->format.c_str());
+                } else {
+                    const int cls = rt->texClass;
+                    bool okClass;
+                    if (isDepth) okClass = (cls == 3);
+                    else if (scalar == "sint") okClass = (cls == 1);
+                    else if (scalar == "uint") okClass = (cls == 2);
+                    else okClass = (cls == 0);
+                    if (!okClass) {
+                        skip_draw(g, isDepth ? "tex-class-depth" : (scalar == "float" ? ("tex-class-float-got" + std::to_string(cls))
+                                                                                          : ("tex-class-" + scalar + "-got" + std::to_string(cls))));
+                        const FormatInfo* tfi = format_info(res.hold->b.format);
+                        once_log(g, "texcls:" + lb.sh->hash + ":" + std::to_string(lb.b) + ":" + std::to_string(cls),
+                                 "tex-class skip: sh=%s stage=%d b=%u var=%s type=%s state=%s want=%s tex=%u %dx%d nvnf=%d nvn=%s wgsl=%s",
+                                 lb.sh->hash.c_str(), lb.stageId, lb.b, v.name.c_str(), ty.c_str(), v.space.c_str(),
+                                 scalar == "float" ? "float" : (isDepth ? "depth" : scalar.c_str()), res.hold->id, res.hold->b.width, res.hold->b.height,
+                                 res.hold->b.format, tfi && tfi->name ? tfi->name : "?", rt->format.c_str());
+                        return;
+                    }
+                }
+            }
+            std::string sampleType;
+            if (isDepth) sampleType = "depth";
+            else if (depthAsFloat) sampleType = "float";
+            else if (intAsFloat) sampleType = texCls == 2 ? "uint" : "sint";
+            else if (scalar == "sint") sampleType = "sint";
+            else if (scalar == "uint") sampleType = "uint";
+            else sampleType = (rt && rt->filterable) ? "float" : (rt ? "unfilterable-float" : "float");
+            {
+                std::string base = v.name;
+                if (base.size() > 6 && base.compare(base.size() - 6, 6, "_image") == 0) base.resize(base.size() - 6);
+                varSampleType[base] = sampleType;
+                varSampleType[v.name] = sampleType;
+            }
+            Frag lf;
+            lf.num("g", lb.g).num("b", lb.b).str("k", "t").str("st", sampleType).str("dim", dim).num("vis", lb.vis);
+            addLayout(lf.done());
+            Frag bf;
+            bf.num("g", lb.g).num("b", lb.b).num("id", id).num("mip", mip).num("mips", mips).num("layer", layer).num("layers", layers).str("dim", dim);
+            if (depthAsFloat) bf.boolean("dm", true);
+            addBind(bf.done());
+            pkey += "|t:" + sampleType + ":" + dim + (depthAsFloat ? ":dm" : "");
+            continue;
+        }
+        // unknown WGSL binding kind (should not happen for Tint WGSL)
+        once_log(g, "wvar:" + lb.sh->hash + ":" + v.name, "unclassified WGSL binding %s (%s, space %s) in %s; skipped draw", v.name.c_str(),
+                 ty.c_str(), v.space.c_str(), lb.sh->hash.c_str());
+        skip_draw(g, "unknown-binding-kind");
+        return;
+    }
+    // pipeline color targets
+    bool fsWritesLoc[8] = {};
+    for (const ShaderIo& o : fs->refl.outputs) {
+        const uint32_t e = o.array ? o.array : 1;
+        for (uint32_t k = 0; k < e && o.location + k < 8; ++k) fsWritesLoc[o.location + k] = true;
+    }
+    std::string targetsJson = "[";
+    for (uint32_t i = 0; i < targetCount; ++i) {
+        if (i) targetsJson += ',';
+        if (i < rts.size() && rts[i].id) {
+            BlendInfo bi{};
+            if (g.color.blend_enable_mask & (1u << i)) bi = g.blend[i];
+            std::string entry = "{\"fmt\":\"" + rts[i].fmt + "\"";
+            if (g.color.blend_enable_mask & (1u << i)) {
+                char tmp[128];
+                std::snprintf(tmp, sizeof tmp, ",\"blend\":[%d,%d,%d,%d,%d,%d]", bi.src_rgb, bi.dst_rgb, bi.src_a, bi.dst_a, bi.eq_rgb, bi.eq_a);
+                entry += tmp;
+                pkey += "|b" + std::string(tmp);
+            } else {
+                pkey += "|nb";
+            }
+            // WebGPU rejects a non-zero write mask on a color target the fragment stage has no output for (NVN/D3D simply
+            // leave such a target unwritten).
+            char wm[48];
+            std::snprintf(wm, sizeof wm, ",\"wm\":%d}", fsWritesLoc[i] ? (g.chmask.mask[i] & 0xf) : 0);
+            entry += wm;
+            pkey += std::string("w") + wm;
+            targetsJson += entry;
+        } else {
+            targetsJson += "null";
+        }
+    }
+    targetsJson += "]";
+    if (targetCount == 0 && !hasDepthTarget) {
+        // zero-target draw: one write-masked-off dummy color target; the presenter supplies the throwaway attachment
+        targetsJson = "[{\"fmt\":\"rgba8unorm\",\"wm\":0}]";
+        pkey += "|zdummy";
+    }
+
+    // pipeline depth state
+    std::string depthJson;
+    if (hasDepthTarget) {
+        const bool dtest = g.ds.depth_test;
+        const bool dwrite = g.ds.depth_test && g.ds.depth_write;
+        const bool stest = g.ds.stencil_test;
+        pkey += "|df:" + drt.fmt;
+        if (dtest || stest) {
+            bool biasOn = false;
+            if (g.poly.polygon_mode == NVN_POLYGON_MODE_FILL) biasOn = (g.poly.offset_enables & NVN_POLYGON_OFFSET_ENABLE_FILL) != 0;
+            else if (g.poly.polygon_mode == NVN_POLYGON_MODE_LINE) biasOn = (g.poly.offset_enables & NVN_POLYGON_OFFSET_ENABLE_LINE) != 0;
+            else if (g.poly.polygon_mode == NVN_POLYGON_MODE_POINT) biasOn = (g.poly.offset_enables & NVN_POLYGON_OFFSET_ENABLE_POINT) != 0;
+            const int biasConst = biasOn ? static_cast<int>(std::lrint(g.bias_units)) : 0;
+            const double biasSlope = biasOn ? g.bias_factor : 0.0;
+            const double biasClamp = biasOn ? g.bias_clamp : 0.0;
+            const char* dcomp = compare_name(dtest ? (g.ds.depth_func ? g.ds.depth_func : NVN_DEPTH_FUNC_LESS) : NVN_COMPARE_FUNC_ALWAYS);
+            Frag df;
+            df.str("fmt", drt.fmt)
+              .boolean("dw", dwrite)
+              .str("dc", dcomp)
+              .str("fc", compare_name(stest ? (g.ds.stencil_func[0] ? g.ds.stencil_func[0] : NVN_STENCIL_FUNC_ALWAYS) : NVN_STENCIL_FUNC_ALWAYS))
+              .str("ff", stencil_op_name(stest ? g.ds.stencil_fail[0] : 0))
+              .str("fp", stencil_op_name(stest ? g.ds.depth_pass[0] : 0))
+              .str("fd", stencil_op_name(stest ? g.ds.depth_fail[0] : 0))
+              .str("bc", compare_name(stest ? (g.ds.stencil_func[1] ? g.ds.stencil_func[1] : NVN_STENCIL_FUNC_ALWAYS) : NVN_STENCIL_FUNC_ALWAYS))
+              .str("bf", stencil_op_name(stest ? g.ds.stencil_fail[1] : 0))
+              .str("bp", stencil_op_name(stest ? g.ds.depth_pass[1] : 0))
+              .str("bd", stencil_op_name(stest ? g.ds.depth_fail[1] : 0))
+              .num("rm", stest ? static_cast<int>(g.stencil_vmask[0] & 0xff) : 0)
+              .num("wm", stest ? static_cast<int>(g.stencil_wmask[0] & 0xff) : 0)
+              .num("ref", stest ? static_cast<int>(g.stencil_ref[0] & 0xff) : 0)
+              .num("bias", biasConst)
+              .fl("slope", biasSlope)
+              .fl("clamp", biasClamp);
+            depthJson = df.done();
+            char dt[256];
+            std::snprintf(dt, sizeof dt, "|d:%d:%d:%s:%s%s%s%s%s%s:%d:%d:%d:%d:%g:%g", dwrite ? 1 : 0, dtest ? 1 : 0, dcomp,
+                          compare_name(stest ? (g.ds.stencil_func[0] ? g.ds.stencil_func[0] : NVN_STENCIL_FUNC_ALWAYS) : NVN_STENCIL_FUNC_ALWAYS),
+                          stencil_op_name(stest ? g.ds.stencil_fail[0] : 0), stencil_op_name(stest ? g.ds.depth_pass[0] : 0),
+                          stencil_op_name(stest ? g.ds.depth_fail[0] : 0),
+                          compare_name(stest ? (g.ds.stencil_func[1] ? g.ds.stencil_func[1] : NVN_STENCIL_FUNC_ALWAYS) : NVN_STENCIL_FUNC_ALWAYS),
+                          stencil_op_name(stest ? g.ds.depth_fail[1] : 0), stest ? 1 : 0,
+                          stest ? static_cast<int>(g.stencil_vmask[0] & 0xff) : 0, stest ? static_cast<int>(g.stencil_wmask[0] & 0xff) : 0,
+                          stest ? static_cast<int>(g.stencil_ref[0] & 0xff) : 0, biasSlope, biasClamp);
+            pkey += dt;
+            pkey += std::to_string(biasConst) + "|";
+        } else {
+            pkey += "|nd";
+        }
+    }
+    const char* cull = cull_name(g.poly.cull_face);
+    const char* front = g.poly.front_face == NVN_FRONT_FACE_CCW ? "ccw" : "cw";
+    pkey += "|p:" + std::string(topo) + ":" + cull + ":" + front;
+    // vertex layout key
+    std::string vbsJson = "[", attrsJson = "[";
+    for (size_t i = 0; i < vbs.size(); ++i) {
+        if (i) vbsJson += ',';
+        char tmp[96];
+        std::snprintf(tmp, sizeof tmp, "{\"step\":\"%s\",\"stride\":%u}", vbs[i].inst ? "instance" : "vertex", vbs[i].stride);
+        vbsJson += tmp;
+        pkey += vbs[i].inst ? "I" : "V";
+        pkey += std::to_string(vbs[i].stride) + ",";
+    }
+    vbsJson += "]";
+    for (size_t i = 0; i < vattrs.size(); ++i) {
+        if (i) attrsJson += ',';
+        char tmp[128];
+        std::snprintf(tmp, sizeof tmp, "{\"loc\":%d,\"slot\":%d,\"off\":%u,\"fmt\":\"%s\"}", vattrs[i].loc, vattrs[i].slot, vattrs[i].off,
+                      vattrs[i].fmt);
+        attrsJson += tmp;
+        pkey += std::to_string(vattrs[i].loc) + ":" + std::to_string(vattrs[i].slot) + ":" + std::to_string(vattrs[i].off) + ":" + vattrs[i].fmt + ";";
+    }
+    attrsJson += "]";
+
+    const std::string vsEntry = vs->refl.entry.empty() ? "main" : vs->refl.entry;
+    const std::string fsEntry = fs->refl.entry.empty() ? "main" : fs->refl.entry;
+    std::string vsSendHash = vs->hash, fsSendHash = fs->hash;
+    std::string vsSendCode = vs->wgsl, fsSendCode = fs->wgsl;
+    bool vsVarChanged = false, fsVarChanged = false;
+    for (const auto& rw : stxVarRewrites) {
+        std::string& code = rw.stageId == 0 ? vsSendCode : fsSendCode;
+        const size_t vp = code.find("var " + rw.name);
+        if (vp == std::string::npos) continue;
+        const size_t semi = code.find(';', vp);
+        if (semi == std::string::npos) continue;
+        const size_t ts = code.find("texture_storage_", vp);
+        if (ts == std::string::npos || ts > semi) continue;
+        const size_t lt = code.find('<', ts), gt = code.find('>', lt);
+        if (lt == std::string::npos || gt == std::string::npos || gt > semi) continue;
+        code.replace(lt + 1, gt - lt - 1, rw.fmt + ", write");
+        if (rw.stageId == 0) vsVarChanged = true; else fsVarChanged = true;
+    }
+    if (!intFloatKeys.empty()) {
+        bool vsCh = false, fsCh = false;
+        int vsCalls = 0, fsCalls = 0;
+        static const std::set<std::pair<uint32_t, uint32_t>> noDepthKeys;
+        std::string vc = specialize_shader_wgsl(vs, noDepthKeys, intFloatKeys, vsCh, vsCalls);
+        std::string fc = specialize_shader_wgsl(fs, noDepthKeys, intFloatKeys, fsCh, fsCalls);
+        if (vsCh) { vsSendCode = std::move(vc); vsVarChanged = true; }
+        if (fsCh) { fsSendCode = std::move(fc); fsVarChanged = true; }
+    }
+    {
+        int vsHoist = 0, fsHoist = 0;
+        if (hoist_resource_samplers(vsSendCode, vsHoist)) vsVarChanged = true;
+        if (hoist_resource_samplers(fsSendCode, fsHoist)) fsVarChanged = true;
+        if (vsHoist || fsHoist) {
+            once_log(g, "hoist:" + vs->hash + ":" + fs->hash, "hoisted resource-table samplers vs=%d fs=%d", vsHoist, fsHoist);
+        }
+    }
+    for (const UniConv& u : uniConvs) {
+        if (rewrite_uniform_to_storage(vsSendCode, u.g, u.b)) vsVarChanged = true;
+        if (rewrite_uniform_to_storage(fsSendCode, u.g, u.b)) fsVarChanged = true;
+    }
+    if (vsVarChanged) {
+        char hx[32]; std::snprintf(hx, sizeof hx, "%016llx", static_cast<unsigned long long>(fnv1a64_str(vsSendCode)));
+        vsSendHash = vs->hash + "-v" + hx;
+        once_log(g, "dvar-vs:" + vsSendHash, "shader variant vs %s -> %s", vs->hash.c_str(), vsSendHash.c_str());
+    }
+    if (fsVarChanged) {
+        char hx[32]; std::snprintf(hx, sizeof hx, "%016llx", static_cast<unsigned long long>(fnv1a64_str(fsSendCode)));
+        fsSendHash = fs->hash + "-v" + hx;
+        once_log(g, "dvar-fs:" + fsSendHash, "shader variant fs %s -> %s", fs->hash.c_str(), fsSendHash.c_str());
+    }
+    if (vsVarChanged || fsVarChanged) pkey += "|vd:" + vsSendHash + "|fd:" + fsSendHash;
+    pkey += "|g" + layoutJson;
+    pkey += "|t" + targetsJson;
+    pkey += "|d" + depthJson;
+
+    uint32_t pid = 0;
+    auto pit = g.pipelines.find(pkey);
+    if (pit != g.pipelines.end()) pid = pit->second;
+    else {
+        pid = g.next_pipeline++;
+        g.pipelines.emplace(pkey, pid);
+        ++st.pipelines;
+        if (g.shaders_sent.insert(vsSendHash).second) {
+            Batch& sb = g.batch;
+            sb.open("shader");
+            sb.keys("hash", vsSendHash);
+            sb.keys("code", vsSendCode);
+            sb.close();
+        }
+        if (g.shaders_sent.insert(fsSendHash).second) {
+            Batch& sb = g.batch;
+            sb.open("shader");
+            sb.keys("hash", fsSendHash);
+            sb.keys("code", fsSendCode);
+            sb.close();
+        }
+        Batch& pb = g.batch;
+        pb.open("pipe");
+        pb.keyu("id", pid);
+        pb.keys("vs", vsSendHash);
+        pb.keys("fs", fsSendHash);
+        pb.keys("ve", vsEntry);
+        pb.keys("fe", fsEntry);
+        pb.k("layout").raw(("[" + layoutJson + "]").c_str());
+        pb.keyb("rt", usesRT);
+        pb.k("targets").raw(targetsJson.c_str());
+        if (!depthJson.empty()) pb.k("depth").raw(depthJson.c_str());
+        pb.keys("topo", topo);
+        pb.keys("cull", cull);
+        pb.keys("front", front);
+        if (indexed && std::strcmp(topo, "triangle-strip") == 0) pb.keys("strip", indexFmt);
+        pb.k("vbs").raw(vbsJson.c_str());
+        pb.k("attrs").raw(attrsJson.c_str());
+        pb.keyi("dummy", dummySlot);
+        pb.close();
+        if (st.pipelines <= 40) {
+            NXLOG_I(kTag, "pipeline #%u: %s + %s, %zu bindings, %u color targets, depth=%s, topo=%s, cull=%s front=%s, %zu attrs layout=%s targets=%s",
+                    pid, vsSendHash.c_str(), fsSendHash.c_str(), merged.size(), targetCount, hasDepthTarget ? drt.fmt.c_str() : "-", topo,
+                    cull, front, vattrs.size(), layoutJson.c_str(), targetsJson.c_str());
+        }
+    }
+
+    // viewport + scissor
+    double vx = 0, vy = 0, vw = fbw, vh = fbh;
+    if (g.nvp > 0) {
+        vx = g.vp[0][0]; vy = g.vp[0][1]; vw = g.vp[0][2]; vh = g.vp[0][3];
+    }
+    if (!(vw > 0) || !(vh > 0)) { skip_draw(g, "bad-viewport"); return; }
+    if (vx < 0) { vw += vx; vx = 0; }
+    if (vy < 0) { vh += vy; vy = 0; }
+    if (vx + vw > fbw) vw = fbw - vx;
+    if (vy + vh > fbh) vh = fbh - vy;
+    if (!(vw > 0) || !(vh > 0)) { skip_draw(g, "clipped-viewport"); return; }
+    double minD = 0, maxD = 1;
+    if (g.ndr > 0) {
+        minD = g.dr[0][0]; maxD = (g.dr[0][0] == 0.0f && g.dr[0][1] == 0.0f) ? 1.0 : g.dr[0][1];
+    }
+    if (minD < 0) minD = 0;
+    if (minD > 1) minD = 1;
+    if (maxD < 0) maxD = 0;
+    if (maxD > 1) maxD = 1;
+    int sx = 0, sy = 0, sw = (int)fbw, sh = (int)fbh;
+    if (g.nsc > 0) { sx = g.sc[0][0]; sy = g.sc[0][1]; sw = g.sc[0][2]; sh = g.sc[0][3]; }
+    if (sx < 0) { sw += sx; sx = 0; }
+    if (sy < 0) { sh += sy; sy = 0; }
+    if (sx + sw > (int)fbw) sw = (int)fbw - sx;
+    if (sy + sh > (int)fbh) sh = (int)fbh - sy;
+    if (sw <= 0 || sh <= 0) { skip_draw(g, "empty-scissor"); return; }
+
+    // vertex buffer data: only the prefix the draw actually touches (a full bound buffer can be 10+ MB, and copying the whole
+    // thing for every draw made each batch blob huge and the batch post slow on the game thread).
+    uint64_t maxVertexUsed = 0, instUsed = 0;
+    if (indexed) {
+        const int64_t mv = static_cast<int64_t>(maxIndexUsed) + baseVertex;
+        maxVertexUsed = mv >= 0 ? static_cast<uint64_t>(mv) + 1 : 0;
+    } else {
+        maxVertexUsed = static_cast<uint64_t>(firstVertex) + drawCount;
+    }
+    instUsed = static_cast<uint64_t>(firstInstance) + instances;
+    struct VBData { int slot; size_t off; uint32_t len; };
+    std::vector<VBData> vbdata;
+    for (size_t i = 0; i < vbs.size(); ++i) {
+        if (vbs[i].dummy) continue;
+        const BufRange& r = g.vtx[vbs[i].nvnSlot];
+        if (!r.addr || !r.size) { skip_draw(g, "vb-unbound"); return; }
+        const uint64_t units = vbs[i].inst ? instUsed : maxVertexUsed;
+        const uint64_t need = (units + 1) * static_cast<uint64_t>(vbs[i].stride);
+        const uint64_t want = std::min<uint64_t>({r.size, std::max<uint64_t>(need, vbs[i].stride), 64ull << 20});
+        const uint32_t n = static_cast<uint32_t>((want + 3) & ~3ull);
+        if (n == 0) { skip_draw(g, "vb-empty"); return; }
+        std::vector<uint8_t> tmp(n, 0);
+        GREED(g, r.addr, tmp.data(), static_cast<size_t>(want));
+        const size_t off = b.add(tmp.data(), n);
+        vbdata.push_back({static_cast<int>(i), off, n});
+        st.drawBytes += n;
+    }
+
+    if (usesRT) sync_pools_for_table(g);
+    // draw command
+    Batch& db = g.batch;
+    db.open("draw");
+    db.keyu("pipe", pid);
+    std::string rtJson = "[";
+    for (uint32_t i = 0; i < targetCount; ++i) {
+        if (i) rtJson += ',';
+        if (i < rts.size() && rts[i].id) {
+            char tmp[96];
+            std::snprintf(tmp, sizeof tmp, "{\"id\":%u,\"mip\":%u,\"layer\":%u}", rts[i].id, rts[i].mip, rts[i].layer);
+            rtJson += tmp;
+        } else rtJson += "null";
+    }
+    rtJson += "]";
+    db.k("rt").raw(rtJson.c_str());
+    if (hasDepthTarget) {
+        char tmp[96];
+        std::snprintf(tmp, sizeof tmp, "{\"id\":%u,\"mip\":%u,\"layer\":%u}", drt.id, drt.mip, drt.layer);
+        db.k("dp").raw(tmp);
+    }
+    char vp[160];
+    std::snprintf(vp, sizeof vp, "[%.4f,%.4f,%.4f,%.4f,%.6f,%.6f]", vx, vy, vw, vh, minD, maxD);
+    db.k("vp").raw(vp);
+    char sc[80];
+    std::snprintf(sc, sizeof sc, "[%d,%d,%d,%d]", sx, sy, sw, sh);
+    db.k("sc").raw(sc);
+    db.k("binds").raw(("[" + bindsJson + "]").c_str());
+    std::string vbJson = "[";
+    for (size_t i = 0; i < vbdata.size(); ++i) {
+        if (i) vbJson += ',';
+        char tmp[96];
+        std::snprintf(tmp, sizeof tmp, "{\"slot\":%d,\"off\":%zu,\"len\":%u}", vbdata[i].slot, vbdata[i].off, vbdata[i].len);
+        vbJson += tmp;
+    }
+    vbJson += "]";
+    db.k("vb").raw(vbJson.c_str());
+    if (indexed) {
+        char tmp[128];
+        std::snprintf(tmp, sizeof tmp, "{\"off\":%zu,\"len\":%u,\"fmt\":\"%s\"}", indexOff, indexLen, indexFmt.c_str());
+        db.k("ib").raw(tmp);
+    }
+    {
+        Frag dr;
+        dr.num("count", drawCount).num("inst", instances).num("first", firstVertex).num("baseV", baseVertex).num("firstInst", firstInstance);
+        db.k("dr").raw(dr.done().c_str());
+    }
+    db.close();
+    ++st.draws_sent;
+}
+
+
+static std::string wgpu_storage_format(const std::string& actual) {
+    static const std::set<std::string> supported = {
+        "rgba8unorm", "rgba8snorm", "rgba8uint", "rgba8sint", "rgba16uint", "rgba16sint", "rgba16float",
+        "r32uint", "r32sint", "r32float", "rg32uint", "rg32sint", "rg32float",
+        "rgba32uint", "rgba32sint", "rgba32float",
+    };
+    if (supported.count(actual)) return actual;
+    if (actual == "rgba8unorm-srgb" || actual == "bgra8unorm" || actual == "bgra8unorm-srgb") return "rgba8unorm";
+    if (actual == "r8unorm" || actual == "r8snorm" || actual == "rg8unorm" || actual == "rg8snorm") return "rgba8unorm";
+    if (actual.size() >= 4 && actual.compare(actual.size() - 4, 4, "uint") == 0) return "rgba32uint";
+    if (actual.size() >= 4 && actual.compare(actual.size() - 4, 4, "sint") == 0) return "rgba32sint";
+    if (actual.find("float") != std::string::npos || actual == "rgb10a2unorm") return "rgba16float";
+    return "rgba8unorm";
+}
+
+static std::string storage_buf_key(uint64_t addr, uint32_t nbytes) {
+    char b[64];
+    std::snprintf(b, sizeof b, "0x%llx/%u", static_cast<unsigned long long>(addr), nbytes);
+    return b;
+}
+
+// Compute dispatch replay: builds/caches a compute pipeline and emits a "dispatch" command with bind group descriptions.
+// Storage buffers use persistent page-side buffers keyed by guest address so compute results stay visible to later dispatches
+// and draws (C++ marks ranges written by a compute shader in gpu_buf_dirty to skip re-uploading stale guest bytes).
+static bool wgsl_call_uses_var(const std::string& code, const char* fn, const std::string& var) {
+    const size_t fl = std::strlen(fn);
+    for (size_t pos = 0; (pos = code.find(fn, pos)) != std::string::npos; pos += fl) {
+        size_t p = pos + fl;
+        while (p < code.size() && std::isspace(static_cast<unsigned char>(code[p]))) ++p;
+        if (p >= code.size() || code[p] != '(') continue;
+        ++p;
+        while (p < code.size() && std::isspace(static_cast<unsigned char>(code[p]))) ++p;
+        if (code.compare(p, var.size(), var) == 0) {
+            const size_t e = p + var.size();
+            if (e >= code.size() || !(std::isalnum(static_cast<unsigned char>(code[e])) || code[e] == '_')) return true;
+        }
+    }
+    return false;
+}
+
+static std::string rewrite_texload_add_level(const std::string& code, const std::string& var) {
+    std::string out;
+    out.reserve(code.size() + 256);
+    const size_t npos = std::string::npos;
+    size_t i = 0;
+    while (i < code.size()) {
+        size_t p = code.find("textureLoad", i);
+        if (p == npos) { out.append(code, i, npos); break; }
+        size_t q = p + 11;
+        while (q < code.size() && std::isspace(static_cast<unsigned char>(code[q]))) ++q;
+        if (q >= code.size() || code[q] != '(') { out.append(code, i, p + 11 - i); i = p + 11; continue; }
+        size_t a = q + 1;
+        while (a < code.size() && std::isspace(static_cast<unsigned char>(code[a]))) ++a;
+        if (code.compare(a, var.size(), var) != 0) { out.append(code, i, p + 11 - i); i = p + 11; continue; }
+        // find the matching close paren of the call (q is the opening paren)
+        int depth = 0;
+        size_t j = q + 1;
+        for (; j < code.size(); ++j) {
+            if (code[j] == '(') ++depth;
+            else if (code[j] == ')') { if (depth == 0) break; --depth; }
+        }
+        if (j >= code.size()) { out.append(code, i, npos); break; }
+        // count top-level args: storage textureLoad has two (texture, coords); sampled needs a level third argument
+        out.append(code, i, j - i);
+        out += ", 0";
+        out += ')';
+        i = j + 1;
+    }
+    return out;
+}
+
+// Read side of a read+write storage texture split: textureLoad(<var>, coords) -> textureLoad(<sampleVar>, coords, 0)
+// on the sampled snapshot binding (texture_2d<f32>, one mip level).
+static std::string rewrite_texload_sample(const std::string& code, const std::string& var, const std::string& sampleVar) {
+    std::string out;
+    out.reserve(code.size() + 256);
+    const size_t npos = std::string::npos;
+    const auto ident = [](char c) { return std::isalnum(static_cast<unsigned char>(c)) || c == '_'; };
+    size_t i = 0;
+    while (i < code.size()) {
+        size_t p = code.find("textureLoad", i);
+        if (p == npos) { out.append(code, i, npos); break; }
+        size_t q = p + 11;
+        while (q < code.size() && std::isspace(static_cast<unsigned char>(code[q]))) ++q;
+        if (q >= code.size() || code[q] != '(') { out.append(code, i, p + 11 - i); i = p + 11; continue; }
+        size_t a = q + 1;
+        while (a < code.size() && std::isspace(static_cast<unsigned char>(code[a]))) ++a;
+        if (code.compare(a, var.size(), var) != 0 || (a + var.size() < code.size() && ident(code[a + var.size()]))) {
+            out.append(code, i, p + 11 - i);
+            i = p + 11;
+            continue;
+        }
+        int depth = 0;
+        size_t j = q + 1;
+        for (; j < code.size(); ++j) {
+            if (code[j] == '(') ++depth;
+            else if (code[j] == ')') { if (depth == 0) break; --depth; }
+        }
+        if (j >= code.size()) { out.append(code, i, npos); break; }
+        out.append(code, i, a - i);
+        out += sampleVar;
+        out.append(code, a + var.size(), j - (a + var.size()));
+        out += ", 0)";
+        i = j + 1;
+    }
+    return out;
+}
+
+// Writes to an integer storage texture need an integer texel type. Tint emits a vec4<f32> value for unknown-format
+// storage images (rewritten to rgba8unorm in the SPIR-V preprocess); when the actual NVN texture is an integer format
+// (e.g. r32uint for the 3D lookup volume) the f32 bit pattern is the intended integer value, so bitcast the vector.
+static std::string rewrite_texstore_value(const std::string& code, const std::string& var, const std::string& vecType) {
+    std::string out;
+    out.reserve(code.size() + 256);
+    const size_t npos = std::string::npos;
+    const auto ident = [](char c) { return std::isalnum(static_cast<unsigned char>(c)) || c == '_'; };
+    size_t i = 0;
+    while (i < code.size()) {
+        size_t p = code.find("textureStore", i);
+        if (p == npos) { out.append(code, i, npos); break; }
+        size_t q = p + 12;
+        while (q < code.size() && std::isspace(static_cast<unsigned char>(code[q]))) ++q;
+        if (q >= code.size() || code[q] != '(') { out.append(code, i, p + 12 - i); i = p + 12; continue; }
+        size_t a = q + 1;
+        while (a < code.size() && std::isspace(static_cast<unsigned char>(code[a]))) ++a;
+        if (code.compare(a, var.size(), var) != 0 || (a + var.size() < code.size() && ident(code[a + var.size()]))) {
+            out.append(code, i, p + 12 - i);
+            i = p + 12;
+            continue;
+        }
+        int depth = 0;
+        size_t j = q + 1;
+        for (; j < code.size(); ++j) {
+            if (code[j] == '(') ++depth;
+            else if (code[j] == ')') { if (depth == 0) break; --depth; }
+        }
+        if (j >= code.size()) { out.append(code, i, npos); break; }
+        std::vector<size_t> commas;
+        depth = 0;
+        for (size_t k = q + 1; k < j; ++k) {
+            const char c = code[k];
+            if (c == '(' || c == '[') ++depth;
+            else if (c == ')' || c == ']') --depth;
+            else if (c == ',' && depth == 0) commas.push_back(k);
+        }
+        if (commas.size() < 2) { out.append(code, i, j + 1 - i); i = j + 1; continue; }
+        size_t vs = commas[1] + 1;
+        while (vs < j && std::isspace(static_cast<unsigned char>(code[vs]))) ++vs;
+        out.append(code, i, vs - i);
+        out += "bitcast<" + vecType + ">(";
+        out.append(code, vs, j - vs);
+        out += "))";
+        i = j + 1;
+    }
+    return out;
+}
+
+void replay_compute_dispatch(GpuState& g, const P_Dispatch& dp) {
+    const ShaderInfo* cs = g.bound_program ? g.bound_program->stage[5] : nullptr;
+    if (!cs) { skip_draw(g, "compute-no-program"); return; }
+    if (cs->wgsl.empty()) { skip_draw(g, "compute-no-wgsl:" + cs->hash); return; }
+    std::string csCode = cs->wgsl;
+    std::string csHash = cs->hash;
+    std::vector<std::pair<std::string, std::string>> stxRewrites;   // WGSL var name -> target storage format
+    std::vector<std::string> stxSampleVars;                         // read-only storage texture vars split to sampled texture_2d<f32>
+    std::vector<std::string> roStorageVars;                         // read_write WGSL vars the shader never writes -> storage, read
+    struct RwSplit { std::string name, sampleVar; uint32_t group, bind; };
+    std::vector<RwSplit> rwSplits;                                  // read+write storage texture vars -> storage write + snapshot sampled read
+
+    const ShaderWgslInfo& wi = wgsl_info(g, cs);
+    Batch& b = g.batch;
+    std::string layoutJson, bindsJson, pkey = "c1|" + csHash + "|";
+    auto addLayout = [&](const std::string& x) { if (!layoutJson.empty()) layoutJson += ','; layoutJson += x; };
+    auto addBind = [&](const std::string& x) { if (!bindsJson.empty()) bindsJson += ','; bindsJson += x; };
+    std::map<std::string, std::string> varSampleType;
+    std::vector<std::string> dirty_after;
+    struct UniConv { uint32_t g, b; };
+    std::vector<UniConv> uniConvs;               // uniform bindings moved to read-only storage (WebGPU allows 12)
+    {
+        int cu = 0;
+        for (const WgslVar& v : wi.vars) if (v.space == "uniform") ++cu;
+        auto converted = [&](const WgslVar& v) {
+            for (const UniConv& u : uniConvs) if (u.g == v.group && u.b == v.binding) return true;
+            return false;
+        };
+        auto convert = [&](size_t vi) {
+            const WgslVar& v = wi.vars[vi];
+            if (v.space != "uniform" || converted(v)) return false;
+            uniConvs.push_back({v.group, v.binding});
+            --cu;
+            return true;
+        };
+        for (size_t vi = 0; vi < wi.vars.size() && cu > 12; ++vi)
+            if (wi.vars[vi].space == "uniform" && wi.vars[vi].name == "nxrt_sids") convert(vi);
+        for (size_t vi = 0; vi < wi.vars.size() && cu > 12; ++vi) {
+            const WgslVar& v = wi.vars[vi];
+            const DescriptorBinding* rb = wi.matched[vi];
+            if (v.space != "uniform") continue;
+            if (rb && rb->nvn.source == NvnSource::SupportBuffer) continue;
+            if (!uniform_type_storage_safe(cs, v.type)) continue;
+            convert(vi);
+        }
+        if (!uniConvs.empty())
+            once_log(g, "cuconv:" + cs->hash, "compute uniform overflow: converted %zu binding(s) to storage-read for %s",
+                     uniConvs.size(), cs->hash.c_str());
+        if (cu > 12)
+            once_log(g, "cuconvfail:" + cs->hash, "compute uniform limit still exceeded for %s (%d)", cs->hash.c_str(), cu);
+    }
+
+    for (size_t vi = 0; vi < wi.vars.size(); ++vi) {
+        const WgslVar& v = wi.vars[vi];
+        const DescriptorBinding* rb = wi.matched[vi];
+        const std::string& ty = v.type;
+        if (v.space == "uniform") {
+            bool zero = false, drvC0 = false;
+            int marker = 0;   // 1 support buffer
+            size_t off = 0; uint32_t len = 0;
+            if (v.name == "nxrt_sids") {
+                zero = true;
+            } else if (rb && rb->nvn.source == NvnSource::SupportBuffer) {
+                marker = 1;
+            } else if (rb && rb->nvn.source == NvnSource::DriverConstants) {
+                drvC0 = true;
+                std::vector<uint8_t> c0(4096, 0);
+                const uint32_t grp[3] = {dp.x, dp.y, dp.z};
+                std::memcpy(c0.data() + 4, grp, sizeof grp);
+                std::memcpy(c0.data() + 0x10, g.push_cmp, std::min<size_t>(sizeof g.push_cmp, c0.size() - 0x10));
+                off = b.add(c0.data(), c0.size()); len = static_cast<uint32_t>(c0.size());
+            } else if (rb && rb->nvn.source == NvnSource::ConstantData) {
+                if (!cs->constants.empty()) {
+                    off = b.add(cs->constants.data(), cs->constants.size());
+                    len = static_cast<uint32_t>(cs->constants.size());
+                } else zero = true;
+            } else if (rb && rb->nvn.source == NvnSource::UniformBlock) {
+                const int idx = rb->nvn.index;
+                if (idx >= 0 && idx < 16 && g.ubo[5][idx].addr && g.ubo[5][idx].size) {
+                    const uint32_t n = static_cast<uint32_t>(std::min<uint64_t>(g.ubo[5][idx].size, 65536));
+                    std::vector<uint8_t> tmp(n, 0);
+                    GREED(g, g.ubo[5][idx].addr, tmp.data(), n);
+                    off = b.add(tmp.data(), n); len = n;
+                    once_log(g, "cubo:" + cs->hash + ":" + v.name,
+                             "compute UBO %s %s ub%d addr=0x%llx size=%llu", cs->hash.c_str(), v.name.c_str(), idx,
+                             static_cast<unsigned long long>(g.ubo[5][idx].addr), static_cast<unsigned long long>(g.ubo[5][idx].size));
+                } else zero = true;
+            } else if (rb && rb->nvn.source == NvnSource::PushConstants) {
+                const int slot = rb->nvn.index;
+                if (slot >= 0 && slot < 8) { off = b.add(g.push_cmp + slot * 256, 256); len = 256; }
+                else zero = true;
+            } else zero = true;
+            const bool uniConv = [&] {
+                for (const UniConv& u : uniConvs) if (u.g == v.group && u.b == v.binding) return true;
+                return false;
+            }();
+            Frag lf;
+            lf.num("g", v.group).num("b", v.binding).str("k", uniConv ? "s" : "u");
+            if (uniConv) lf.boolean("ro", true);
+            lf.num("vis", 4);
+            addLayout(lf.done());
+            Frag bf;
+            bf.num("g", v.group).num("b", v.binding);
+            if (marker == 1) bf.boolean("sup", true);
+            else if (drvC0) { bf.boolean("drv", true); bf.num("off", off).num("len", len); }
+            else if (zero) bf.boolean("z", true);
+            else bf.num("off", off).num("len", len);
+            if (uniConv && !zero) bf.boolean("sread", true);
+            addBind(bf.done());
+            pkey += uniConv ? "|us" : "|u";
+            continue;
+        }
+        if (v.space.compare(0, 7, "storage") == 0) {
+            // A read_write declaration the shader never stores through can be bound read-only.  Besides matching NVN's
+            // actual access, this lets two bindings alias the same buffer in one dispatch without WebGPU's writable
+            // storage aliasing error.
+            const bool declaredRw = v.space.find("read_write") != std::string::npos;
+            const bool ro = !declaredRw || (rb && !rb->written);
+            if (ro && declaredRw) roStorageVars.push_back(v.name);
+            const int idx = rb ? rb->nvn.index : -1;
+            uint64_t addr = 0, bsz = 0;
+            if (rb && rb->nvn.source == NvnSource::UniformAsStorage) {
+                if (idx >= 0 && idx < 16 && g.ubo[5][idx].addr && g.ubo[5][idx].size) { addr = g.ubo[5][idx].addr; bsz = g.ubo[5][idx].size; }
+            } else if (rb && rb->nvn.source == NvnSource::StorageBuffer) {
+                if (idx >= 0 && idx < 16 && g.ssbo[5][idx].addr && g.ssbo[5][idx].size) { addr = g.ssbo[5][idx].addr; bsz = g.ssbo[5][idx].size; }
+            } else if (idx >= 0 && idx < 16 && g.ssbo[5][idx].addr && g.ssbo[5][idx].size) {
+                addr = g.ssbo[5][idx].addr; bsz = g.ssbo[5][idx].size;
+            }
+            Frag lf; lf.num("g", v.group).num("b", v.binding).str("k", "s").boolean("ro", ro).num("vis", 4);
+            addLayout(lf.done());
+            Frag bf; bf.num("g", v.group).num("b", v.binding);
+            if (!addr || !bsz) {
+                bf.boolean("z", true);
+            } else {
+                const uint64_t want64 = std::min<uint64_t>(bsz, 64ull << 20);
+                const uint32_t n = static_cast<uint32_t>((want64 + 3) & ~3ull);
+                const std::string key = storage_buf_key(addr, n);
+                bf.str("addr", key).num("size", n);
+                if (!g.gpu_buf_dirty.count(key)) {
+                    std::vector<uint8_t> tmp(n, 0);
+                    GREED(g, addr, tmp.data(), static_cast<size_t>(want64));
+                    const size_t off = b.add(tmp.data(), n);
+                    bf.num("off", off).num("len", n);
+                }
+                if (rb && rb->written) dirty_after.push_back(key);
+                once_log(g, "csbuf:" + cs->hash + ":" + v.name,
+                         "compute storage binding %s %s src%d idx%d addr=0x%llx size=%llu ro=%d written=%d dirty=%d", cs->hash.c_str(),
+                         v.name.c_str(), rb ? static_cast<int>(rb->nvn.source) : -1, idx, static_cast<unsigned long long>(addr),
+                         static_cast<unsigned long long>(bsz), ro ? 1 : 0, rb && rb->written ? 1 : 0, g.gpu_buf_dirty.count(key) ? 1 : 0);
+            }
+            addBind(bf.done());
+            pkey += ro ? "|sr" : "|sw";
+            continue;
+        }
+        const bool is_sampler = (ty == "sampler" || ty == "sampler_comparison");
+        const bool is_stx = ty.compare(0, 16, "texture_storage_") == 0;
+        const bool is_tex = !is_sampler && !is_stx && ty.compare(0, 8, "texture_") == 0;
+        if (is_sampler) {
+            TexHandleRes res;
+            if (rb) resolve_tex_handle(g, 5, *rb, res);
+            SamplerInfo smp{};
+            if (res.has_smp) smp = res.smp;
+            else {
+                smp.mag_filter = NVN_MAG_FILTER_LINEAR; smp.min_filter = NVN_MIN_FILTER_LINEAR;
+                smp.wrap_s = smp.wrap_t = smp.wrap_r = NVN_WRAP_MODE_CLAMP_TO_EDGE; smp.lod_min = 0; smp.lod_max = 32; smp.max_anisotropy = 1;
+            }
+            const bool cmp = ty == "sampler_comparison";
+            bool nonFiltering = false;
+            {
+                std::string base = v.name;
+                if (base.size() > 8 && base.compare(base.size() - 8, 8, "_sampler") == 0) base.resize(base.size() - 8);
+                else if (base.size() > 4 && base.compare(base.size() - 4, 4, "_smp") == 0) base.resize(base.size() - 4);
+                auto it = varSampleType.find(base);
+                if (it != varSampleType.end() && (it->second == "unfilterable-float" || it->second == "sint" || it->second == "uint"))
+                    nonFiltering = true;
+            }
+            if (cmp && smp.compare_mode != NVN_COMPARE_MODE_COMPARE_R_TO_TEXTURE) {
+                smp.compare_mode = NVN_COMPARE_MODE_COMPARE_R_TO_TEXTURE; smp.compare_func = NVN_COMPARE_FUNC_LESS;
+            } else if (!cmp) smp.compare_mode = NVN_COMPARE_MODE_NONE;
+            if (nonFiltering) { smp.mag_filter = NVN_MAG_FILTER_NEAREST; smp.min_filter = NVN_MIN_FILTER_NEAREST; smp.max_anisotropy = 1; }
+            Frag lf; lf.num("g", v.group).num("b", v.binding).str("k", "sm").boolean("cmp", cmp).boolean("nf", nonFiltering).num("vis", 4);
+            addLayout(lf.done());
+            std::string frag = "{\"g\":" + std::to_string(v.group) + ",\"b\":" + std::to_string(v.binding) + ",\"sm\":";
+            const size_t before = b.js.size();
+            emit_sampler(b, smp);
+            frag += b.js.substr(before) + "}";
+            b.js.resize(before);
+            addBind(frag);
+            pkey += cmp ? "|mc" : "|m";
+            continue;
+        }
+        if (is_stx) {
+            std::string fmt, acc = "write";
+            const size_t lt = ty.find('<');
+            if (lt != std::string::npos) {
+                const size_t gt = ty.find('>', lt);
+                const std::string inner = ty.substr(lt + 1, gt == std::string::npos ? std::string::npos : gt - lt - 1);
+                const size_t comma = inner.find(',');
+                if (comma != std::string::npos) {
+                    fmt = inner.substr(0, comma);
+                    acc = inner.substr(comma + 1);
+                    while (!fmt.empty() && fmt.back() == ' ') fmt.pop_back();
+                    while (!acc.empty() && acc.front() == ' ') acc.erase(acc.begin());
+                } else fmt = inner;
+            }
+            if (acc == "read_write") acc = "write";
+            const std::string dim = view_dim_of_texture_type(ty);
+            TexHandleRes res;
+            if (rb) resolve_tex_handle(g, 5, *rb, res);
+            RTex* rt = nullptr; uint32_t id = 0, mip = 0, layer = 0;
+            if (res.hold) {
+                rt = remote_texture_for_use(g, res.hold.get(), true, true);
+                if (rt) {
+                    id = res.hold->id;
+                    if (res.has_view && res.view.has_levels) mip = static_cast<uint32_t>(std::max(0, res.view.min_level));
+                    if (res.has_view && res.view.has_layers) layer = static_cast<uint32_t>(std::max(0, res.view.min_layer));
+                }
+            }
+            const std::string actualFmt = rt ? rt->format : fmt;
+            const std::string targetFmt = rt ? wgpu_storage_format(rt->format) : fmt;
+            const bool useMirror = rt && targetFmt != rt->format;
+            const bool readsVar = wgsl_call_uses_var(cs->wgsl, "textureLoad", v.name);
+            const bool writesVar = wgsl_call_uses_var(cs->wgsl, "textureStore", v.name);
+            if (readsVar && writesVar) {
+                // Read-write storage texture: WebGPU storage textures are write-only, and a compute pass may not bind the
+                // same texture subresource as both sampled and writable.  Keep the write-only storage binding at (g, b) for
+                // textureStore and add a sampled texture binding at the next free binding in the same group for textureLoad;
+                // the presenter snapshots the texture before the dispatch so the reads observe the pre-dispatch contents.
+                const bool floatFmt = actualFmt.find("uint") == std::string::npos && actualFmt.find("sint") == std::string::npos &&
+                                      actualFmt.find("32float") == std::string::npos && actualFmt.find("32uint") == std::string::npos &&
+                                      actualFmt.find("32sint") == std::string::npos;
+                if (dim != "2d" || !rt || !floatFmt) {
+                    once_log(g, "csrw:" + cs->hash + ":" + v.name,
+                             "compute storage texture %s %s is both read and written; no snapshot split for dim=%s actual=%s; dispatch skipped",
+                             cs->hash.c_str(), v.name.c_str(), dim.c_str(), actualFmt.c_str());
+                    skip_draw(g, "compute-rw-storage-texture:" + cs->hash);
+                    return;
+                }
+                uint32_t b2 = 1;
+                auto bindingTaken = [&](uint32_t bb) {
+                    for (const auto& x : wi.vars)
+                        if (x.group == v.group && x.binding == bb) return true;
+                    for (const auto& r : rwSplits)
+                        if (r.group == v.group && r.bind == bb) return true;
+                    return false;
+                };
+                while (bindingTaken(b2)) ++b2;
+                RwSplit sp;
+                sp.name = v.name;
+                sp.sampleVar = v.name + "_rd";
+                sp.group = v.group;
+                sp.bind = b2;
+                rwSplits.push_back(sp);
+                if (targetFmt != fmt) stxRewrites.push_back({v.name, targetFmt});
+                Frag wl; wl.num("g", v.group).num("b", v.binding).str("k", "stx").str("fmt", targetFmt).str("acc", "write").str("dim", dim).num("vis", 4);
+                addLayout(wl.done());
+                Frag wb; wb.num("g", v.group).num("b", v.binding).num("id", id).num("mip", mip).num("layer", layer).str("dim", dim);
+                if (useMirror) wb.boolean("mir", true);
+                wb.boolean("wr", true);
+                addBind(wb.done());
+                Frag rl; rl.num("g", v.group).num("b", b2).str("k", "t").str("st", "float").str("dim", dim).num("vis", 4);
+                addLayout(rl.done());
+                Frag rb; rb.num("g", v.group).num("b", b2).num("id", id).num("mip", mip).num("mips", 1).num("layer", layer).num("layers", 1).str("dim", dim);
+                rb.boolean("rd", true);
+                addBind(rb.done());
+                once_log(g, "cstxrw:" + cs->hash + ":" + v.name,
+                         "compute storage texture %s %s read+write -> write storage @%u:%u + snapshot sampled @%u:%u wgslfmt=%s actual=%s target=%s mir=%d dim=%s tex=%u mip=%u layer=%u",
+                         cs->hash.c_str(), v.name.c_str(), v.group, v.binding, v.group, b2, fmt.c_str(), actualFmt.c_str(), targetFmt.c_str(),
+                         useMirror ? 1 : 0, dim.c_str(), id, mip, layer);
+                pkey += "|rw:" + targetFmt + ":m" + actualFmt + ":" + dim + ":b" + std::to_string(b2);
+                continue;
+            }
+            if (readsVar && !writesVar) {
+                // read-only use of a storage image: expose it as a sampled texture_2d<f32> (mirror if the actual format is not storage-capable)
+                Frag lf; lf.num("g", v.group).num("b", v.binding).str("k", "t").str("st", "float").str("dim", dim).num("vis", 4);
+                addLayout(lf.done());
+                Frag bf; bf.num("g", v.group).num("b", v.binding).num("id", id).num("mip", mip).num("mips", 1).num("layer", layer).num("layers", 1).str("dim", dim);
+                if (useMirror) { bf.boolean("mir", true); bf.str("mfmt", targetFmt); }
+                addBind(bf.done());
+                stxSampleVars.push_back(v.name);
+                once_log(g, "cstxr:" + cs->hash + ":" + v.name,
+                         "compute storage texture %s %s read-only -> sampled binding wgslfmt=%s actual=%s target=%s mir=%d tex=%u mip=%u layer=%u",
+                         cs->hash.c_str(), v.name.c_str(), fmt.c_str(), actualFmt.c_str(), targetFmt.c_str(), useMirror ? 1 : 0, id, mip, layer);
+                pkey += "|t:float:" + dim + ":m" + targetFmt + (useMirror ? "M" : "D");
+                continue;
+            }
+            if (targetFmt != fmt) stxRewrites.push_back({v.name, targetFmt});
+            Frag lf; lf.num("g", v.group).num("b", v.binding).str("k", "stx").str("fmt", targetFmt).str("acc", acc).str("dim", dim).num("vis", 4);
+            addLayout(lf.done());
+            Frag bf; bf.num("g", v.group).num("b", v.binding).num("id", id).num("mip", mip).num("layer", layer).str("dim", dim);
+            if (useMirror) bf.boolean("mir", true);
+            bf.boolean("wr", true);
+            addBind(bf.done());
+            once_log(g, "cstx:" + cs->hash + ":" + v.name,
+                     "compute storage texture %s %s wgslfmt=%s actual=%s target=%s mir=%d acc=%s dim=%s tex=%u mip=%u layer=%u",
+                     cs->hash.c_str(), v.name.c_str(), fmt.c_str(), actualFmt.c_str(), targetFmt.c_str(), useMirror ? 1 : 0,
+                     acc.c_str(), dim.c_str(), id, mip, layer);
+            pkey += "|x:" + targetFmt + ":" + acc + ":" + dim;
+            continue;
+        }
+        if (is_tex) {
+            const std::string dim = view_dim_of_texture_type(ty);
+            const bool isDepth = texture_type_is_depth(ty);
+            const std::string scalar = wgsl_texture_scalar(ty);
+            TexHandleRes res;
+            if (rb) resolve_tex_handle(g, 5, *rb, res);
+            RTex* rt = nullptr; uint32_t id = 0, mip = 0, mips = 1, layer = 0, layers = 1, texLayers = 1, texMips = 1;
+            if (res.hold) {
+                rt = remote_texture_for_use(g, res.hold.get(), true);
+                if (rt) {
+                    const bool hasView = res.has_view;
+                    const TextureViewInfo& vw = res.view;
+                    texMips = rt->mips > 0 ? rt->mips : 1;
+                    texLayers = rt->layers > 0 ? rt->layers : 1;
+                    mip = (hasView && vw.has_levels) ? static_cast<uint32_t>(std::max(0, std::min<int>(vw.min_level, static_cast<int>(texMips) - 1))) : 0;
+                    mips = (hasView && vw.has_levels && vw.num_levels > 0)
+                               ? static_cast<uint32_t>(std::min<int>(vw.num_levels, static_cast<int>(texMips) - static_cast<int>(mip)))
+                               : (texMips - mip);
+                    if (mips == 0) mips = 1;
+                    if (dim == "2d-array" || dim == "cube" || dim == "cube-array") {
+                        layer = (hasView && vw.has_layers) ? static_cast<uint32_t>(std::max(0, vw.min_layer)) : 0;
+                        layers = dim == "cube" ? 6 : ((hasView && vw.has_layers && vw.num_layers > 0) ? static_cast<uint32_t>(vw.num_layers) : texLayers);
+                    } else { layer = (hasView && vw.has_layers) ? static_cast<uint32_t>(std::max(0, vw.min_layer)) : 0; layers = 1; }
+                    if ((dim == "cube" || dim == "cube-array") && (texLayers < 6 || rt->w != rt->h)) {
+                        once_log(g, "ccube-short:" + std::to_string(res.hold->id),
+                                 "compute texture %u (%dx%dx%u) used as %s is not cube-compatible; binding fallback", res.hold->id,
+                                 rt->w, rt->h, texLayers, dim.c_str());
+                        rt = nullptr;
+                    } else {
+                        id = res.hold->id;
+                    }
+                }
+            }
+            const int cls = rt ? rt->texClass : 0;
+            bool okClass;
+            if (isDepth) okClass = (cls == 3);
+            else if (scalar == "sint") okClass = (cls == 1);
+            else if (scalar == "uint") okClass = (cls == 2);
+            else okClass = (cls == 0 || (!isDepth && rt && rt->depth));
+            if (rt && !okClass) {
+                skip_draw(g, "compute-tex-class:" + std::to_string(cls));
+                once_log(g, "cstexcls:" + cs->hash + ":" + std::to_string(v.binding),
+                         "compute sampled texture class mismatch: %s %s type=%s tex=%u wgslfmt=%s; dispatch skipped",
+                         cs->hash.c_str(), v.name.c_str(), ty.c_str(), id, rt->format.c_str());
+                return;
+            }
+            const bool cDepthAsFloat = rt && rt->depth && !isDepth;
+            std::string sampleType;
+            if (isDepth) sampleType = "depth";
+            else if (cDepthAsFloat) sampleType = "float";
+            else if (scalar == "sint") sampleType = "sint";
+            else if (scalar == "uint") sampleType = "uint";
+            else sampleType = (rt && rt->filterable) ? "float" : (rt ? "unfilterable-float" : "float");
+            {
+                std::string base = v.name;
+                if (base.size() > 6 && base.compare(base.size() - 6, 6, "_image") == 0) base.resize(base.size() - 6);
+                varSampleType[base] = sampleType;
+                varSampleType[v.name] = sampleType;
+            }
+            Frag lf; lf.num("g", v.group).num("b", v.binding).str("k", "t").str("st", sampleType).str("dim", dim).num("vis", 4);
+            addLayout(lf.done());
+            Frag bf; bf.num("g", v.group).num("b", v.binding).num("id", id).num("mip", mip).num("mips", mips).num("layer", layer).num("layers", layers).str("dim", dim);
+            if (cDepthAsFloat) bf.boolean("dm", true);
+            addBind(bf.done());
+            pkey += "|t:" + sampleType + ":" + dim;
+            continue;
+        }
+        once_log(g, "cswvar:" + cs->hash + ":" + v.name, "unclassified compute WGSL binding %s (%s, space %s) in %s; dispatch skipped",
+                 v.name.c_str(), ty.c_str(), v.space.c_str(), cs->hash.c_str());
+        skip_draw(g, "compute-unknown-binding");
+        return;
+    }
+
+    // WGSL specialization for storage textures: target format substitution and read_write -> write (no RW storage texture feature).
+    for (const std::string& vn : stxSampleVars) {
+        size_t vp = csCode.find("var " + vn);
+        if (vp == std::string::npos) continue;
+        size_t ts = csCode.find("texture_storage_", vp);
+        if (ts == std::string::npos) continue;
+        size_t gt = csCode.find('>', ts);
+        if (gt == std::string::npos) continue;
+        csCode.replace(ts, gt + 1 - ts, "texture_2d<f32>");
+        csCode = rewrite_texload_add_level(csCode, vn);
+    }
+    for (const auto& rw : stxRewrites) {
+        const std::string& vn = rw.first;
+        const std::string& mf = rw.second;
+        size_t vp = csCode.find("var " + vn);
+        if (vp == std::string::npos) continue;
+        size_t ts = csCode.find("texture_storage_", vp);
+        if (ts == std::string::npos) continue;
+        size_t lt = csCode.find('<', ts), comma = lt == std::string::npos ? std::string::npos : csCode.find(',', lt);
+        if (lt == std::string::npos || comma == std::string::npos) continue;
+        const std::string origFmt = csCode.substr(lt + 1, comma - lt - 1);
+        const bool intTarget = mf.find("uint") != std::string::npos || mf.find("sint") != std::string::npos;
+        const bool intOrig = origFmt.find("uint") != std::string::npos || origFmt.find("sint") != std::string::npos;
+        csCode.replace(lt + 1, comma - lt - 1, mf);
+        if (intTarget && !intOrig) {
+            const std::string vt = mf.find("sint") != std::string::npos ? "vec4<i32>" : "vec4<u32>";
+            csCode = rewrite_texstore_value(csCode, vn, vt);
+        }
+    }
+    for (const auto& sp : rwSplits) {
+        csCode = rewrite_texload_sample(csCode, sp.name, sp.sampleVar);
+        const size_t vp = csCode.find("var " + sp.name);
+        if (vp == std::string::npos) continue;
+        const size_t semi = csCode.find(';', vp);
+        if (semi == std::string::npos) continue;
+        char decl[160];
+        std::snprintf(decl, sizeof decl, "\n@group(%u) @binding(%u) var %s: texture_2d<f32>;", sp.group, sp.bind, sp.sampleVar.c_str());
+        csCode.insert(semi + 1, decl);
+    }
+    for (size_t pos = 0; (pos = csCode.find("texture_storage_", pos)) != std::string::npos;) {
+        size_t lt = csCode.find('<', pos), gt = lt == std::string::npos ? std::string::npos : csCode.find('>', lt);
+        if (lt == std::string::npos || gt == std::string::npos) break;
+        size_t rw = csCode.find("read_write", lt);
+        if (rw != std::string::npos && rw < gt) csCode.replace(rw, 10, "write     ");
+        pos = gt + 1;
+    }
+    {
+        int cHoist = 0;
+        if (hoist_resource_samplers(csCode, cHoist)) once_log(g, "choist:" + cs->hash, "compute hoisted resource-table samplers=%d", cHoist);
+    }
+    for (const std::string& rn : roStorageVars) rewrite_storage_readonly(csCode, rn);
+    for (const UniConv& u : uniConvs) rewrite_uniform_to_storage(csCode, u.g, u.b);
+    if (csCode != cs->wgsl) {
+        char hx[32]; std::snprintf(hx, sizeof hx, "%016llx", static_cast<unsigned long long>(fnv1a64_str(csCode)));
+        csHash = cs->hash + "-cw" + hx;
+        once_log(g, "csw:" + csHash, "compute WGSL variant %s -> %s", cs->hash.c_str(), csHash.c_str());
+    }
+    pkey += "|w" + csHash;
+    pkey += "|g" + layoutJson;
+    uint32_t pid = 0;
+    auto pit = g.pipelines.find(pkey);
+    if (pit != g.pipelines.end()) {
+        pid = pit->second;
+    } else {
+        pid = g.next_pipeline++;
+        g.pipelines.emplace(pkey, pid);
+        ++g.st.pipelines;
+        if (g.shaders_sent.insert(csHash).second) {
+            Batch& sb = g.batch;
+            sb.open("shader");
+            sb.keys("hash", csHash);
+            sb.keys("code", csCode);
+            sb.close();
+        }
+        Batch& pb = g.batch;
+        pb.open("pipe");
+        pb.keyu("id", pid);
+        pb.keys("kind", "compute");
+        pb.keys("cs", csHash);
+        pb.keys("ce", cs->refl.entry.empty() ? "main" : cs->refl.entry);
+        pb.k("layout").raw(("[" + layoutJson + "]").c_str());
+        pb.keyb("rt", csCode.find("getResource<") != std::string::npos);
+        pb.close();
+        if (g.st.pipelines <= 12 || (g.st.pipelines % 20) == 0)
+            NXLOG_I(kTag, "compute pipeline #%u: %s, %zu bindings", pid, cs->hash.c_str(), wi.vars.size());
+    }
+    for (const std::string& k : dirty_after) g.gpu_buf_dirty.insert(k);
+
+    Batch& db = g.batch;
+    db.open("dispatch");
+    db.keyu("pipe", pid);
+    char grp[80]; std::snprintf(grp, sizeof grp, "[%u,%u,%u]", dp.x, dp.y, dp.z);
+    db.k("g").raw(grp);
+    db.k("binds").raw(("[" + bindsJson + "]").c_str());
+    db.close();
+    {
+        char dk[200];
+        std::snprintf(dk, sizeof dk, "#%u %s g=%ux%ux%u local=%ux%ux%u", pid, cs->hash.c_str(), dp.x, dp.y, dp.z,
+                      cs->refl.local_size[0], cs->refl.local_size[1], cs->refl.local_size[2]);
+        const std::string dkey(dk);
+        once_log(g, "cdisp:" + dkey, "compute dispatch pipe %s bindings=%zu", dkey.c_str(), wi.vars.size());
+        ++g.st.disp_by_pipe[dkey];
+    }
+}
+
+void walk_blob_handles(GpuState& g, const uint8_t* blob, uint32_t count, int depth);
+
+
+// CopyBufferToTexture: NVN copies linear rows from a guest buffer into the texture (a GPU DMA that knows the NVN tiling).
+// Our WebGPU texture is already in plain texel layout, so read the linear rows from guest memory and writeTexture the region.
+void web_copy_buffer_texture(GpuState& g, const P_CopyBufTex& p, bool toTexture) {
+    Texture* t = p.tex;
+    if (!t) return;
+    if (!toTexture) {
+        skip_draw(g, "copytexbuf-unsupported");
+        return;
+    }
+    const FormatInfo* fi = format_info(t->b.format);
+    if (!fi) return;
+    if (fi->compressed) { skip_draw(g, "copybuftex-compressed"); return; }
+    FmtInfo wi = vk_to_wgpu(fi->vk);
+    if (!wi.name) {
+        skip_draw(g, "copybuftex-fmt");
+        once_log(g, "copybuftex-fmt:" + std::to_string(t->b.format),
+                 "CopyBufferToTexture: format %s (NVN %d) has no direct WebGPU format; copy skipped", fi->name, t->b.format);
+        return;
+    }
+    RTex* rt = ensure_remote_texture(g, t, false);
+    if (!rt || rt->failed || rt->depth) return;
+    // If the CPU wrote the texture's storage before this copy, emit that upload first so untouched regions keep it; the GPU copy
+    // below then lands after it in batch order and its regions win.
+    if (!rt->uploadedOnce || t->cpu_dirty.load(std::memory_order_relaxed)) upload_remote_texture(g, t, *rt);
+    if (rt->failed) return;
+    const bool is3d = t->b.target == NVN_TEXTURE_TARGET_3D;
+    const uint32_t level = (p.has_view && p.view.has_levels) ? static_cast<uint32_t>(std::max(0, p.view.min_level)) : 0u;
+    const uint32_t baseLayer = (p.has_view && p.view.has_layers) ? static_cast<uint32_t>(std::max(0, p.view.min_layer)) : 0u;
+    if (level >= rt->mips) return;
+    const uint32_t lw = std::max(1u, static_cast<uint32_t>(t->b.width) >> level);
+    const uint32_t lh = std::max(1u, static_cast<uint32_t>(t->b.height) >> level);
+    const int layers = std::max(1, t->layers > 0 ? static_cast<int>(t->layers) : 1);
+    P_CopyRegion rg = p.has_region ? p.region : P_CopyRegion{0, 0, 0, static_cast<int32_t>(lw), static_cast<int32_t>(lh), 1};
+    if (rg.w <= 0 || rg.h <= 0 || rg.d <= 0) return;
+    const uint32_t bw = fi->block_w ? fi->block_w : 1, bh = fi->block_h ? fi->block_h : 1;
+    const uint32_t bpb = fi->bytes ? fi->bytes : 4;
+    const uint64_t rowBytes = ((static_cast<uint64_t>(rg.w) + bw - 1) / bw) * bpb;
+    const uint64_t stride = p.row_stride > 0 ? static_cast<uint64_t>(p.row_stride) : rowBytes;
+    const uint64_t rows = (static_cast<uint64_t>(rg.h) + bh - 1) / bh;
+    const uint64_t imgStride = p.image_stride > 0 ? static_cast<uint64_t>(p.image_stride) : stride * rows;
+    if (!rowBytes || !rows || !p.address) return;
+    uint32_t slices = 1, firstZ = 0;
+    if (is3d) {
+        slices = static_cast<uint32_t>(rg.d);
+        firstZ = static_cast<uint32_t>(std::max(0, rg.z));
+    } else if (rg.d > 1) {
+        slices = static_cast<uint32_t>(rg.d);
+        firstZ = baseLayer + static_cast<uint32_t>(std::max(0, rg.z));
+    } else if (!p.has_region && !p.has_view && layers > 1) {
+        slices = static_cast<uint32_t>(layers);
+        firstZ = baseLayer;
+    } else {
+        firstZ = baseLayer + static_cast<uint32_t>(std::max(0, rg.z));
+    }
+    for (uint32_t s = 0; s < slices; ++s) {
+        const size_t sliceBytes = static_cast<size_t>(rows * rowBytes);
+        if (sliceBytes > (64u << 20)) continue;
+        std::vector<uint8_t> data(sliceBytes);
+        const uint64_t base = p.address + static_cast<uint64_t>(s) * imgStride;
+        for (uint64_t r = 0; r < rows; ++r)
+            GREED(g, base + r * stride, data.data() + r * rowBytes, static_cast<size_t>(rowBytes));
+        Batch& b = g.batch;
+        const size_t off = b.add(data.data(), data.size());
+        b.open("writetex");
+        b.keyu("id", t->id); b.keyu("mip", level);
+        b.keyi("x", rg.x); b.keyi("y", rg.y); b.keyu("z", firstZ + s);
+        b.keyu("w", static_cast<uint32_t>(rg.w)); b.keyu("h", static_cast<uint32_t>(rg.h)); b.keyu("layers", 1u);
+        b.keyu("bpr", static_cast<uint32_t>(rowBytes)); b.keyu("rpi", static_cast<uint32_t>(rows));
+        b.keyu("off", static_cast<uint32_t>(off)); b.keyu("len", static_cast<uint32_t>(data.size()));
+        b.close();
+    }
+    t->cpu_dirty.store(false, std::memory_order_relaxed);
+    rt->uploadedOnce = true;
+    rt->touched = true;
+    if (g.table_textures.count(t->id)) g.table_rt_dirty.insert(t->id);
+    once_log(g, "copybuftex:" + std::to_string(t->id),
+             "CopyBufferToTexture tex=%u fmt=%s %dx%d region %d,%d %dx%d slices=%u rowBytes=%llu stride=%llu",
+             t->id, rt->format.c_str(), lw, lh, rg.x, rg.y, rg.w, rg.h, slices,
+             static_cast<unsigned long long>(rowBytes), static_cast<unsigned long long>(stride));
+}
+
+void walk_list(GpuState& g, const CmdList& list, int depth) {
+    if (depth > 8) return;
+    for (RecordReader r(list); r.next();) {
+        const Op op = r.op();
+        g.ops.fetch_add(1, std::memory_order_relaxed);
+        if (static_cast<int>(op) < static_cast<int>(Op::Count)) ++g.st.op_counts[static_cast<int>(op)];
+        switch (op) {
+        case Op::SetRenderTargets: {
+            const auto& p = r.payload<P_RenderTargets>();
+            g.color_targets = p.count < 8 ? p.count : 8;
+            for (uint32_t i = 0; i < 8; ++i) {
+                if (i < g.color_targets) {
+                    g.color_target[i] = Ref<Texture>::share(p.color[i].tex);
+                    g.color_view[i] = p.color[i].view;
+                    g.color_has_view[i] = p.color[i].has_view != 0;
+                } else {
+                    g.color_target[i] = Ref<Texture>();
+                    g.color_has_view[i] = false;
+                }
+            }
+            g.depth_target = Ref<Texture>::share(p.depth.tex);
+            g.depth_view = p.depth.view;
+            g.depth_has_view = p.depth.has_view != 0;
+            break;
+        }
+        case Op::BindProgram: {
+            const auto& p = r.payload<P_BindProgram>();
+            if (p.program && p.program->linked) {
+                g.bound_program = Ref<Program>::share(p.program);
+                for (const ShaderInfo* st : p.program->stage)
+                    if (st && !st->hash.empty()) g.st.stages.emplace(st->hash, st);
+                if (p.stages & (1u << 5)) {
+                    const ShaderInfo* cs = p.program->stage[5];
+                    if (cs) {
+                        std::string det = "hash=" + cs->hash + " wgsl=" + std::to_string(cs->wgsl.size()) + " entry=" + cs->refl.entry +
+                                          " local=" + std::to_string(cs->local_size[0]) + "x" + std::to_string(cs->local_size[1]) + "x" + std::to_string(cs->local_size[2]) +
+                                          " bindings=" + std::to_string(cs->refl.bindings.size()) + ":";
+                        for (const DescriptorBinding& b : cs->refl.bindings) {
+                            if (!b.used) continue;
+                            det += " [set" + std::to_string(b.set) + " b" + std::to_string(b.binding) + " " + b.name + " type" + std::to_string((int)b.type) +
+                                   " src" + std::to_string((int)b.nvn.source) + " idx" + std::to_string(b.nvn.index) + " bank" + std::to_string(b.nvn.bank) + "]";
+                        }
+                        once_log(g, "csbind:" + cs->hash, "compute program bound: %s", det.c_str());
+                    }
+                }
+            } else {
+                g.bound_program = Ref<Program>();
+            }
+            break;
+        }
+        case Op::Dispatch: {
+            const auto& p = r.payload<P_Dispatch>();
+            replay_compute_dispatch(g, p);
+            break;
+        }
+        case Op::BindBuffers: {
+            const auto& p = r.payload<P_BindBuffers>();
+            const uint8_t* blob = r.blob<P_BindBuffers>();
+            if (!blob) break;
+            for (uint32_t i = 0; i < p.count; ++i) {
+                uint64_t addr = 0, size = 0;
+                std::memcpy(&addr, blob + i * 16, 8);
+                std::memcpy(&size, blob + i * 16 + 8, 8);
+                const uint32_t k = p.first + i;
+                if (p.kind == kBufVertex && k < 16) g.vtx[k] = {addr, size};
+                else if (p.kind == kBufUniform && p.stage < 6 && k < 16) g.ubo[p.stage][k] = {addr, size};
+                else if (p.kind == kBufStorage && p.stage < 6 && k < 16) g.ssbo[p.stage][k] = {addr, size};
+            }
+            break;
+        }
+        case Op::BindTextures: {
+            const auto& p = r.payload<P_BindTextures>();
+            const uint8_t* blob = r.blob<P_BindTextures>();
+            if (!blob) break;
+            for (uint32_t i = 0; i < p.count; ++i) {
+                uint64_t hv = 0;
+                std::memcpy(&hv, blob + i * 8, 8);
+                if (p.stage < 6 && p.first + i < 64) g.tex[p.stage][p.first + i] = hv;
+            }
+            break;
+        }
+        case Op::BindImages: {
+            const auto& p = r.payload<P_BindTextures>();
+            const uint8_t* blob = r.blob<P_BindTextures>();
+            if (!blob) break;
+            for (uint32_t i = 0; i < p.count; ++i) {
+                uint64_t hv = 0;
+                std::memcpy(&hv, blob + i * 8, 8);
+                if (p.stage < 6 && p.first + i < 16) g.img[p.stage][p.first + i] = hv;
+            }
+            break;
+        }
+        case Op::BindVertexAttribs: {
+            const auto& p = r.payload<P_BindVertexAttribs>();
+            const uint8_t* blob = r.blob<P_BindVertexAttribs>();
+            if (!blob) break;
+            g.attr_count = std::min<uint32_t>(p.count, 16);
+            for (uint32_t i = 0; i < g.attr_count; ++i) {
+                uint32_t w = 0;
+                std::memcpy(&w, blob + i * 4, 4);
+                g.attr[i].format = static_cast<int>(w & 0xffu);
+                g.attr[i].stream = static_cast<int>((w >> 8) & 31u);
+                g.attr[i].offset = static_cast<ptrdiff_t>(w >> 14);
+            }
+            break;
+        }
+        case Op::BindVertexStreams: {
+            const auto& p = r.payload<P_BindVertexStreams>();
+            const uint8_t* blob = r.blob<P_BindVertexStreams>();
+            if (!blob) break;
+            g.stream_count = std::min<uint32_t>(p.count, 16);
+            for (uint32_t i = 0; i < g.stream_count; ++i) {
+                uint32_t stride = 0, divisor = 0;
+                std::memcpy(&stride, blob + i * 8, 4);
+                std::memcpy(&divisor, blob + i * 8 + 4, 4);
+                g.stream[i].stride = static_cast<ptrdiff_t>(stride);
+                g.stream[i].divisor = static_cast<int>(divisor);
+            }
+            break;
+        }
+        case Op::BindBlend: {
+            uint8_t raw[64] = {};
+            const auto& p = r.payload<P_RawState>();
+            std::memcpy(raw, p.bytes, std::min<size_t>(p.size, sizeof raw));
+            const BlendInfo bi = decode(reinterpret_cast<const NVNblendState*>(raw));
+            if (bi.target >= 0 && bi.target < 8) g.blend[bi.target] = bi;
+            break;
+        }
+        case Op::BindColor: {
+            uint8_t raw[64] = {};
+            const auto& p = r.payload<P_RawState>();
+            std::memcpy(raw, p.bytes, std::min<size_t>(p.size, sizeof raw));
+            g.color = decode(reinterpret_cast<const NVNcolorState*>(raw));
+            break;
+        }
+        case Op::BindChannelMask: {
+            uint8_t raw[64] = {};
+            const auto& p = r.payload<P_RawState>();
+            std::memcpy(raw, p.bytes, std::min<size_t>(p.size, sizeof raw));
+            g.chmask = decode(reinterpret_cast<const NVNchannelMaskState*>(raw));
+            break;
+        }
+        case Op::BindDepthStencil: {
+            uint8_t raw[64] = {};
+            const auto& p = r.payload<P_RawState>();
+            std::memcpy(raw, p.bytes, std::min<size_t>(p.size, sizeof raw));
+            g.ds = decode(reinterpret_cast<const NVNdepthStencilState*>(raw));
+            break;
+        }
+        case Op::BindPolygon: {
+            uint8_t raw[64] = {};
+            const auto& p = r.payload<P_RawState>();
+            std::memcpy(raw, p.bytes, std::min<size_t>(p.size, sizeof raw));
+            g.poly = decode(reinterpret_cast<const NVNpolygonState*>(raw));
+            break;
+        }
+        case Op::BindMultisample: {
+            uint8_t raw[64] = {};
+            const auto& p = r.payload<P_RawState>();
+            std::memcpy(raw, p.bytes, std::min<size_t>(p.size, sizeof raw));
+            g.ms = decode(reinterpret_cast<const NVNmultisampleState*>(raw));
+            break;
+        }
+        case Op::SetTexturePool: {
+            const auto& p = r.payload<P_Pool>();
+            TexturePool* tp = static_cast<TexturePool*>(p.pool);
+            g.tpool = tp ? Ref<TexturePool>::share(tp) : Ref<TexturePool>();
+            break;
+        }
+        case Op::SetSamplerPool: {
+            const auto& p = r.payload<P_Pool>();
+            SamplerPool* sp = static_cast<SamplerPool*>(p.pool);
+            g.spool = sp ? Ref<SamplerPool>::share(sp) : Ref<SamplerPool>();
+            break;
+        }
+        case Op::SetViewports: {
+            const auto& p = r.payload<P_Rects>();
+            const uint8_t* blob = r.blob<P_Rects>();
+            if (!blob) break;
+            for (uint32_t i = 0; i < p.count && p.first + i < 16; ++i) {
+                std::memcpy(g.vp[p.first + i], blob + i * 16, 16);
+                if (p.first + i + 1 > g.nvp) g.nvp = p.first + i + 1;
+            }
+            break;
+        }
+        case Op::SetScissors: {
+            const auto& p = r.payload<P_Rects>();
+            const uint8_t* blob = r.blob<P_Rects>();
+            if (!blob) break;
+            for (uint32_t i = 0; i < p.count && p.first + i < 16; ++i) {
+                std::memcpy(g.sc[p.first + i], blob + i * 16, 16);
+                if (p.first + i + 1 > g.nsc) g.nsc = p.first + i + 1;
+            }
+            break;
+        }
+        case Op::SetDepthRanges: {
+            const auto& p = r.payload<P_DepthRanges>();
+            const uint8_t* blob = r.blob<P_DepthRanges>();
+            if (!blob) break;
+            for (uint32_t i = 0; i < p.count && p.first + i < 16; ++i) {
+                std::memcpy(g.dr[p.first + i], blob + i * 8, 8);
+                if (p.first + i + 1 > g.ndr) g.ndr = p.first + i + 1;
+            }
+            break;
+        }
+        case Op::SetStencil: {
+            const auto& p = r.payload<P_Stencil>();
+            const int face = p.face == NVN_FACE_FRONT ? 0 : p.face == NVN_FACE_BACK ? 1 : -1;
+            auto set = [&](int f) {
+                if (p.what == 0) g.stencil_ref[f] = p.value;
+                else if (p.what == 1) g.stencil_vmask[f] = p.value;
+                else if (p.what == 2) g.stencil_wmask[f] = p.value;
+            };
+            if (face >= 0) set(face); else { set(0); set(1); }
+            break;
+        }
+        case Op::SetBlendColor: {
+            const auto& p = r.payload<P_BlendColor>();
+            std::memcpy(g.blend_color, p.c, sizeof g.blend_color);
+            break;
+        }
+        case Op::SetPointSize: g.point_size = r.payload<P_Float>().v; break;
+        case Op::SetLineWidth: g.line_width = r.payload<P_Float>().v; break;
+        case Op::SetAlphaRef: g.alpha_ref = r.payload<P_Float>().v; break;
+        case Op::SetPolygonOffsetClamp: {
+            const auto& p = r.payload<P_PolygonOffsetClamp>();
+            g.bias_factor = p.factor; g.bias_units = p.units; g.bias_clamp = p.clamp;
+            break;
+        }
+        case Op::SetSampleMask: g.sample_mask = r.payload<P_U32>().v; break;
+        case Op::SetRasterizerDiscard: g.rasterizer_discard = r.payload<P_U32>().v != 0; break;
+        case Op::SetDepthClamp: g.depth_clamp = r.payload<P_U32>().v != 0; break;
+        case Op::SetPrimitiveRestart: {
+            const auto& p = r.payload<P_PrimitiveRestart>();
+            g.prim_restart = p.enable != 0; g.restart_index = p.index;
+            break;
+        }
+        case Op::PushConstants: {
+            const auto& p = r.payload<P_PushConstants>();
+            const uint8_t* blob = r.blob<P_PushConstants>();
+            if (p.size == 0 || p.offset >= 256 || p.size > 256 - p.offset) break;
+            uint8_t tmp[256];
+            if (p.address) GREED(g, p.address, tmp, p.size);
+            else if (blob) std::memcpy(tmp, blob, p.size);
+            else break;
+            if (p.compute == 0) {
+                if (p.slot < 8) std::memcpy(g.push_gfx[p.slot] + p.offset, tmp, p.size);
+            } else {
+                if (p.slot < 8) std::memcpy(g.push_cmp + p.slot * 256 + p.offset, tmp, p.size);
+            }
+            break;
+        }
+        case Op::ClearColor: {
+            const auto& p = r.payload<P_ClearColor>();
+            if (!p.mask) break;
+            Texture* t = (p.target < g.color_targets && p.target < 8) ? g.color_target[p.target].get() : nullptr;
+            if (!t) break;
+            ClearState cs;
+            cs.has = true;
+            cs.mask = p.mask;
+            cs.kind = static_cast<int>(p.kind);
+            if (p.kind == 0) std::memcpy(cs.color, p.value, sizeof cs.color);
+            else if (p.kind == 1) for (int i = 0; i < 4; ++i) { int32_t iv = 0; std::memcpy(&iv, &p.value[i], 4); cs.color[i] = static_cast<float>(iv); }
+            else for (int i = 0; i < 4; ++i) cs.color[i] = static_cast<float>(p.value[i]);
+            note_clear(g, t, cs, "ClearColor");
+            RTex* rt = ensure_remote_texture(g, t, true);
+            if (rt && !rt->depth) {
+                uint32_t mip = 0, layer = 0, layers = 1;
+                if (g.color_has_view[p.target]) {
+                    const TextureViewInfo& v = g.color_view[p.target];
+                    if (v.has_levels) mip = static_cast<uint32_t>(std::max(0, v.min_level));
+                    if (v.has_layers) { layer = static_cast<uint32_t>(std::max(0, v.min_layer)); layers = static_cast<uint32_t>(v.num_layers > 0 ? v.num_layers : 1); }
+                }
+                emit_color_clear(g, t->id, mip, layer, layers, cs.color);
+                if (g.table_textures.count(t->id)) g.table_rt_dirty.insert(t->id);
+            }
+            break;
+        }
+        case Op::ClearTexture: {
+            const auto& p = r.payload<P_ClearTexture>();
+            if (!p.mask || !p.tex) break;
+            ClearState cs;
+            cs.has = true;
+            cs.mask = p.mask;
+            cs.kind = static_cast<int>(p.kind);
+            if (p.kind == 0) std::memcpy(cs.color, p.value, sizeof cs.color);
+            else if (p.kind == 1) for (int i = 0; i < 4; ++i) { int32_t iv = 0; std::memcpy(&iv, &p.value[i], 4); cs.color[i] = static_cast<float>(iv); }
+            else for (int i = 0; i < 4; ++i) cs.color[i] = static_cast<float>(p.value[i]);
+            note_clear(g, p.tex, cs, "ClearTexture");
+            RTex* rt = ensure_remote_texture(g, p.tex, true);
+            if (rt && !rt->depth) {
+                uint32_t mip = 0, layer = 0, layers = 1;
+                if (p.has_view) {
+                    if (p.view.has_levels) mip = static_cast<uint32_t>(std::max(0, p.view.min_level));
+                    if (p.view.has_layers) { layer = static_cast<uint32_t>(std::max(0, p.view.min_layer)); layers = static_cast<uint32_t>(p.view.num_layers > 0 ? p.view.num_layers : 1); }
+                }
+                emit_color_clear(g, p.tex->id, mip, layer, layers, cs.color);
+                if (g.table_textures.count(p.tex->id)) g.table_rt_dirty.insert(p.tex->id);
+            }
+            break;
+        }
+        case Op::ClearDepthStencil: {
+            const auto& p = r.payload<P_ClearDepthStencil>();
+            g.clears.fetch_add(1, std::memory_order_relaxed);
+            Texture* t = g.depth_target.get();
+            if (!t) break;
+            RTex* rt = ensure_remote_texture(g, t, true);
+            if (rt && rt->depth) {
+                uint32_t mip = 0, layer = 0;
+                if (g.depth_has_view) {
+                    if (g.depth_view.has_levels) mip = static_cast<uint32_t>(std::max(0, g.depth_view.min_level));
+                    if (g.depth_view.has_layers) layer = static_cast<uint32_t>(std::max(0, g.depth_view.min_layer));
+                }
+                float dv = p.depth;
+                if (dv < 0) dv = 0;
+                if (dv > 1) dv = 1;
+                emit_depth_clear(g, t->id, mip, layer, 1, dv, p.depth_mask != 0, p.stencil, p.stencil_mask != 0);
+                if (g.table_textures.count(t->id)) g.table_rt_dirty.insert(t->id);
+            }
+            break;
+        }
+        case Op::CallCommands: {
+            const auto& p = r.payload<P_CallCommands>();
+            walk_blob_handles(g, r.blob<P_CallCommands>(), p.count, depth);
+            break;
+        }
+        case Op::DrawArrays: {
+            const auto& p = r.payload<P_DrawArrays>();
+            g.draws.fetch_add(1, std::memory_order_relaxed);
+            DrawInput di;
+            di.indexed = false;
+            di.mode = p.mode; di.count = p.count; di.instances = p.instance_count; di.base_instance = p.base_instance; di.first = p.first;
+            replay_graphics_draw(g, di);
+            break;
+        }
+        case Op::DrawElements: {
+            const auto& p = r.payload<P_DrawElements>();
+            g.draws.fetch_add(1, std::memory_order_relaxed);
+            DrawInput di;
+            di.indexed = true;
+            di.mode = p.mode; di.count = p.count; di.instances = p.instance_count; di.base_instance = p.base_instance;
+            di.index_type = p.type; di.index_address = p.index_address; di.base_vertex = p.base_vertex;
+            replay_graphics_draw(g, di);
+            break;
+        }
+        case Op::UpdateUniformBuffer: {
+            const auto& p = r.payload<P_UpdateUniformBuffer>();
+            const uint8_t* blob = r.blob<P_UpdateUniformBuffer>();
+            if (blob && p.size && p.address) GWRITE(g, p.address + static_cast<uint64_t>(p.offset), blob, static_cast<size_t>(p.size));
+            break;
+        }
+        case Op::CopyBufferToTexture: {
+            web_copy_buffer_texture(g, r.payload<P_CopyBufTex>(), true);
+            break;
+        }
+        case Op::CopyTextureToBuffer: {
+            web_copy_buffer_texture(g, r.payload<P_CopyBufTex>(), false);
+            break;
+        }
+        case Op::CopyTextureToTexture: {
+            const auto& p = r.payload<P_CopyTexTex>();
+            Texture* st = p.src; Texture* dt = p.dst;
+            if (!st || !dt) break;
+            RTex* srt = ensure_remote_texture(g, st, true);
+            RTex* drt = ensure_remote_texture(g, dt, true);
+            if (!srt || !drt) break;
+            // a sample-only texture upgraded to full usage loses its upload; re-upload it
+            if (st->mem || st->vpool) upload_remote_texture(g, st, *srt);
+            if (dt->mem || dt->vpool) upload_remote_texture(g, dt, *drt);
+            const uint32_t smip = (p.has_src_view && p.src_view.has_levels) ? static_cast<uint32_t>(std::max(0, p.src_view.min_level)) : 0;
+            const uint32_t dmip = (p.has_dst_view && p.dst_view.has_levels) ? static_cast<uint32_t>(std::max(0, p.dst_view.min_level)) : 0;
+            const uint32_t slayer = (p.has_src_view && p.src_view.has_layers) ? static_cast<uint32_t>(std::max(0, p.src_view.min_layer)) : 0;
+            const uint32_t dlayer = (p.has_dst_view && p.dst_view.has_layers) ? static_cast<uint32_t>(std::max(0, p.dst_view.min_layer)) : 0;
+            const uint32_t sw = std::max(1u, static_cast<uint32_t>(st->b.width) >> smip), sh = std::max(1u, static_cast<uint32_t>(st->b.height) >> smip);
+            const uint32_t dw = std::max(1u, static_cast<uint32_t>(dt->b.width) >> dmip), dh = std::max(1u, static_cast<uint32_t>(dt->b.height) >> dmip);
+            P_CopyRegion sr = p.has_src_region ? p.src_region : P_CopyRegion{0, 0, 0, static_cast<int32_t>(sw), static_cast<int32_t>(sh), 1};
+            P_CopyRegion dr = p.has_dst_region ? p.dst_region : P_CopyRegion{0, 0, 0, static_cast<int32_t>(dw), static_cast<int32_t>(dh), 1};
+            if (sr.w <= 0 || sr.h <= 0 || dr.w <= 0 || dr.h <= 0) break;
+            const bool sameDims = sr.w == dr.w && sr.h == dr.h;
+            const bool sameFmt = srt->format == drt->format;
+            const uint32_t mirror = p.flags & (NVN_COPY_FLAGS_MIRROR_X_BIT | NVN_COPY_FLAGS_MIRROR_Y_BIT | NVN_COPY_FLAGS_MIRROR_Z_BIT);
+            if (!sameDims && !mirror) {
+                const bool depthCopy = srt->depth && drt->depth;
+                if (!depthCopy && !sameFmt) { skip_draw(g, "copy-tex-unsupported:resize-fmt"); break; }
+                const uint32_t layers = static_cast<uint32_t>(std::max(1, std::min(sr.d, dr.d)));
+                Batch& b = g.batch;
+                b.open("copytexrs");
+                b.keyu("src", st->id).keyu("smip", smip).keyu("slayer", slayer);
+                b.keyi("sx", sr.x).keyi("sy", sr.y).keyi("sw", sr.w).keyi("sh", sr.h);
+                b.keyu("dst", dt->id).keyu("dmip", dmip).keyu("dlayer", dlayer);
+                b.keyi("dx", dr.x).keyi("dy", dr.y).keyi("dw", dr.w).keyi("dh", dr.h);
+                b.keyu("layers", layers);
+                b.keyb("linear", (p.flags & NVN_COPY_FLAGS_LINEAR_FILTER_BIT) != 0);
+                b.key("mx").u((p.flags & NVN_COPY_FLAGS_MIRROR_X_BIT) ? 1u : 0u);
+                b.key("my").u((p.flags & NVN_COPY_FLAGS_MIRROR_Y_BIT) ? 1u : 0u);
+                b.keyb("sdepth", srt->depth);
+                b.close();
+                if (g.table_textures.count(dt->id)) g.table_rt_dirty.insert(dt->id);
+                once_log(g, "copyrs:" + std::to_string(st->b.format) + ":" + std::to_string(dt->b.format) + ":" + (depthCopy ? "d" : "c"),
+                         "copy resize: src %u %dx%d fmt=%s depth=%d -> dst %u %dx%d fmt=%s depth=%d regions %d,%d %dx%d -> %d,%d %dx%d flags=0x%x",
+                         st->id, st->b.width, st->b.height, srt->format.c_str(), srt->depth ? 1 : 0, dt->id, dt->b.width, dt->b.height,
+                         drt->format.c_str(), drt->depth ? 1 : 0, sr.x, sr.y, sr.w, sr.h, dr.x, dr.y, dr.w, dr.h, p.flags);
+                break;
+            }
+            if (!sameFmt || mirror) {
+                std::string why = !sameFmt ? "fmt" : "mirror";
+                skip_draw(g, "copy-tex-unsupported:" + why);
+                const FormatInfo* sfi = format_info(st->b.format);
+                const FormatInfo* dfi = format_info(dt->b.format);
+                once_log(g, "copytex:" + std::to_string(st->b.format) + ":" + std::to_string(dt->b.format) + ":" + why,
+                         "copy tex unsupported (%s): src %u %dx%d nvnfmt %d(%s) wgsl %s -> dst %u %dx%d nvnfmt %d(%s) wgsl %s; regions %dx%d -> %dx%d (%d,%d->%d,%d) flags=0x%x mirror=0x%x",
+                         why.c_str(), st->id, st->b.width, st->b.height, st->b.format, sfi && sfi->name ? sfi->name : "?", srt->format.c_str(),
+                         dt->id, dt->b.width, dt->b.height, dt->b.format, dfi && dfi->name ? dfi->name : "?", drt->format.c_str(),
+                         sr.w, sr.h, dr.w, dr.h, sr.x, sr.y, dr.x, dr.y, p.flags, mirror);
+                break;
+            }
+            if (dt->b.format == st->b.format || srt->format == drt->format) {
+                const bool is3d = st->b.target == NVN_TEXTURE_TARGET_3D && dt->b.target == NVN_TEXTURE_TARGET_3D;
+                const uint32_t depth = is3d ? static_cast<uint32_t>(std::max(1, sr.d)) : 1;
+                const uint32_t layers = is3d ? 1u : static_cast<uint32_t>(std::max(1, std::min(sr.d, dr.d)));
+                Batch& b = g.batch;
+                b.open("copytex");
+                b.keyu("src", st->id).keyu("smip", smip).keyu("slayer", slayer);
+                b.keyi("sx", sr.x).keyi("sy", sr.y).keyi("sz", is3d ? sr.z : 0);
+                b.keyu("dst", dt->id).keyu("dmip", dmip).keyu("dlayer", dlayer);
+                b.keyi("dx", dr.x).keyi("dy", dr.y).keyi("dz", is3d ? dr.z : 0);
+                b.keyi("w", sr.w).keyi("h", sr.h).keyu("d", depth).keyu("layers", layers);
+                b.close();
+                if (g.table_textures.count(dt->id)) g.table_rt_dirty.insert(dt->id);
+            }
+            break;
+        }
+        default: {
+            const Op op = r.op();
+            if (op != Op::Nop) {
+                const char* nm = op_name(op);
+                once_log(g, std::string("unhandled:") + (nm ? nm : "?"), "webgpu replay: unhandled command %s (%u)", nm ? nm : "?", static_cast<unsigned>(op));
+            }
+            break;
+        }
+        }
+    }
+}
 
 void walk_blob_handles(GpuState& g, const uint8_t* blob, uint32_t count, int depth) {
     if (!blob) return;
@@ -502,149 +3719,80 @@ void walk_blob_handles(GpuState& g, const uint8_t* blob, uint32_t count, int dep
     }
 }
 
-void walk_list(GpuState& g, const CmdList& list, int depth) {
-    if (depth > 8) return;
-    for (RecordReader r(list); r.next();) {
-        const Op op = r.op();
-        g.ops.fetch_add(1, std::memory_order_relaxed);
-        switch (op) {
-        case Op::SetRenderTargets: {
-            const auto& p = r.payload<P_RenderTargets>();
-            g.color_targets = p.count < 8 ? p.count : 8;
-            for (uint32_t i = 0; i < 8; ++i) {
-                if (i < g.color_targets) {
-                    g.color_target[i] = Ref<Texture>::share(p.color[i].tex);
-                } else {
-                    g.color_target[i] = Ref<Texture>();
-                }
-            }
-            g.depth_target = Ref<Texture>::share(p.depth.tex);
-            static std::atomic<uint32_t> logged{0};
-            if (logged.fetch_add(1, std::memory_order_relaxed) < 8) {
-                NXLOG_I(kTag, "SetRenderTargets count=%u first=%s depth=%s", p.count,
-                        p.count && p.color[0].tex ? "texture" : "null", p.depth.tex ? "texture" : "null");
-            }
-            break;
+void flush_batch(GpuState& g) {
+    if (g.batch.cmds == 0) return;
+    std::string text = "[" + g.batch.js + "]";
+    const uint32_t seq = ++g_batch_post_seq;
+    const uint64_t bytes = text.size() + g.batch.blob.size();
+    for (;;) {
+        uint32_t acked = __atomic_load_n(&g_batch_ack_word, __ATOMIC_ACQUIRE);
+        if (acked > g_batch_post_seq) acked = g_batch_post_seq;
+        while (g_batch_ack_seen < acked) {
+            ++g_batch_ack_seen;
+            const uint64_t done = g_batch_pending_bytes[g_batch_ack_seen & 255u];
+            g_batch_out_bytes = g_batch_out_bytes > done ? g_batch_out_bytes - done : 0;
+            g_batch_pending_bytes[g_batch_ack_seen & 255u] = 0;
         }
-        case Op::ClearColor: {
-            const auto& p = r.payload<P_ClearColor>();
-            if (p.mask == 0) break;
-            Texture* t = (p.target < g.color_targets) ? g.color_target[p.target].get() : nullptr;
-            if (!t) break;
-            ClearState cs;
-            clear_state_to_rgba(p, cs);
-            note_clear(g, t, cs, "ClearColor");
-            if (t->is_display && p.kind == 0) {
-                PendingClear pc;
-                pc.tex = Ref<Texture>::share(t);
-                std::memcpy(pc.color, cs.color, sizeof pc.color);
-                g.pending_clears.push_back(std::move(pc));
-            }
-            break;
-        }
-        case Op::ClearDepthStencil: {
-            // Depth/stencil clears are tracked once depth image formats are wired; keep the clear count.
-            g.clears.fetch_add(1, std::memory_order_relaxed);
-            break;
-        }
-        case Op::ClearTexture: {
-            const auto& p = r.payload<P_ClearTexture>();
-            if (p.mask == 0) break;
-            ClearState cs;
-            clear_state_from_texture(p, cs);
-            note_clear(g, p.tex, cs, "ClearTexture");
-            if (p.tex && p.tex->is_display && p.kind == 0) {
-                PendingClear pc;
-                pc.tex = Ref<Texture>::share(p.tex);
-                std::memcpy(pc.color, cs.color, sizeof pc.color);
-                g.pending_clears.push_back(std::move(pc));
-            }
-            break;
-        }
-        case Op::CallCommands: {
-            const auto& p = r.payload<P_CallCommands>();
-            walk_blob_handles(g, r.blob<P_CallCommands>(), p.count, depth);
-            break;
-        }
-        default:
-            break;
-        }
+        const uint32_t inflight = g_batch_post_seq - g_batch_ack_seen - 1;   // earlier batches still unacknowledged
+        if (inflight == 0 || (inflight < kMaxInflightBatches && g_batch_out_bytes + bytes <= kMaxInflightBytes)) break;
+        std::this_thread::sleep_for(std::chrono::microseconds(200));
     }
+    g_batch_pending_bytes[seq & 255u] = bytes;
+    g_batch_out_bytes += bytes;
+    nx_wgpu_post_batch(text.data(), static_cast<int>(text.size()), g.batch.blob.empty() ? nullptr : g.batch.blob.data(),
+                       static_cast<int>(g.batch.blob.size()), seq, &g_batch_ack_word);
+    g.batch.js.clear();
+    g.batch.blob.clear();
+    g.batch.cmds = 0;
+    g.last_flush_ms = mono_ms();
 }
 
-void configure_surface(GpuState& g, int w, int h) {
-    if (w <= 0 || h <= 0) { w = 1920; h = 1080; }
-    WGPUSurfaceConfiguration cfg = WGPU_SURFACE_CONFIGURATION_INIT;
-    cfg.device = g.device;
-    cfg.format = g.surface_format;
-    cfg.usage = WGPUTextureUsage_RenderAttachment;
-    cfg.width = static_cast<uint32_t>(w);
-    cfg.height = static_cast<uint32_t>(h);
-    cfg.alphaMode = WGPUCompositeAlphaMode_Auto;
-    cfg.presentMode = WGPUPresentMode_Fifo;
-    wgpuSurfaceConfigure(g.surface, &cfg);
-    g.surface_w = w;
-    g.surface_h = h;
-    NXLOG_I(kTag, "surface configured %dx%d format=%d", w, h, static_cast<int>(g.surface_format));
-}
+void dump_stats(GpuState& g, const char* why) {
+    auto& s = g.st;
+    const uint64_t now = mono_ms();
+    if (!s.start_ms) s.start_ms = now;
+    std::string ops;
+    for (int i = 0; i < static_cast<int>(Op::Count); ++i) {
+        if (!s.op_counts[i]) continue;
+        char buf[64];
+        std::snprintf(buf, sizeof buf, "%s %llu; ", op_name(static_cast<Op>(i)), static_cast<unsigned long long>(s.op_counts[i]));
+        ops += buf;
+    }
+    double sbrk_mb = 0.0;
+#if defined(__EMSCRIPTEN__)
+    if (uintptr_t* sp = emscripten_get_sbrk_ptr()) sbrk_mb = static_cast<double>(*sp) / 1048576.0;
+#endif
+    NXLOG_I(kTag, "STATS[%s t=%.1fs] submits=%llu presents=%llu draws=%llu sent=%llu uploads=%llu pipe=%llu upMB=%.1f heap=%.0fMB sbrk=%.0fMB guest=%.0fMB origin=%d dm=%d",
+            why, (now - s.start_ms) / 1000.0, static_cast<unsigned long long>(g.submits.load()),
+            static_cast<unsigned long long>(g.presents.load()), static_cast<unsigned long long>(s.draws),
+            static_cast<unsigned long long>(s.draws_sent), static_cast<unsigned long long>(s.uploads),
+            static_cast<unsigned long long>(s.pipelines), s.uploadBytes / 1048576.0, emscripten_get_heap_size() / 1048576.0,
+            sbrk_mb, nx_guest_chunk_bytes() / 1048576.0, g.window_origin, g.depth_mode);
+    NXLOG_I(kTag, "STATS[%s] ops: %s", why, ops.c_str());
 
-void present_surface(GpuState& g, const float rgba[4], TexGpuNode* src) {
-    WGPUSurfaceTexture st = WGPU_SURFACE_TEXTURE_INIT;
-    wgpuSurfaceGetCurrentTexture(g.surface, &st);
-    if ((st.status != WGPUSurfaceGetCurrentTextureStatus_SuccessOptimal &&
-         st.status != WGPUSurfaceGetCurrentTextureStatus_SuccessSuboptimal) || !st.texture) {
-        static std::atomic<uint32_t> logged{0};
-        if (logged.fetch_add(1, std::memory_order_relaxed) < 8)
-            NXLOG_W(kTag, "present: getCurrentTexture status=%d (%dx%d)", static_cast<int>(st.status), g.surface_w, g.surface_h);
-        if (st.texture) wgpuTextureRelease(st.texture);
-        return;
+    std::vector<std::pair<uint64_t, std::string>> top;
+    for (auto& [k, n] : s.draws_by_shaders) top.push_back({n, k});
+    std::sort(top.begin(), top.end(), [](auto& a, auto& b) { return a.first > b.first; });
+    for (size_t i = 0; i < top.size() && i < 10; ++i)
+        NXLOG_I(kTag, "STATS[%s]   draw %llu  %s (vs/fs)", why, static_cast<unsigned long long>(top[i].first), top[i].second.c_str());
+    std::vector<std::pair<uint64_t, std::string>> ctop;
+    for (auto& [k, n] : s.disp_by_pipe) ctop.push_back({n, k});
+    std::sort(ctop.begin(), ctop.end(), [](auto& a, auto& b) { return a.first > b.first; });
+    for (size_t i = 0; i < ctop.size() && i < 8; ++i)
+        NXLOG_I(kTag, "STATS[%s]   dispatch %llu  %s", why, static_cast<unsigned long long>(ctop[i].first), ctop[i].second.c_str());
+    std::vector<std::pair<uint64_t, std::string>> skips;
+    for (auto& [k, n] : s.skip_reasons) skips.push_back({n, k});
+    std::sort(skips.begin(), skips.end(), [](auto& a, auto& b) { return a.first > b.first; });
+    std::string skipLine;
+    for (size_t i = 0; i < skips.size() && i < 12; ++i) {
+        skipLine += skips[i].second + "=" + std::to_string(skips[i].first) + "; ";
     }
-    WGPUTextureViewDescriptor tv = WGPU_TEXTURE_VIEW_DESCRIPTOR_INIT;
-    WGPUTextureView view = wgpuTextureCreateView(st.texture, &tv);
-    WGPUCommandEncoderDescriptor ced = WGPU_COMMAND_ENCODER_DESCRIPTOR_INIT;
-    WGPUCommandEncoder enc = wgpuDeviceCreateCommandEncoder(g.device, &ced);
-    WGPURenderPassColorAttachment att = WGPU_RENDER_PASS_COLOR_ATTACHMENT_INIT;
-    att.view = view;
-    att.loadOp = WGPULoadOp_Clear;
-    att.storeOp = WGPUStoreOp_Store;
-    att.clearValue.r = rgba[0];
-    att.clearValue.g = rgba[1];
-    att.clearValue.b = rgba[2];
-    att.clearValue.a = rgba[3];
-    WGPURenderPassDescriptor rp = WGPU_RENDER_PASS_DESCRIPTOR_INIT;
-    rp.colorAttachmentCount = 1;
-    rp.colorAttachments = &att;
-    WGPURenderPassEncoder pass = wgpuCommandEncoderBeginRenderPass(enc, &rp);
-    bool blitted = false;
-    if (pass && src && init_blit_locked(g)) {
-        WGPUBindGroup bg = ensure_bind_group_locked(g, *src);
-        if (bg) {
-            wgpuRenderPassEncoderSetPipeline(pass, g.blit.pipeline);
-            wgpuRenderPassEncoderSetBindGroup(pass, 0, bg, 0, nullptr);
-            wgpuRenderPassEncoderDraw(pass, 3, 1, 0, 0);
-            blitted = true;
-        }
-    }
-    if (pass) {
-        wgpuRenderPassEncoderEnd(pass);
-        wgpuRenderPassEncoderRelease(pass);
-    }
-    WGPUCommandBufferDescriptor cbd = WGPU_COMMAND_BUFFER_DESCRIPTOR_INIT;
-    WGPUCommandBuffer cmd = wgpuCommandEncoderFinish(enc, &cbd);
-    wgpuQueueSubmit(g.queue, 1, &cmd);
-    wgpuCommandBufferRelease(cmd);
-    wgpuCommandEncoderRelease(enc);
-    wgpuTextureViewRelease(view);
-    wgpuTextureRelease(st.texture);
-    static std::atomic<uint32_t> blit_logs{0};
-    if (blitted && blit_logs.fetch_add(1, std::memory_order_relaxed) < 4)
-        NXLOG_I(kTag, "present blit: fullscreen WGSL pass sampling source texture (%dx%d fmt %d) -> surface (%dx%d fmt %d)",
-                src->width, src->height, static_cast<int>(src->format), g.surface_w, g.surface_h, static_cast<int>(g.surface_format));
+    NXLOG_I(kTag, "STATS[%s] skipped: %s", why, skipLine.c_str());
 }
 
 }  // namespace
 
-// ---- boundary implementation -------------------------------------------------------------------------------------------
+// ---- boundary implementation -------------------------------------------------------------------------------------
 bool active() { return true; }
 bool debug_labels() { return false; }
 
@@ -653,31 +3801,15 @@ uint64_t submit(const std::vector<Ref<CmdList>>& lists) {
     std::lock_guard<std::mutex> lk(g.mu);
     const uint64_t serial = g.serial.fetch_add(1) + 1;
     g.submits.fetch_add(1, std::memory_order_relaxed);
-    ensure_device_locked();
-    g.pending_clears.clear();
-    for (const Ref<CmdList>& l : lists) {
+    const uint64_t now = mono_ms();
+    if (!g.st.start_ms) { g.st.start_ms = now; g.st.next_dump_ms = now + 2500; }
+    drain_dirty_queue(g);
+    for (const Ref<CmdList>& l : lists)
         if (l) walk_list(g, *l, 0);
-    }
-    if (g.ready && !g.pending_clears.empty()) {
-        for (const PendingClear& pc : g.pending_clears) {
-            if (!pc.tex) continue;
-            TexGpuNode* n = ensure_gpu_texture_locked(g, pc.tex.get());
-            if (n) {
-                clear_gpu_texture_locked(g, *n, pc.color);
-                static std::atomic<uint32_t> logged{0};
-                if (logged.fetch_add(1, std::memory_order_relaxed) < 6)
-                    NXLOG_I(kTag, "replayed ClearColor into WebGPU texture %u (%ux%u fmt %d) via render pass", pc.tex->id, n->width, n->height,
-                            static_cast<int>(n->format));
-            }
-        }
-    }
-    g.pending_clears.clear();
-    static std::atomic<uint32_t> logged{0};
-    const uint32_t n = logged.fetch_add(1, std::memory_order_relaxed);
-    if (n < 4) {
-        NXLOG_I(kTag, "submit #%u serial=%llu: %zu list(s), %u color target(s), %llu clears so far, %zu GPU texture(s)",
-                n + 1, static_cast<unsigned long long>(serial), lists.size(), g.color_targets,
-                static_cast<unsigned long long>(g.clears.load()), g.textures.size());
+    if (now - g.last_flush_ms >= 8) flush_batch(g);
+    if (now >= g.st.next_dump_ms) {
+        dump_stats(g, "timer");
+        g.st.next_dump_ms = now + 3000;
     }
     return serial;
 }
@@ -686,96 +3818,109 @@ uint64_t flush() { return last_serial(); }
 void finish() {}
 
 #if !defined(NX_GUEST_PAGED)
-// movie_absent_posix.cpp in the web runtime also defines these two fence queries.
 uint64_t last_serial() { return S().serial.load(std::memory_order_acquire); }
-bool serial_done(uint64_t serial) {
-    return serial <= S().serial.load(std::memory_order_acquire);
-}
+bool serial_done(uint64_t serial) { return serial <= S().serial.load(std::memory_order_acquire); }
 #endif
 
-bool wait_serial(uint64_t serial, uint64_t) {
-    return serial <= S().serial.load(std::memory_order_acquire);
-}
+bool wait_serial(uint64_t serial, uint64_t) { return serial <= S().serial.load(std::memory_order_acquire); }
 
 void present(Window* window, int index) {
     GpuState& g = S();
+    // Console-like vsync pacing: nvnWindowSetPresentInterval(n) shows each game frame for at least n refreshes of the 60 Hz
+    // display (the PC host does this in nvn_present.cpp with the frame limiter; on web the game thread must be held here or
+    // it spins at 100+ fps, starving the movie player's handler thread of its guest mutexes and of CPU).
+    {
+        int interval = 1;
+        if (window) {
+            std::lock_guard<std::mutex> lk(window->lock);
+            interval = window->present_interval;
+        }
+        static const double hz = nxrt::config_get_double("nvn", "present_interval_hz", 60.0);
+        if (interval > 0 && hz > 0.0) {
+            static std::mutex pace_mu;
+            static std::chrono::steady_clock::time_point next{};
+            std::lock_guard<std::mutex> lk(pace_mu);
+            const auto period = std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+                std::chrono::duration<double>(static_cast<double>(interval) / hz));
+            auto now = std::chrono::steady_clock::now();
+            if (next.time_since_epoch().count() == 0 || now - next > std::chrono::milliseconds(250)) next = now;
+            if (next > now) std::this_thread::sleep_until(next);
+            next += period;
+            now = std::chrono::steady_clock::now();
+            if (next < now) next = now;   // do not accumulate credit after a long hitch
+        }
+    }
     Ref<Texture> tex;
     if (window) {
         std::lock_guard<std::mutex> lk(window->lock);
         if (index >= 0 && index < static_cast<int>(window->textures.size())) tex = window->textures[index];
     }
-    float rgba[4] = {0.0f, 0.0f, 0.0f, 1.0f};
-    bool have_clear = false;
-    uint32_t tw = 0, th = 0;
-    int fmt_nvn = 0;
-    uint32_t txid = 0;
-    bool display = false;
-    bool used_webgpu = false;
-    bool blitted = false;
-    bool presented = false;
     const uint64_t pn = g.presents.fetch_add(1, std::memory_order_relaxed) + 1;
     {
         std::lock_guard<std::mutex> lk(g.mu);
+        uint32_t id = 0, tw = 0, th = 0;
+        int fmt = 0;
         if (tex) {
             tw = static_cast<uint32_t>(tex->b.width > 0 ? tex->b.width : 0);
             th = static_cast<uint32_t>(tex->b.height > 0 ? tex->b.height : 0);
-            fmt_nvn = tex->b.format;
-            txid = tex->id;
-            display = tex->is_display;
-            auto it = g.clear_by_texture.find(tex.get());
-            if (it != g.clear_by_texture.end() && it->second.has) {
-                std::memcpy(rgba, it->second.color, sizeof rgba);
-                have_clear = true;
+            fmt = tex->b.format;
+            RTex* rt = ensure_remote_texture(g, tex.get(), true);
+            if (rt) {
+                id = tex->id;
+                if (!rt->touched) {
+                    // never cleared or drawn: present the last clear colour (or black)
+                    float rgba[4] = {0, 0, 0, 1};
+                    auto it = g.clear_by_texture.find(tex.get());
+                    if (it != g.clear_by_texture.end() && it->second.has) std::memcpy(rgba, it->second.color, sizeof rgba);
+                    emit_color_clear(g, tex->id, 0, 0, 1, rgba);
+                    rt->touched = true;
+                }
             }
         }
-        if (ensure_device_locked()) {
-            if (tw > 0 && th > 0 && (static_cast<int>(tw) != g.surface_w || static_cast<int>(th) != g.surface_h))
-                configure_surface(g, static_cast<int>(tw), static_cast<int>(th));
-            else if (!g.surface_w)
-                configure_surface(g, 1920, 1080);
-            TexGpuNode* src = tex ? ensure_gpu_texture_locked(g, tex.get()) : nullptr;
-            if (src && !src->initialized) clear_gpu_texture_locked(g, *src, rgba);
-            present_surface(g, rgba, src);
-            used_webgpu = true;
-            blitted = src != nullptr && g.blit.pipeline != nullptr;
-        } else if (g.presenter_mode) {
-            nx_wgpu_presenter_frame(tw > 0 ? static_cast<int>(tw) : 1920, th > 0 ? static_cast<int>(th) : 1080,
-                                    rgba[0], rgba[1], rgba[2], rgba[3]);
-            presented = true;
+        int cx = 0, cy = 0, cw = 0, ch = 0;
+        if (window) {
+            std::lock_guard<std::mutex> wl(window->lock);
+            cx = window->crop[0]; cy = window->crop[1]; cw = window->crop[2]; ch = window->crop[3];
         }
-    }
-    if (pn <= 12 || pn % 60 == 0) {
-        NXLOG_I(kTag, "present #%llu window=%p index=%d texture=%p id=%u display=%d %ux%u fmt=%d clear=%s rgba(%.4f, %.4f, %.4f, %.4f) webgpu=%d blit=%d presenter=%d",
-                static_cast<unsigned long long>(pn), static_cast<void*>(window), index, static_cast<void*>(tex.get()), txid,
-                display ? 1 : 0, tw, th, fmt_nvn, have_clear ? "yes" : "no", rgba[0], rgba[1], rgba[2], rgba[3],
-                used_webgpu ? 1 : 0, blitted ? 1 : 0, presented ? 1 : 0);
+        if (cw <= 0 || ch <= 0) { cx = 0; cy = 0; cw = static_cast<int>(tw); ch = static_cast<int>(th); }
+        flush_batch(g);
+        nx_wgpu_post_present(static_cast<int>(id), static_cast<int>(tw ? tw : 1920), static_cast<int>(th ? th : 1080),
+                             cx, cy, cw, ch,
+#if defined(__EMSCRIPTEN__)
+                             const_cast<uint32_t*>(&g_web_input_state[0]),
+                             const_cast<uint32_t*>(&g_web_movie_ctrl[0]),
+                             &g_web_movie_cfg[0],
+                             &g_web_movie_pkt[0],
+                             &g_web_movie_slots[0][0]
+#else
+                             nullptr, nullptr, nullptr, nullptr, nullptr
+#endif
+        );
+        if (pn <= 8 || pn % 120 == 0)
+            NXLOG_I(kTag, "present #%llu window=%p index=%d tex=%p id=%u display=%d %ux%u fmt=%d remote=%u crop=%d,%d %dx%d", static_cast<unsigned long long>(pn),
+                    static_cast<void*>(window), index, static_cast<void*>(tex.get()), tex ? tex->id : 0u,
+                    tex && tex->is_display ? 1 : 0, tw, th, fmt, id, cx, cy, cw, ch);
     }
 }
 
 void destroy_texture_gpu(TexGpu* t) {
-    // TexGpu wrappers are not created by this slice; when they are, release them on the GPU thread.
     if (!t) return;
     delete t;
 }
-
 void destroy_pool_gpu(PoolGpu*) {}
-
 void release_texture_gpu(Texture*) {}
-
 void prefetch_pool(MemoryPool*) {}
-
 void prewarm_program_shaders(const ShaderInfo* const*) {}
-
 void program_bound(const ShaderInfo* const*) {}
-
-void mark_texture_cpu_dirty(Texture*) {}
-
+void mark_texture_cpu_dirty(Texture* t) {
+    if (!t) return;
+    GpuState& g = S();
+    std::lock_guard<std::mutex> lk(g.dirty_mu);
+    if (g.dirty_queue.size() < 4096) g.dirty_queue.push_back(t);
+}
 void texture_bound(Texture*) {}
-
 void texture_registered(Texture*) {}
-
 bool download_texture(Texture*) { return false; }
-
 void cpu_will_read(uint64_t, uint64_t) {}
 
 void set_window_modes(int origin_mode, int depth_mode) {
@@ -789,15 +3934,14 @@ uint64_t timestamp_ns() {
                                      std::chrono::steady_clock::now().time_since_epoch())
                                      .count());
 }
-
 double game_frame_gpu_ms() { return 0.0; }
 
 }  // namespace nxrt::nvn::be::gpu
 
 namespace nxrt::nvn {
 double game_frame_gpu_ms() { return 0.0; }
-}  // namespace nxrt::nvn
+}
 
 namespace nxrt::nvn::be {
 bool astc_bc1_active() { return false; }
-}  // namespace nxrt::nvn::be
+}

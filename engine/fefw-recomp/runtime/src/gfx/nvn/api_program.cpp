@@ -22,6 +22,8 @@
 #include "nvn_impl.h"
 #include "nvn_shaders.h"
 #include "nxrt/config.h"
+#include <vector>
+#include <nxrt/guest_memory.h>
 #include "nxrt/gauge.h"
 #include "nxrt/log.h"
 
@@ -141,6 +143,34 @@ NVNboolean nvnProgramSetShaders(NVNprogram* program, int count, const NVNshaderD
     for (int k = 0; k < count; ++k) {
         const uint8_t* code = nvn_host_ptr(shaders[k].data);
         const uint8_t* control = static_cast<const uint8_t*>(nvn_host_ptr(shaders[k].control));
+#if defined(NX_GUEST_PAGED)
+        // Paged wasm guest memory: a host pointer is only contiguous to the end of its 64 KiB chunk, while a shader
+        // code block (up to 16 MiB) and its control section may cross chunk boundaries. Copy both through the page
+        // table into host buffers before hashing/reflection.
+        std::vector<uint8_t> code_copy, ctrl_copy;
+        const uint64_t g_code = reinterpret_cast<uint64_t>(shaders[k].data);
+        const uint64_t g_ctrl = reinterpret_cast<uint64_t>(shaders[k].control);
+        if (nvn_is_guest_ptr(g_ctrl)) {
+            uint8_t head[0x100];
+            nx_guest_read(g_ctrl, head, sizeof head);
+            uint32_t magic = 0, ver = 0;
+            std::memcpy(&magic, head, 4);
+            std::memcpy(&ver, head + 4, 4);
+            size_t want = sizeof head;
+            if (magic == kShaderControlMagic && ver != 201) want = 0x760;   // NVN1 control section fields up to +0x754
+            ctrl_copy.resize(want);
+            nx_guest_read(g_ctrl, ctrl_copy.data(), want);
+            control = ctrl_copy.data();
+        }
+        if (control && nvn_is_guest_ptr(g_code)) {
+            const ShaderControl c = read_control(control);
+            if (c.valid && c.code_size > 0 && c.code_size <= (16u << 20)) {
+                code_copy.resize(c.code_size);
+                nx_guest_read(g_code, code_copy.data(), c.code_size);
+                code = code_copy.data();
+            }
+        }
+#endif
         const ShaderInfo* si = (code && control) ? shader_cache().find(code, control) : nullptr;
         if (!si) {
             report_missing(code, control);

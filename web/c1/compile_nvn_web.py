@@ -100,7 +100,8 @@ def main() -> int:
         work,
     ]
     srcs = [nvn / (n + ".cpp") for n in NVN_SOURCES]
-    srcs += [repo / "web/c1/nvn_web_shim.cpp", repo / "engine/fefw-recomp/tools/tiling/src/tegra_tiling.cpp"]
+    srcs += [repo / "web/c1/nvn_web_shim.cpp", repo / "engine/fefw-recomp/tools/tiling/src/tegra_tiling.cpp",
+             repo / "engine/fefw-recomp/runtime/src/gfx/nvn/nvn_bc1.cpp"]
     stale = out / "nvn_gpu_stub.o"
     if stale.exists():
         stale.unlink()    # replaced by nvn_gpu_webgpu.o; run_nxrt_lifted_boot.ps1 links every .o in this folder
