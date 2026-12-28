@@ -18,6 +18,10 @@
 #include <thread>
 #include <vector>
 
+#if defined(__EMSCRIPTEN__)
+#include <emscripten.h>
+#endif
+
 #include "hid_shm.h"
 #include "nxrt/game.h"
 #include "nxrt/gauge.h"
@@ -28,6 +32,14 @@
 #include "nxrt/log.h"
 #include "nxrt/memory.h"
 #include "services_internal.h"
+
+#if defined(__EMSCRIPTEN__)
+// Web input bridge: the page gets a view of the shared wasm memory and writes the controller state here (Atomics).
+// Layout: [0]=buttons low 32, [1]=buttons high 32, [2]=left x, [3]=left y, [4]=right x, [5]=right y.
+extern "C" {
+alignas(64) volatile uint32_t g_web_input_state[16] = {};
+}
+#endif
 
 namespace nxrt::services {
 
@@ -643,6 +655,21 @@ InputSnapshot read_input() {
         snap.npad[nxrt::hid::kNpadSlotHandheld].connected = true;
         snap.npad[nxrt::hid::kNpadSlotHandheld].style = NpadStyle::Handheld;
     }
+#if defined(__EMSCRIPTEN__)
+    auto rd = [](int i) { return __atomic_load_n(const_cast<uint32_t*>(&g_web_input_state[i]), __ATOMIC_RELAXED); };
+    const uint64_t btns = static_cast<uint64_t>(rd(0)) | (static_cast<uint64_t>(rd(1)) << 32);
+    const StickValue left{static_cast<int32_t>(rd(2)), static_cast<int32_t>(rd(3))};
+    const StickValue right{static_cast<int32_t>(rd(4)), static_cast<int32_t>(rd(5))};
+    if (btns || left.x || left.y || right.x || right.y) {
+        auto apply = [&](NpadInput& pad) {
+            if (btns) pad.buttons = btns;
+            if (left.x || left.y) pad.left = left;
+            if (right.x || right.y) pad.right = right;
+        };
+        apply(snap.npad[0]);
+        if (!profile().docked) apply(snap.npad[nxrt::hid::kNpadSlotHandheld]);
+    }
+#endif
     return snap;
 }
 

@@ -5,6 +5,7 @@
 #include <nxrt/dispatch.h>
 #include <nxrt/guest_memory.h>
 #include <nxrt/game.h>
+#include <nxrt/hooks.h>
 #include <nxrt/kernel.h>
 #include <nxrt/log.h>
 #include <nxrt/module.h>
@@ -12,6 +13,8 @@
 #include <nxrt/platform.h>
 #include <nxrt/nxmodule.h>
 #include <nxrt/runtime.h>
+#include <emscripten/heap.h>
+#include <nxrt/diag.h>
 
 #include <atomic>
 #include <cstdint>
@@ -38,11 +41,45 @@ void log_to_output(nxrt::LogLevel, const char* line, void*) {
     std::printf("[log] %s\n", line);
     std::fflush(stdout);
 }
+
+// Movie player setup sites (recomp/games/fefw/main.sites inline 0x7101906550 / 0x7101906634; the same two changes as
+// games/fefw/fefw_play.cpp's movie hooks): the host decoder fills frames in CPU buffers, so force the player's frame path
+// byte (w21) to 1 and make it allocate/register the 4 frames before their buffers are made.
+void web_hook_movie_select(::Ctx* c, uint64_t, void*) {
+    c->x[21] = 1;
+    static std::atomic<bool> logged{false};
+    if (!logged.exchange(true)) {
+        std::printf("[web:play] movie player: frames in CPU buffers (host decoder)\n");
+        std::fflush(stdout);
+    }
+}
+void web_hook_movie_count(::Ctx* c, uint64_t, void*) {
+    const uint64_t player = c->x[19];
+    if (!player) return;
+    int32_t storage = 0;
+    nxrt::guest::read(player + 0xc10, &storage, sizeof storage);
+    if (storage != 1) return;
+    const uint64_t frames = 4;
+    nxrt::guest::store<uint64_t>(player + 0xff8, frames);
+}
 }  // namespace
 
 int main() {
     std::printf("nxrt lifted boot: start\n");
     std::fflush(stdout);
+    // Reserve the whole wasm64 address space up front, while the program is still single-threaded.  Growing a shared
+    // WebAssembly.Memory on one thread while other wasm threads are running intermittently traps those threads inside
+    // malloc/memset ("memory access out of bounds") in Chrome/V8; once the heap is at MAXIMUM_MEMORY, sbrk/malloc never
+    // needs to grow it again.  The guest memory plus host staging allocations peak above 5 GiB, so the full 8 GiB is
+    // reserved; presenter-side flow control keeps the page/GPU memory bounded.
+    {
+        const size_t want = static_cast<size_t>(8589934592ULL);
+        const bool grew = emscripten_resize_heap(want);
+        uintptr_t* sp = emscripten_get_sbrk_ptr();
+        std::printf("heap reserve: %s (%zu MB, sbrk %zu MB)\n", grew ? "ok" : "failed", emscripten_get_heap_size() >> 20,
+                    sp ? (*sp >> 20) : 0);
+        std::fflush(stdout);
+    }
     std::set_terminate([] {
         std::printf("[terminate] C++ terminate called; current exception: ");
         try {
@@ -74,6 +111,7 @@ int main() {
         return 1;
     }
     nxrt::config_set("process", "program_id", "0x04007EF01F8AE000");
+    nxrt::config_set("nvn", "shader_cache", "/shadercache");   // local agent HTTP cache: SPIR-V + Tint WGSL, on demand
     nxrt::log_set_level(nxrt::LogLevel::Info);    // set Debug/Trace here when diagnosing a boot failure
     nxrt::nvn::install();                          // NVN entry-point stubs; nvnBootstrapLoader is overridden below
     nxrt::nvn::register_all_impls();               // NVN front-end implementations (stub GPU backend on wasm for now)
@@ -87,7 +125,7 @@ int main() {
     };
     const Spec specs[6] = {
         {"rtld", 0x7700000000ULL, &nxmod_rtld, &nxmod_rtld_abi, 44},
-        {"main", 0x7100000000ULL, &nxmod_main, &nxmod_main_abi, 90551},
+        {"main", 0x7100000000ULL, &nxmod_main, &nxmod_main_abi, 90557},
         {"subsdk0", 0x7600000000ULL, &nxmod_subsdk0, &nxmod_subsdk0_abi, 1894},
         {"subsdk1", 0x7640000000ULL, &nxmod_subsdk1, &nxmod_subsdk1_abi, 9796},
         {"subsdk2", 0x7680000000ULL, &nxmod_subsdk2, &nxmod_subsdk2_abi, 1545},
@@ -140,6 +178,10 @@ int main() {
     const bool prot = nxrt::module_protect_all();
     std::printf("module_protect_all=%d\n", prot ? 1 : 0);
 
+    // Movie decoder CPU-frame path hooks. The lifted main includes the site callouts (nx_site_inline) for these addresses.
+    nxrt::hook_owned(nxrt::hook_add_inline(0x7101906550ULL, &web_hook_movie_select, nullptr), "web:movie");
+    nxrt::hook_owned(nxrt::hook_add_inline(0x7101906634ULL, &web_hook_movie_count, nullptr), "web:movie");
+
     const uint32_t h = nxrt::kernel::main_thread_adopt(1024ull << 10, "main");
     ::Ctx* ctx = nxrt::kernel::current_ctx();
     std::printf("main_thread_adopt handle=0x%x ctx=%p sp=0x%llx\n", h, static_cast<void*>(ctx),
@@ -158,7 +200,7 @@ int main() {
         std::printf("module %-8s init_fn=0x%llx init_array=%zu\n", specs[i].name,
                     (unsigned long long)loaded[i]->init_function(), loaded[i]->init_array().size());
     std::printf("pre-rtld g[0x7102169fa8]=0x%llx\n", (unsigned long long)nxrt::guest::load<uint64_t>(0x7102169fa8ull));
-    std::printf("entering lifted rtld at 0x7700000000 (x1=0x%x, sp=0x%llx)\n", h, (unsigned long long)ctx->x[31]);
+    std::printf("entering lifted rtld at 0x7700000000 (x1=0x%x, sp=0x%llx) heap=%.0fMB\n", h, (unsigned long long)ctx->x[31], emscripten_get_heap_size() / 1048576.0);
     std::fflush(stdout);
     // The game's main loop does not return: a diagnostic deadline thread prints the runtime summary and ends the
     // process so the Chrome probe has a deterministic PASS (exit code 124 means the guest was still running cleanly).

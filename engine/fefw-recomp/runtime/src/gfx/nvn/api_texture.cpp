@@ -39,8 +39,9 @@ Texture* tex_of(const void* guest) { return be::host_of<Texture>(guest); }
 
 uint64_t div_up(uint64_t a, uint64_t b) { return (a + b - 1) / b; }
 
-uint32_t next_texture_id(const NVNdevice* device) {
-    if (be::Device* d = be::host_of<be::Device>(device)) return d->next_texture_id.fetch_add(1);
+uint32_t next_texture_id(const NVNdevice*) {
+    // One process-wide sequence: window/display textures and game textures can be built with or without a device pointer,
+    // and per-device counter zeros (or a second device object) used to hand the same id to two different textures.
     return g_texture_id.fetch_add(1);
 }
 

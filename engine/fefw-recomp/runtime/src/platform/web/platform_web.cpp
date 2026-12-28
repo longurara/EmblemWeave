@@ -102,6 +102,9 @@ extern "C" {
 uint8_t **nx_guest_page_table = nullptr;
 void nx_guest_unmapped(uint64_t a) {
     std::fprintf(stderr, "nxrt guest memory: unmapped guest address 0x%llx\n", (unsigned long long)a);
+    char cs[4096];
+    int n = emscripten_get_callstack(EM_LOG_C_STACK | EM_LOG_JS_STACK, cs, sizeof cs);
+    if (n > 0) std::fprintf(stderr, "callstack:\n%s\n", cs);
     std::abort();
 }
 }
@@ -131,6 +134,7 @@ inline void guest_st(uint64_t a, T v) {
 }
 }  // namespace
 
+std::atomic<int64_t> g_guest_chunk_bytes{0};
 extern "C" {
 uint64_t nx_guest_ld64(uint64_t a) { return guest_ld<uint64_t>(a); }
 uint32_t nx_guest_ld32(uint64_t a) { return guest_ld<uint32_t>(a); }
@@ -150,6 +154,7 @@ void nx_guest_read(uint64_t a, void *dst, size_t n) {
         d += take; a += take; n -= take;
     }
 }
+size_t nx_guest_chunk_bytes() { return static_cast<size_t>(g_guest_chunk_bytes.load(std::memory_order_relaxed)); }
 void nx_guest_write(uint64_t a, const void *src, size_t n) {
     if (n == 0) return;
     auto *s = static_cast<const uint8_t *>(src);
@@ -244,7 +249,13 @@ uint8_t *alloc_guest_chunk() {
     void *p = nullptr;
     if (posix_memalign(&p, static_cast<size_t>(kGuestChunkSize), static_cast<size_t>(kGuestChunkSize)) != 0 || !p) return nullptr;
     std::memset(p, 0, static_cast<size_t>(kGuestChunkSize));
+    g_guest_chunk_bytes.fetch_add(static_cast<int64_t>(kGuestChunkSize), std::memory_order_relaxed);
     return static_cast<uint8_t *>(p);
+}
+inline void free_guest_chunk(uint8_t *p) {
+    if (!p) return;
+    g_guest_chunk_bytes.fetch_sub(static_cast<int64_t>(kGuestChunkSize), std::memory_order_relaxed);
+    std::free(p);
 }
 
 void ensure_guest_table_locked() {
@@ -364,7 +375,7 @@ bool decommit_guest_locked(uint64_t addr, size_t bytes) {
                     for (unsigned p = p0; p < p1; ++p) std::memset(sc.host + p * kGuestPage, 0, kGuestPage);
                 sc.valid &= static_cast<uint16_t>(~mask);
                 if (sc.valid == 0) {
-                    if (sc.host) std::free(sc.host);
+                    if (sc.host) free_guest_chunk(sc.host);
                     sc.host = nullptr;
                     refresh_section_chunk_locked(sec, off_idx);
                     sec->chunks.erase(cit);
@@ -377,7 +388,7 @@ bool decommit_guest_locked(uint64_t addr, size_t bytes) {
                 if (fc.host) for (unsigned p = p0; p < p1; ++p) std::memset(fc.host + p * kGuestPage, 0, kGuestPage);
                 fc.valid &= static_cast<uint16_t>(~mask);
                 if (fc.valid == 0) {
-                    if (fc.host) std::free(fc.host);
+                    if (fc.host) free_guest_chunk(fc.host);
                     if (nx_guest_page_table) nx_guest_page_table[cidx] = nullptr;
                     g_fixed_chunks.erase(fit);
                 }
@@ -1129,7 +1140,7 @@ void section_destroy(Section* s) {
             g_guest_views.erase(it);
         }
         for (auto& kv : s->chunks)
-            if (kv.second.host) std::free(kv.second.host);
+            if (kv.second.host) free_guest_chunk(kv.second.host);
     }
     delete s;
 }
@@ -1172,7 +1183,7 @@ bool release_fixed(void* addr, std::size_t bytes) {
         auto fit = g_fixed_chunks.find(idx);
         if (fit == g_fixed_chunks.end()) continue;
         if (nx_guest_page_table && nx_guest_page_table[idx] == fit->second.host) nx_guest_page_table[idx] = nullptr;
-        if (fit->second.host) std::free(fit->second.host);
+        if (fit->second.host) free_guest_chunk(fit->second.host);
         g_fixed_chunks.erase(fit);
         if (c + kGuestChunkSize < c) break;   // overflow guard
     }

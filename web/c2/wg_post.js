@@ -3,6 +3,19 @@
 // by wg_pre.js is ready, then expose JS helpers the C++ backend calls synchronously.
 // (emdawnwebgpu's emscripten_webgpu_get_device() passes a Number 0 to wasm64 exports expecting
 // BigInt in importJsDevice(), so we import the device/queue/adapter ourselves with 0n.)
+// Diagnostic: surface uncaught worker exceptions with their JS/wasm stack (emscripten's default
+// worker.onerror only reports filename:line:message, which hides the failing wasm function).
+if (typeof self !== 'undefined' && typeof WorkerGlobalScope !== 'undefined' && self instanceof WorkerGlobalScope) {
+  self.addEventListener('error', function (ev) {
+    try {
+      var msg = 'WORKERERR name=' + String(self.name || '') + ' msg=' + String(ev.message || '') +
+        ' at ' + String(ev.filename || '') + ':' + ev.lineno + ':' + ev.colno;
+      if (ev.error && ev.error.stack) msg += '\nSTACK ' + ev.error.stack;
+      if (typeof Module !== 'undefined' && Module.printErr) Module.printErr(msg);
+      else console.error(msg);
+    } catch (_) {}
+  });
+}
 (function () {
   if (typeof self === 'undefined' || !self.__nxWgReady) return;
   if (typeof Module === 'undefined') return;
