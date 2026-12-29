@@ -61,7 +61,7 @@ Copy-Item -Force "web\c2\presenter.js" (Join-Path $work "presenter.js")
 $rsp = Join-Path $work "lifted_objs.rsp"
 ($objs | ForEach-Object { $_.Replace('\', '/') }) | Set-Content -Path $rsp -Encoding ascii
 
-$flags = "-std=c++20 -O1 -msimd128 -fwasm-exceptions -DNX_GUEST_PAGED --no-wasm-opt --profiling-funcs -sMEMORY64=1 -sALLOW_MEMORY_GROWTH=1 -sINITIAL_MEMORY=134217728 -sMAXIMUM_MEMORY=8589934592 -sSTACK_SIZE=8388608 -sDEFAULT_PTHREAD_STACK_SIZE=2097152 " +
+$flags = "-std=c++20 -O1 -msimd128 -fwasm-exceptions -DNX_GUEST_PAGED --no-wasm-opt --profiling-funcs -sMEMORY64=1 -sALLOW_MEMORY_GROWTH=1 -sINITIAL_MEMORY=134217728 -sMAXIMUM_MEMORY=6442450944 -sSTACK_SIZE=8388608 -sDEFAULT_PTHREAD_STACK_SIZE=2097152 " +
          "-pthread -sPROXY_TO_PTHREAD=1 -sENVIRONMENT=web -sEXIT_RUNTIME=1 " +
          "--use-port=emdawnwebgpu " +
          "--pre-js web/c2/wg_pre.js --post-js web/c2/wg_post.js --shell-file web/c2/boot_shell.html " +

@@ -634,3 +634,30 @@ uncompressed ASTC as configured in web.ini), the battle-map peak went from ~6.3-
   - Visual checks: autosave, intro movie, story cutscenes, blue/black room dialogues, character creator (Select Body /
     Type B / confirm), battle-map intro, dialogue, map gameplay and unit selection all render correctly with BC1 and
     packed blobs; alpha-tested grass/UI textures remain RGBA8.
+
+
+## 4 GB VRAM budget simulation + 6 GB wasm64 memory cap (2026-12-30)
+
+- **4 GB budget simulation**: a second Chrome tab (work/web-c1/vram_hog.html, gitignored) holds 64 x
+  4096x4096 rgba8unorm textures = 4096 MB of VRAM. With the hog + Chrome baseline at 4270 MiB used / 3679 MiB
+  free on the 8 GB card, the game tab was launched and driven through the full route (autosave -> movie ->
+  cutscenes -> character creator Select Body / Type B / confirm -> blue room -> battle-map load -> intro dialogue
+  -> gameplay). The hog stayed at 4096 MB with no uncaptured errors in either tab. Measured 
+vidia-smi
+  used/free totals: boot 5252/2697 MiB (game incremental ~982 MiB, 30.1 fps, errors=0), character creator
+  5820-5940/~2050 MiB, battle-map load 5676/2273 MiB, battle-map steady 6490/1459 MiB, gameplay 6498/1451 MiB.
+  At steady state the game added 6490 - 4270 = **~2220 MiB** over the hog+baseline, i.e. with ~3.68 GiB free
+  before launch it still had ~1.45 GiB spare; no OOM / device loss / validation errors. On a real 4 GB card
+  this leaves ~1.4-1.6 GiB for desktop/Chrome compositor overhead beyond the game's ~2.2-2.4 GiB process usage.
+- **6 GB wasm64 cap**: web/c1/run_nxrt_lifted_boot.ps1 MAXIMUM_MEMORY lowered from 8 GB to 6 GB
+  (6442450944). The wasm buffer now stays 2044 MB at boot and grows to 4234 MB at the battle map (was 8192 MB
+  with the 8 GB cap), still ~1.8 GB headroom; the full route above ran under the 6 GB cap with errors=0.
+  Renderer commit dropped from ~10.9 GB to ~7.7 GB and Chrome total commit from ~16.4 GB (no hog) to ~13.0 GB;
+  GPU process commit ~5.15 GB (without hog), renderer WS ~2.3 GB, GPU process WS ~1.5 GB, game+Chrome WS ~4.2 GB.
+- **16 GB RAM measurement**: the agent processes cannot be removed from inside the session, so measured system
+  totals include them: with the game at battle-map steady (no hog) OS available 1.13-1.34 GB, committed
+  30.3 GB / limit 39.6 GB, Memory Compression WS 3.27 GB, opencode/node agent WS ~2.0 GB (commit 4.66 GB).
+  Subtracting the agent working set alone gives ~3.3 GB available even without accounting for the compression
+  it causes; without the agent the game + Chrome use ~4.2 GB WS on a 16 GB machine (the wasm64 commit is a
+  pagefile-backed reservation; renderer commit 7.67 GB). A clean 16 GB run without the agent is left for the
+  user's machine; nothing here shows physical RAM exhaustion on a clean system.
