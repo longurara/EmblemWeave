@@ -336,7 +336,11 @@ Current web build/run pipeline (desktop Chrome, wasm64 + pthreads + WebGPU, user
   LLVM wasm backend bug hits a shard it retries with `-fno-vectorize -fno-slp-vectorize` so the explicit SIMD
   intrinsics stay enabled, and falls back to a scalar shard only as a last resort). `NX_INLINE_INDIRECT` lets every
   lifted `call_indirect` site read the runtime flat function table directly instead of calling through
-  `dispatch_call` for main-module targets. **NVN web objects** compile with `-O3 -msimd128` (`compile_nvn_web.py`);
+  `dispatch_call` for main-module targets. On wasm, function pointers are `__indirect_function_table` indices, so
+  `flat_put` now stores the absolute table index with `nx_fn_flat_host = 0`; the previous `fn - module_base()`
+  arithmetic underflowed for lifted functions whose table indices were below the runtime helper's index, leaving the
+  flat table empty and sending every indirect call through `call_indirect`/`dispatch_call`.
+  **NVN web objects** compile with `-O3 -msimd128` (`compile_nvn_web.py`);
   the link flags in `run_nxrt_lifted_boot.ps1` include `-msimd128`.
 - **NEON helpers** (`recomp/include/nxrecomp/neon.h`): WebAssembly SIMD128 packed fast paths for the single-precision
   `v_f3v`/`v_f3e`/`v_f1v` forms (ADD/SUB/MUL/DIV/ABD/CMxx/MAX/MIN/ADDP and ABS/NEG/SQRT/SCVTF/CMxx0), with the exact
@@ -419,3 +423,11 @@ Page during the same window: 4.28 s busy / 6.67 s (64%), 2.38 s idle waiting the
 multi-chunk `nx_guest_read/write` loop hung the game around present #4110 / t=181 s in prof87 (audio kept running,
 main guest thread stuck); it was reverted and the build re-verified by prof88: dense 15.6 / 14.4 / 15.1 / 14.1 fps,
 `errors=0`, `skipped=0`, `pipeErr=0`, no crash, image nonblack 14125/14400.
+
+Worker-profile follow-up (`prof89`, saving top workers): dense main worker was dominated by `dispatch_call`
+(1.94 s / 6 s, ~25%) inside recursive virtual/indirect calls (`f_71006585c0`), and W2 by the indirect-call thunk
+`f_710010d0f0` (1.66 s / 6 s) inside recursive `f_7100137440`, showing the wasm flat table was not resolving main
+targets. After the absolute-table-index fix (`flat_put`), clean capture + probe `prof90` measured dense rows
+15.5 / 16.0 / 15.4 / 15.8 fps (`js/f` 38.5 / 38.5 / 39.8 / 34.4 ms), 860-draw rows 19.4-19.8 fps, `errors=0`,
+`skipped=0`, `pipeErr=0`, no crash/JSERR, `sbrk` 3234 MB, 2003/2074 sampled pixels nonblack. Dense fps is still well
+below 30 and pipeline transition stalls are unchanged.
