@@ -496,9 +496,9 @@ of the scene is also brighter/correct because normals are no longer zero) at 30 
 
 - **Texture lifetime / resource-table slot reclamation**: the web NVN backend's 	able_textures map held a strong
   Ref<Texture> for every texture ever placed in the page resource table, so Texture::~Texture() never ran and
-  the page never received deltex; 
+  the page never received deltex;
 etiredTableTex in the presenter then kept old table views alive forever.
-  	able_textures is now a non-owning map erased on finalize/eviction, 
+  	able_textures is now a non-owning map erased on finalize/eviction,
 elease_texture_gpu queues the page
   deltex at NVN finalize (pool entries are only descriptors and do not own the image), and the presenter batches
   retired table slots (pendingSlotKills -> dummy 1x1 view via one onSubmittedWorkDone + slot update batch)
@@ -507,7 +507,7 @@ elease_texture_gpu queues the page
 - **Web TAAU (DLSS host upscaler)**: ported the runtime's built-in temporal upscaler (extras/taau_shaders.inc,
   	aau.comp) to WGSL (TAAU_WGSL) and wired it into handleDlss.  Op::EvaluateDlss now also emits the depth,
   motion-vector and bias-mask regions plus network flags, mv_scale, reset and jitter; the presenter runs a
-  8x8 compute pass with a ping-pong 
+  8x8 compute pass with a ping-pong
 gba16float history and blits the resolved history into the output region,
   with the previous bilinear path kept as fallback (now with jitter-compensated sampling).  Fixes the sub-pixel
   jitter shake and alpha-tested foliage (grass) flicker in 3D cutscenes.  A/B against __nxDebug.noTaau showed
@@ -523,12 +523,12 @@ gba16float history and blits the resolved history into the output region,
     compact dynamic-offset arena.  The blob ring shrinks after scene-load spikes (242 MB -> 74 MB at battle map).
   - TAAU history ping-pong (~59 MB), blob ring, arenas and pending slot kills are reported by __nxMemStats.
 - **Measured (RTX 4070 Laptop 8 GB, desktop Chrome, 1280x720 canvas, internal 1440p/4K)**:
-  - title: 
+  - title:
 vidia-smi 3546 -> ~2113 MiB; live textures 1866 -> 1078 MB, mirrors 1334 -> 338 MB.
-  - dense 3D cutscene: 
+  - dense 3D cutscene:
 vidia-smi ~4658 -> ~3700 MiB, 30 fps cap in dialogue/2D scenes with TAAU enabled
     (errors=0, 	aauErr=0, drawsSkipped=0).
-  - battle map tutorial: steady 
+  - battle map tutorial: steady
 vidia-smi ~7.5 GiB (live sampled pool 4.9 GiB + mirrors 0.37 + depth mirrors
     0.13 + full RTs 0.42 + history/blob/arena ~0.2 + Chrome/Dawn overhead); js/f 16-33 ms, gpuA/f 35-62 ms.
     An experimental C++ idle-pool eviction (>300 idle frames, not resident in active pool, re-upload from guest
@@ -642,7 +642,7 @@ uncompressed ASTC as configured in web.ini), the battle-map peak went from ~6.3-
   4096x4096 rgba8unorm textures = 4096 MB of VRAM. With the hog + Chrome baseline at 4270 MiB used / 3679 MiB
   free on the 8 GB card, the game tab was launched and driven through the full route (autosave -> movie ->
   cutscenes -> character creator Select Body / Type B / confirm -> blue room -> battle-map load -> intro dialogue
-  -> gameplay). The hog stayed at 4096 MB with no uncaptured errors in either tab. Measured 
+  -> gameplay). The hog stayed at 4096 MB with no uncaptured errors in either tab. Measured
 vidia-smi
   used/free totals: boot 5252/2697 MiB (game incremental ~982 MiB, 30.1 fps, errors=0), character creator
   5820-5940/~2050 MiB, battle-map load 5676/2273 MiB, battle-map steady 6490/1459 MiB, gameplay 6498/1451 MiB.
