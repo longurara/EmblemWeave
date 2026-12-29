@@ -441,3 +441,34 @@ probe `prof92`: dense rows **18.9 / 20.5 / 19.5 fps** (`js/f` 14.9 / 13.1 / 12.5
 860-draw rows **22.4-22.9 fps**, subsequent 770-draw rows **22-26 fps**, light scenes 30 fps; `errors=0`, `skipped=0`,
 `pipeErr=0`, no crash/JSERR, sbrk 3222 MB, image nonblack 1763/2074 sampled, transition stalls still ~1.6-1.7 s
 (13 pipes / 1.63 s prep; 9 pipes / 1.46 s prep).
+
+Runtime/NVN replay micro-optimizations after the 5-shard inline build:
+
+- **Guest memory** (`platform_web.cpp`): `nx_guest_read`/`nx_guest_write` now specialize n = 1/2/4/8/16
+  inside their single-chunk fast path with direct unaligned moves instead of a runtime-size libc `memcpy`
+  call.  The lifted NEON/vector path calls these for every `rdv`/`wrv` (131k/77k call sites; ~80k `rdv` and
+  ~43k `wrv` are 4 bytes, the rest mostly 8/16), and the generic call was ~10% of main-worker self time.
+- **NVN replay** (`nvn_gpu_webgpu.cpp`): the `(vs, fs)` `BindPlan` lookup has a one-entry cache and carries
+  cached `usesRT`/`hasHoist` flags, eliminating per-draw `g_wgsl_info[...]` map lookups and WGSL scans;
+  compute dispatch uses the same cached resource-table scan and reuses `GpuState` scratch strings/vector
+  instead of per-dispatch `reserve()` allocations; `sync_pools_for_table` has a seqlock fast path that
+  skips the texture/sampler pool `shared_lock` pair when the pool seq is even and unchanged since the last
+  sync; per-draw swizzle/int-as-float specialization keys reuse vectors in `GpuState` instead of allocating
+  `std::map` nodes per draw (maps are rebuilt only on a specialization-cache miss).
+
+**Measurement note (important for reproducibility)**: headless background Chrome on this laptop is placed on
+low-boost cores by Windows (CPU `% Processor Performance` 160-190%, ~2.3 GHz), which throttles both the wasm
+job workers and the page by ~1.7x; raising the capture Chrome processes to High priority (the foreground
+equivalent) restores ~270-300% (~3.8-4.2 GHz) and removes the artificial variance.  With the release build
+above and High-priority capture + probe (extra Chrome flags `--disable-background-timer-throttling
+--disable-renderer-backgrounding --disable-backgrounding-occluded-windows`), two full runs (`prof98` 263 s,
+and `prof101` 257 s on the final deterministic rebuild, wasm 232442920 bytes) both hold the 30 fps cap in
+the densest 1200-cmds/frame scene: `prof101` rows `#4260`-`#4350` = **30.0 / 30.0 / 30.0 / 30.1 / 30.0 fps**
+(`js/f` 13.4-15.7 ms, 817-834 draws, `gpuA/f` 32-35 ms; `prof98` measured 30.0-30.2 fps, `js/f` 15.0-16.9 ms),
+followed by 860-draw rows `#4410`-`#4500` and 770-draw rows `#4560`-`#4770` all at **30.0-30.1 fps**.  The
+dense switch transition rows still stall once on pipeline compilation (`#4230` 11.1 fps, `#5070` 5.6 fps;
+SLOWTASK prep 1750 ms for 13 pipes / asyncWaitSum 2621 ms, then 1422 ms for 7 pipes / asyncWaitSum 4704 ms).
+Full-run `prof101` checks: `errors=0`, `skipped=0`, `pipeErr=0`, no crash/JSERR/WORKERERR, sbrk 3201 MB,
+`draws 711032/711032`, `prof101.png` nonblack 1229/2074 sampled pixels (`prof98`: errors=0, sbrk 3207 MB,
+nonblack 1654/2074, draws 698334/698334).  The wasm is 232.44 MB (+1.9 KB vs the 5-shard build); rebuilds are
+deterministic (baseline rebuild reproduced 232441044 bytes, optimized rebuild reproduced 232442920 bytes).

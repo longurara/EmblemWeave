@@ -636,6 +636,8 @@ struct BindPlan {
     std::string vsHash, fsHash;
     std::vector<LBind> binds;
     std::vector<BindUniConv> uniConvs;
+    bool usesRT = false;     // vs/fs WGSL uses the experimental resource table (cached per shader pair)
+    bool hasHoist = false;   // vs/fs WGSL contains getResource<sampler> (checked once per shader pair)
 };
 struct ShaderPairKey { const void* a; const void* b; bool operator==(const ShaderPairKey& o) const { return a == o.a && b == o.b; } };
 struct ShaderPairHash {
@@ -724,6 +726,10 @@ struct DrawBindRec {
     char sxFmt[24] = {};
     char sxAcc[12] = {};
 };
+// Per-binding WGSL specialization entries collected in bind-plan order (already sorted by group/binding), so vectors
+// replace the per-draw std::map allocations while preserving the same iteration order.
+struct DrawIntFloatKey { uint32_t g = 0, b = 0; const char* fmt = "u32"; };
+struct DrawSwzKey { uint32_t g = 0, b = 0; std::array<int, 4> swz{{0, 1, 2, 3}}; };
 
 struct GpuState {
     std::mutex mu;
@@ -736,6 +742,8 @@ struct GpuState {
     std::vector<DrawVBData> sc_vbdata;
     std::vector<DrawVBSrc> sc_comps;
     std::vector<DrawBindRec> sc_bind_recs;
+    std::vector<DrawIntFloatKey> sc_int_float;
+    std::vector<DrawSwzKey> sc_swz;
     struct ComputeVariant { uint64_t sig = 0; uint32_t pid = 0; bool hasRT = false; };
     std::atomic<uint32_t> texGen{1};   // bumped when any texture's remote shape/format/format-class or dirty state changes
     bool blobSafeFlush = false;        // set while no command holds blob offsets (table pool sync: bulk uploads may flush)
@@ -744,6 +752,9 @@ struct GpuState {
     struct SpecEntry { std::string hash; std::string code; bool changed = false; };
     std::unordered_map<std::string, SpecEntry> spec_cache;   // shader specialization variants keyed by base hash + specialization keys
     std::unordered_map<ShaderPairKey, BindPlan, ShaderPairHash> bind_plans;   // (vs, fs) -> merged bindings + uniform conversions
+    const BindPlan* last_bp = nullptr;   // one-entry cache: draws repeat the same program for many consecutive commands
+    const void* last_bp_vs = nullptr;
+    const void* last_bp_fs = nullptr;
     std::uint8_t* tmp_bytes(size_t n) {
         if (tmpcap < n) { tmpbuf.reset(new uint8_t[n]); tmpcap = n; }
         return tmpbuf.get();
@@ -827,8 +838,8 @@ struct GpuState {
 
     std::unordered_map<uint32_t, RTex> rtex;
     struct PoolSyncState {
-        uint64_t t_uid = 0, t_ver = ~0ull, t_seen = 0;
-        uint64_t s_uid = 0, s_ver = ~0ull, s_seen = 0;
+        uint64_t t_uid = 0, t_ver = ~0ull, t_seen = 0, t_seq = ~0ull;
+        uint64_t s_uid = 0, s_ver = ~0ull, s_seen = 0, s_seq = ~0ull;
         bool has_tpool = false, has_spool = false;
     };
     std::unordered_map<const void*, PoolSyncState> pool_sync;
@@ -1938,10 +1949,31 @@ std::vector<uint32_t> convert_prim_indices(int conv, const std::vector<uint32_t>
 }
 
 bool uniform_type_storage_safe(const ShaderInfo* si, const std::string& type);
+bool wgsl_uses_resource_table(ShaderWgslInfo& wi, const ShaderInfo* si) {
+    if (!wi.rtScanned) {
+        wi.rtScanned = true;
+        bool u = si->wgsl.find("getResource<") != std::string::npos;
+        if (!u)
+            for (const DescriptorBinding& b : si->refl.bindings)
+                if (b.nvn.source == NvnSource::TexturePoolArray || b.nvn.source == NvnSource::SamplerPoolArray) { u = true; break; }
+        wi.usesRT = u;
+    }
+    return wi.usesRT;
+}
 void build_bind_plan(GpuState& g, const ShaderInfo* vs, const ShaderInfo* fs, BindPlan& bp) {
     bp = BindPlan{};
     bp.vs = vs; bp.fs = fs;
     bp.vsHash = vs ? vs->hash : std::string(); bp.fsHash = fs ? fs->hash : std::string();
+    for (const ShaderInfo* sh : {vs, fs}) {
+        if (!sh) continue;
+        ShaderWgslInfo& wi = wgsl_info(g, sh);
+        if (wgsl_uses_resource_table(wi, sh)) bp.usesRT = true;
+        if (!wi.hoistScanned) {
+            wi.hoistScanned = true;
+            wi.hasHoist = sh->wgsl.find("getResource<sampler>") != std::string::npos;
+        }
+        if (wi.hasHoist) bp.hasHoist = true;
+    }
     auto add = [&](const ShaderInfo* sh, int stageId, int visBit) {
         if (!sh) return;
         const ShaderWgslInfo& wi = wgsl_info(g, sh);
@@ -2088,8 +2120,13 @@ void sync_pools_for_table(GpuState& g) {
     struct SafeFlushRestore { GpuState& g; bool v; ~SafeFlushRestore() { g.blobSafeFlush = v; } } safeRestore{g, prevSafeFlush};
     if (g.tpool) {
         TexturePool* tp = g.tpool.get();
-        std::shared_lock<std::shared_mutex> lk(tp->lock);
         GpuState::PoolSyncState& ps = g.pool_sync[tp];
+        // Fast path: seq is bumped twice (odd/even) around every pool registration; an even unchanged seq means the
+        // cached sync is current, so skip the shared_lock/unlock pair that was taken on every resource-table draw.
+        const uint64_t seq = tp->seq.load(std::memory_order_acquire);
+        const bool stable = ps.has_tpool && ps.t_uid == tp->uid && ps.t_seq == seq && (seq & 1u) == 0;
+        if (!stable) {
+        std::shared_lock<std::shared_mutex> lk(tp->lock);
         if (!ps.has_tpool || ps.t_uid != tp->uid) {
             ps.has_tpool = true;
             ps.t_uid = tp->uid;
@@ -2122,11 +2159,16 @@ void sync_pools_for_table(GpuState& g) {
             ps.t_seen = tp->changes.size();
             ps.t_ver = tp->version;
         }
+        ps.t_seq = tp->seq.load(std::memory_order_relaxed);
+        }
     }
     if (g.spool) {
         SamplerPool* sp = g.spool.get();
-        std::shared_lock<std::shared_mutex> lk(sp->lock);
         GpuState::PoolSyncState& ps = g.pool_sync[sp];
+        const uint64_t seq = sp->seq.load(std::memory_order_acquire);
+        const bool stable = ps.has_spool && ps.s_uid == sp->uid && ps.s_seq == seq && (seq & 1u) == 0;
+        if (!stable) {
+        std::shared_lock<std::shared_mutex> lk(sp->lock);
         if (!ps.has_spool || ps.s_uid != sp->uid) {
             ps.has_spool = true;
             ps.s_uid = sp->uid;
@@ -2155,6 +2197,8 @@ void sync_pools_for_table(GpuState& g) {
             }
             ps.s_seen = sp->changes.size();
             ps.s_ver = sp->version;
+        }
+        ps.s_seq = sp->seq.load(std::memory_order_relaxed);
         }
     }
     if (!g.table_rt_dirty.empty()) {
@@ -2507,12 +2551,17 @@ static bool hoist_resource_samplers(std::string& code, int& count) {
 static std::string wgpu_storage_format(const std::string& actual);
 
 std::string specialize_shader_wgsl(const ShaderInfo* si, const std::set<std::pair<uint32_t, uint32_t>>& depthKeys,
-                                   const std::map<std::pair<uint32_t, uint32_t>, std::string>& intKeys,
-                                   const std::map<std::pair<uint32_t, uint32_t>, std::array<int, 4>>& swzKeys,
+                                   const std::vector<DrawIntFloatKey>& intKeys,
+                                   const std::vector<DrawSwzKey>& swzKeys,
                                    bool& changed, int& callsOut) {
     changed = false;
     callsOut = 0;
     if (!si || (depthKeys.empty() && intKeys.empty() && swzKeys.empty()) || si->wgsl.empty()) return si ? si->wgsl : std::string();
+    // Called only on a specialization-cache miss: materialize key maps for the WGSL declaration scan.
+    std::map<std::pair<uint32_t, uint32_t>, std::string> intMap;
+    for (const DrawIntFloatKey& k : intKeys) intMap.emplace(std::make_pair(k.g, k.b), k.fmt);
+    std::map<std::pair<uint32_t, uint32_t>, std::array<int, 4>> swzMap;
+    for (const DrawSwzKey& k : swzKeys) swzMap.emplace(std::make_pair(k.g, k.b), k.swz);
     std::vector<WgslVar> vars;
     parse_wgsl_vars(si->wgsl, vars);
     std::set<std::string> names, intNames;
@@ -2520,16 +2569,16 @@ std::string specialize_shader_wgsl(const ShaderInfo* si, const std::set<std::pai
     std::map<std::string, std::array<int, 4>> swzNames;
     for (const WgslVar& v : vars) {
         if (depthKeys.count({v.group, v.binding}) && strip_ws_str(v.type) == "texture_2d<f32>") names.insert(v.name);
-        auto ii = intKeys.find({v.group, v.binding});
-        if (ii != intKeys.end()) {
+        auto ii = intMap.find({v.group, v.binding});
+        if (ii != intMap.end()) {
             const std::string tyn = strip_ws_str(v.type);
             if (tyn.compare(0, 8, "texture_") == 0 && tyn.size() > 5 && tyn.compare(tyn.size() - 5, 5, "<f32>") == 0) {
                 intNames.insert(v.name);
                 intScalar[v.name] = ii->second;
             }
         }
-        auto sii = swzKeys.find({v.group, v.binding});
-        if (sii != swzKeys.end() && !swz_identity(sii->second)) swzNames[v.name] = sii->second;
+        auto sii = swzMap.find({v.group, v.binding});
+        if (sii != swzMap.end() && !swz_identity(sii->second)) swzNames[v.name] = sii->second;
     }
     if (names.empty() && intNames.empty() && swzNames.empty()) return si->wgsl;
     std::string code = si->wgsl;
@@ -2665,7 +2714,27 @@ void replay_graphics_draw(GpuState& g, const DrawInput& di) {
         const std::string pairKey = vs->hash + "/" + fs->hash;
         ++st.draws_by_shaders[pairKey];
     }
-    const bool usesRT = program_uses_resource_table(g, prog);
+    // Merged binding plan depends only on the (vs, fs) pair; cache the last lookup since consecutive draws usually share
+    // a program, and use the per-pair resource-table / hoisted-sampler flags instead of rescanning per draw.
+    const BindPlan* bpPtr = nullptr;
+    if (g.last_bp && g.last_bp_vs == vs && g.last_bp_fs == fs) {
+        bpPtr = g.last_bp;
+    } else {
+        ShaderPairKey spk{vs, fs};
+        auto bit = g.bind_plans.find(spk);
+        if (bit != g.bind_plans.end() && bit->second.vsHash == vs->hash && bit->second.fsHash == fs->hash) {
+            bpPtr = &bit->second;
+        } else {
+            BindPlan fresh;
+            build_bind_plan(g, vs, fs, fresh);
+            bpPtr = &(g.bind_plans[spk] = std::move(fresh));
+        }
+        g.last_bp = bpPtr;
+        g.last_bp_vs = vs;
+        g.last_bp_fs = fs;
+    }
+    const BindPlan& bp = *bpPtr;
+    const bool usesRT = bp.usesRT;
     if (usesRT) {
         // Resource-table draws sync the texture/sampler pools before recording any blob offsets of this draw, so bulk
         // table texture uploads can flush the batch safely (keeps the staging blob inside its ring slot).
@@ -2992,24 +3061,12 @@ void replay_graphics_draw(GpuState& g, const DrawInput& di) {
 #if NX_WEB_PROF
     { const double t = prof_ms(); g.prof_d_rt += t - d_mark; d_mark = t; }
 #endif
-    // bindings: merged VS/FS binding list + uniform overflow conversions only depend on the shader pair
-    const BindPlan* bpPtr = nullptr;
-    {
-        ShaderPairKey spk{vs, fs};
-        auto bit = g.bind_plans.find(spk);
-        if (bit != g.bind_plans.end() && bit->second.vsHash == vs->hash && bit->second.fsHash == fs->hash) {
-            bpPtr = &bit->second;
-        } else {
-            BindPlan fresh;
-            build_bind_plan(g, vs, fs, fresh);
-            bpPtr = &(g.bind_plans[spk] = std::move(fresh));
-        }
-    }
-    const BindPlan& bp = *bpPtr;
     const std::vector<BindUniConv>& uniConvs = bp.uniConvs;
-    std::set<std::pair<uint32_t, uint32_t>> depthFloatKeys;
-    std::map<std::pair<uint32_t, uint32_t>, std::string> intFloatKeys;
-    std::map<std::pair<uint32_t, uint32_t>, std::array<int, 4>> swizzleKeys;
+    std::vector<DrawIntFloatKey>& intFloatKeys = g.sc_int_float;
+    std::vector<DrawSwzKey>& swizzleKeys = g.sc_swz;
+    intFloatKeys.clear(); swizzleKeys.clear();
+    if (intFloatKeys.capacity() < 8) intFloatKeys.reserve(8);
+    if (swizzleKeys.capacity() < 8) swizzleKeys.reserve(8);
     struct StxVarRewrite { int stageId; std::string name, fmt; };
     std::vector<StxVarRewrite> stxVarRewrites;   // storage texture declarations whose WGSL format/access must change
 
@@ -3339,8 +3396,8 @@ void replay_graphics_draw(GpuState& g, const DrawInput& di) {
                     h.u32(rec.kind); h.u32(rec.g); h.u32(rec.b); h.i32(rec.vis); h.u32(rec.flags);
                     h.str(rec.s1); h.str(rec.s2);
                     for (int q = 0; q < 4; ++q) h.i32(rec.swz[q]);
-                    if (c.hasSwz) swizzleKeys[{lb.g, lb.b}] = c.swz;
-                    if (c.intAsFloat) intFloatKeys[{lb.g, lb.b}] = c.intFmt;
+                    if (c.hasSwz) swizzleKeys.push_back({lb.g, lb.b, c.swz});
+                    if (c.intAsFloat) intFloatKeys.push_back({lb.g, lb.b, c.intFmt});
                     varSampleType.push_back({&v.base, c.sampleType});
                     if (!bindsJson.empty()) bindsJson += ',';
                     bindsJson += c.bindFrag;
@@ -3414,7 +3471,7 @@ void replay_graphics_draw(GpuState& g, const DrawInput& di) {
                 intAsFloat = true;
             }
             const bool hasSwz = !swz_identity(swz) && !intAsFloat;
-            if (hasSwz) swizzleKeys[{lb.g, lb.b}] = swz;
+            if (hasSwz) swizzleKeys.push_back({lb.g, lb.b, swz});
             if (rt) {
                 if (depthAsFloat) {
                     once_log(g, "depthvar:" + lb.sh->hash + ":" + std::to_string(lb.b),
@@ -3422,7 +3479,7 @@ void replay_graphics_draw(GpuState& g, const DrawInput& di) {
                              lb.sh->hash.c_str(), lb.stageId, lb.b, v.name.c_str(), res.hold->id, res.hold->b.width, res.hold->b.height,
                              res.hold->b.format, rt->format.c_str());
                 } else if (intAsFloat) {
-                    intFloatKeys[{lb.g, lb.b}] = texCls == 2 ? "u32" : "i32";
+                    intFloatKeys.push_back({lb.g, lb.b, texCls == 2 ? "u32" : "i32"});
                     once_log(g, "intvar:" + lb.sh->hash + ":" + std::to_string(lb.b),
                              "int-as-float binding: sh=%s stage=%d b=%u var=%s tex=%u type=%s wgslfmt=%s -> integer texture variant",
                              lb.sh->hash.c_str(), lb.stageId, lb.b, v.name.c_str(), res.hold->id, ty.c_str(), rt->format.c_str());
@@ -3511,8 +3568,8 @@ void replay_graphics_draw(GpuState& g, const DrawInput& di) {
     DrawPipeKey dpk;
     {
         for (const auto& rw : stxVarRewrites) { h.i32(rw.stageId); h.str(rw.name.c_str()); h.str(rw.fmt.c_str()); }
-        for (const auto& kv : intFloatKeys) { h.u32(kv.first.first); h.u32(kv.first.second); h.str(kv.second.c_str()); }
-        for (const auto& kv : swizzleKeys) { h.u32(kv.first.first); h.u32(kv.first.second); for (int q = 0; q < 4; ++q) h.i32(kv.second[q]); }
+        for (const auto& kv : intFloatKeys) { h.u32(kv.g); h.u32(kv.b); h.str(kv.fmt); }
+        for (const auto& kv : swizzleKeys) { h.u32(kv.g); h.u32(kv.b); for (int q = 0; q < 4; ++q) h.i32(kv.swz[q]); }
         for (const BindUniConv& u : uniConvs) { h.u32(u.g); h.u32(u.b); }
         h.u32(targetCount);
         if (targetCount == 0 && !hasDepthTarget) h.u32(0x5A444D59u);
@@ -3736,22 +3793,17 @@ void replay_graphics_draw(GpuState& g, const DrawInput& di) {
     const std::string* fsSendHash = &fs->hash;
     bool vsVarChanged = false, fsVarChanged = false;
     {
-        auto shaderHasHoist = [&](const ShaderInfo* si) -> bool {
-            ShaderWgslInfo& wi = g_wgsl_info[si];
-            if (!wi.hoistScanned) { wi.hoistScanned = true; wi.hasHoist = si->wgsl.find("getResource<sampler>") != std::string::npos; }
-            return wi.hasHoist;
-        };
         const bool anySpec = !intFloatKeys.empty() || !swizzleKeys.empty() || !uniConvs.empty() || !stxVarRewrites.empty() ||
-                             shaderHasHoist(vs) || shaderHasHoist(fs);
+                             bp.hasHoist;
         if (anySpec) {
             auto resolveVariant = [&](const ShaderInfo* si, int stageId, bool& changedOut) -> const GpuState::SpecEntry* {
                 std::string sk = si->hash;
                 for (const auto& rw : stxVarRewrites)
                     if (rw.stageId == stageId) sk += "|x:" + rw.name + ":" + rw.fmt;
-                for (const auto& kv : intFloatKeys) sk += "|i" + std::to_string(kv.first.first) + ":" + std::to_string(kv.first.second) + ":" + kv.second;
+                for (const auto& kv : intFloatKeys) sk += "|i" + std::to_string(kv.g) + ":" + std::to_string(kv.b) + ":" + kv.fmt;
                 for (const auto& kv : swizzleKeys)
-                    sk += "|s" + std::to_string(kv.first.first) + ":" + std::to_string(kv.first.second) + ":" + std::to_string(kv.second[0]) +
-                          std::to_string(kv.second[1]) + std::to_string(kv.second[2]) + std::to_string(kv.second[3]);
+                    sk += "|s" + std::to_string(kv.g) + ":" + std::to_string(kv.b) + ":" + std::to_string(kv.swz[0]) +
+                          std::to_string(kv.swz[1]) + std::to_string(kv.swz[2]) + std::to_string(kv.swz[3]);
                 for (const BindUniConv& u : uniConvs) sk += "|u" + std::to_string(u.g) + ":" + std::to_string(u.b);
                 auto it = g.spec_cache.find(sk);
                 if (it != g.spec_cache.end()) { changedOut = it->second.changed; return &it->second; }
@@ -4376,7 +4428,7 @@ void replay_compute_dispatch(GpuState& g, const P_Dispatch& dp) {
     const double c_t0 = prof_ms();
 #endif
     ShaderWgslInfo& wi = wgsl_info(g, cs);
-    if (cs->wgsl.find("getResource<") != std::string::npos) {
+    if (wgsl_uses_resource_table(wi, cs)) {
 #if NX_WEB_PROF
         const double sync_t0 = prof_ms();
         sync_pools_for_table(g);
@@ -4397,9 +4449,13 @@ void replay_compute_dispatch(GpuState& g, const P_Dispatch& dp) {
         return s;
     };
     Batch& b = g.batch;
-    std::string layoutJson, bindsJson;
-    layoutJson.reserve(512);
-    bindsJson.reserve(1024);
+    // Reuse the replay scratch strings/vector across dispatches (clear keeps capacity): compute passes run dozens of
+    // dispatches per frame and the per-call reserve() allocations/frees were pure overhead.
+    std::string& layoutJson = g.sc_layout;
+    std::string& bindsJson = g.sc_binds;
+    layoutJson.clear(); bindsJson.clear();
+    if (layoutJson.capacity() < 512) layoutJson.reserve(512);
+    if (bindsJson.capacity() < 1024) bindsJson.reserve(1024);
     struct IntSampleVar { std::string name, scalar; bool cube; };
     std::vector<std::string> stxSampleVars;
     std::vector<std::pair<std::string, std::string>> stxRewrites;
@@ -4407,8 +4463,9 @@ void replay_compute_dispatch(GpuState& g, const P_Dispatch& dp) {
     struct RwSplit { std::string name, sampleVar; uint32_t group, bind; };
     std::vector<RwSplit> rwSplits;
     std::vector<IntSampleVar> intSampleVars;
-    std::vector<std::pair<const std::string*, const char*>> varSampleType;
-    varSampleType.reserve(16);
+    auto& varSampleType = g.sc_varSampleType;
+    varSampleType.clear();
+    if (varSampleType.capacity() < 16) varSampleType.reserve(16);
     std::vector<std::string> dirty_after;
     struct UniConv { uint32_t g, b; };
     std::vector<UniConv> uniConvs;

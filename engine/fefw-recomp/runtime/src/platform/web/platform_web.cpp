@@ -181,7 +181,25 @@ void nx_guest_read(uint64_t a, void *dst, size_t n) {
         const size_t in = static_cast<size_t>(off & 0xFFFFu);
         if (NX_MEM_LIKELY(off < kGuestSpan && n <= 0x10000u - in)) {
             const uint8_t *p = nx_guest_page_table[off >> 16];
-            if (NX_MEM_LIKELY(p != nullptr)) { std::memcpy(dst, p + in, n); return; }
+            if (NX_MEM_LIKELY(p != nullptr)) {
+                // The lifted NEON/vector path calls this for whole registers (n = 4/8/16); specialize those sizes so
+                // the compiler emits direct unaligned moves instead of a runtime-size libc memcpy call.
+                const uint8_t *src = p + in;
+                uint8_t *d = static_cast<uint8_t *>(dst);
+                switch (n) {
+                case 16: {
+                    uint64_t lo, hi;
+                    std::memcpy(&lo, src, 8); std::memcpy(&hi, src + 8, 8);
+                    std::memcpy(d, &lo, 8); std::memcpy(d + 8, &hi, 8);
+                    return;
+                }
+                case 8: { uint64_t v; std::memcpy(&v, src, 8); std::memcpy(d, &v, 8); return; }
+                case 4: { uint32_t v; std::memcpy(&v, src, 4); std::memcpy(d, &v, 4); return; }
+                case 2: { uint16_t v; std::memcpy(&v, src, 2); std::memcpy(d, &v, 2); return; }
+                case 1: *d = *src; return;
+                default: std::memcpy(d, src, n); return;
+                }
+            }
         }
     }
     auto *d = static_cast<uint8_t *>(dst);
@@ -200,7 +218,23 @@ void nx_guest_write(uint64_t a, const void *src, size_t n) {
         const size_t in = static_cast<size_t>(off & 0xFFFFu);
         if (NX_MEM_LIKELY(off < kGuestSpan && n <= 0x10000u - in)) {
             uint8_t *p = nx_guest_page_table[off >> 16];
-            if (NX_MEM_LIKELY(p != nullptr)) { std::memcpy(p + in, src, n); return; }
+            if (NX_MEM_LIKELY(p != nullptr)) {
+                uint8_t *dst = p + in;
+                const uint8_t *s = static_cast<const uint8_t *>(src);
+                switch (n) {
+                case 16: {
+                    uint64_t lo, hi;
+                    std::memcpy(&lo, s, 8); std::memcpy(&hi, s + 8, 8);
+                    std::memcpy(dst, &lo, 8); std::memcpy(dst + 8, &hi, 8);
+                    return;
+                }
+                case 8: { uint64_t v; std::memcpy(&v, s, 8); std::memcpy(dst, &v, 8); return; }
+                case 4: { uint32_t v; std::memcpy(&v, s, 4); std::memcpy(dst, &v, 4); return; }
+                case 2: { uint16_t v; std::memcpy(&v, s, 2); std::memcpy(dst, &v, 2); return; }
+                case 1: *dst = *s; return;
+                default: std::memcpy(dst, s, n); return;
+                }
+            }
         }
     }
     auto *s = static_cast<const uint8_t *>(src);
