@@ -344,7 +344,9 @@ Current web build/run pipeline (desktop Chrome, wasm64 + pthreads + WebGPU, user
 - **Guest memory accessors** (`platform_web.cpp`): single range check + chunk-table load fast path, out-of-line slow
   paths for cross-chunk/out-of-window/lazy-commit accesses; page-table lookups stay out-of-line to keep lifted code
   compact.
-- **NVN web backend** (`nvn_gpu_webgpu.cpp`): 4-slot batch ring with a 24 MiB blob plus 4 MiB JSON text area per slot;
+- **NVN web backend** (`nvn_gpu_webgpu.cpp`): 3-slot batch ring with a 36 MiB blob plus 4 MiB JSON text area per slot
+  (120 MiB shared staging, up 8 MiB); batches split only when the pending blob reaches 28 MiB, so the densest ~18-23 MiB
+  frames stay in one batch instead of splitting at 16 MiB and deduplicating vertex data twice;
   batch JSON text is staged in shared ring memory and decoded on the page (no worker TextDecoder, no megabyte string
   clones over BroadcastChannel); the presenter acks a batch once its GPU commands are submitted (queue writes and
   texture uploads consume the ring bytes synchronously), with 4 arena slots so encoding can run ahead of GPU completion; 1 ms atomic wait
@@ -357,19 +359,26 @@ Current web build/run pipeline (desktop Chrome, wasm64 + pthreads + WebGPU, user
 - **Presenter** (`web/c2/presenter.js`): shader modules are registered and every new render/compute pipeline in a
   batch is created concurrently with `createRenderPipelineAsync`/`createComputePipelineAsync` before the ordered
   command stream replays (scene-load pipeline bursts no longer compile one by one); resource-table slot keys and
-  bind-group layout prefixes are computed once per texture/pipeline instead of per draw.
+  bind-group layout prefixes are computed once per texture/pipeline instead of per draw; vertex/index staging has its
+  own per-slot arena so the uniform/storage arenas are not sized for vertex data. Direct per-buffer
+  `queue.writeBuffer` from the SharedArrayBuffer batch blob was benchmarked and rejected (800 x 10 KiB writes took
+  ~4.7 ms vs ~1.1 ms for one JS arena copy + one upload); the window line also reports `aw/f` (arena-slot GPU wait),
+  which stays ~0 ms in the dense scene, showing the steady dense frame is CPU/worker bound rather than GPU-queue bound.
 - **Kernel/platform**: web `yield_cpu()` is a tiny wasm backoff instead of Emscripten's `sched_yield()` JS round trip;
   kernel spin loops check the clock every 64/128 iterations and short guest sleeps every 256 yields.
 
 Measured in headless Chrome 159 with an RTX 4070 (`--force_high_performance_gpu`), release build (`NX_WEB_PROF=0`):
-light scenes stay locked at 30 fps; the heavy dialogue 3D scene runs at ~19-23 fps with 440-770 draws/frame and
-~14-16 fps in the densest ~820-draw frames (blob over 16 MiB splits into two batches per frame, page/CPU bound;
-`errors=0`, `pipeErr=0`, `skipped=0`), up from ~10-18 fps before this pass. Worker profiling (10 s window, 70 wasm workers) shows the main
-game worker active ~86% of wall time after `NX_INLINE_INDIRECT` (dispatch overhead self time ~615 -> ~410 ms, worker
-work ~8.0 -> ~7.4 s) with `_do_futex_wait` ~14-15% (mostly waiting on job workers, `wait_for_address`) and NVN replay
-~23%; page JS in the heaviest frames is ~40 ms/frame (draw binds ~9 ms, vertex-buffer staging ~10 ms) while the
-worker ring waits on the page. The DLSS/resolution-switch scene transition stall dropped from ~6 s (2.5 s + 3.8 s
-batch tasks) to ~3.7 s (2.2 s + 1.5 s, new pipelines compile concurrently in `createRenderPipelineAsync`).
-Wasm heap sbrk is ~3.2 GB at the 3D scene (2.1 GB game guest heap, the rest runtime/ring/stacks/page table); page JS
-heap is ~400 MB. `[kernel] wait_stats` and `spin_us` overrides are diagnostic only and removed from the release
-`web.ini` (500 us spin hurt load time and did not improve heavy-scene fps).
+light scenes stay locked at 30 fps; the heavy dialogue 3D scene runs at ~18-23 fps with 440-770 draws/frame and
+~14-15.4 fps in the densest ~820-draw frames (now one batch/frame instead of two; `errors=0`, `pipeErr=0`, `skipped=0`;
+prof78 had no crash/worker errors across the transitions). Removing the split cut the per-frame blob from ~22.7 MiB to
+~18.4 MiB (cross-split vertex dedupe) and `sub/f` from ~3.2 to ~2.7 ms; separating the vertex arena cut vertex-buffer
+staging from ~9.5-10.1 to ~7.6-7.9 ms and `draw` from ~25-27 to ~22-24 ms/frame, leaving page JS at ~38-45 ms/frame
+(binds ~9.4-10.5 ms, parse/decode ~7-12 ms) in the densest frames; the worker ring still waits ~9-14 ms/frame there.
+Worker profiling (10 s window, 70 wasm workers) shows the main game worker active ~86% of wall time after
+`NX_INLINE_INDIRECT` (dispatch overhead self time ~615 -> ~410 ms, worker work ~8.0 -> ~7.4 s) with `_do_futex_wait`
+~14-15% (mostly waiting on job workers, `wait_for_address`) and NVN replay ~23%. The DLSS/resolution-switch scene
+transition stall dropped from ~6 s (2.5 s + 3.8 s batch tasks) to ~3-3.7 s (e.g. 1.7 s prep for 13 new pipelines with
+2.9 s summed async waits; second switch 1.5 s prep for 9 pipes with 6.0 s summed waits). Wasm heap sbrk is ~3.22 GB
+at the 3D scene (2.1 GB game guest heap, 120 MiB ring staging, the rest runtime/stacks/page table); page JS heap is
+~400 MB. `[kernel] wait_stats` and `spin_us` overrides are diagnostic only and removed from the release `web.ini`
+(500 us spin hurt load time and did not improve heavy-scene fps).

@@ -20,7 +20,7 @@
     byTarget: {}, byPipe: {}, byPipeTarget: {}, pipeDeps: {}, traceBuf: null, tableTex: 0, tableSmp: 0, tableErr: 0, tableRecycles: 0, mirrors: 0,
     pbMs: 0, subMs: 0, gpuMs: 0, batchMs: 0, maxPbMs: 0, maxGpuMs: 0, bufNew: 0, bgNew: 0,
     gpuActMs: 0, gpuActN: 0, opMs: {}, opCnt: {}, dT: { binds: 0, vbi: 0, pass: 0, set: 0, post: 0 },
-    qBatchMs: 0, qPresMs: 0, presMs: 0, getTexMs: 0, presSubMs: 0,
+    qBatchMs: 0, qPresMs: 0, presMs: 0, getTexMs: 0, presSubMs: 0, arenaWaitMs: 0,
   };
   function log(s) {
     if (window.__nxLog) window.__nxLog(s + '\n');
@@ -71,6 +71,10 @@
         buf: null, cap: 0, cpu: null, used: 0, uploaded: 0 },
       { name: 's' + slot + 'rw', usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
         buf: null, cap: 0, cpu: null, used: 0, uploaded: 0 },
+      // Vertex/index staging arena, kept separate so the main/rw arenas (uniforms + storage) do not have to be sized
+      // for all vertex data (and both of them previously carried a full-size CPU staging array).
+      { name: 's' + slot + 'vb', usage: GPUBufferUsage.VERTEX | GPUBufferUsage.INDEX | GPUBufferUsage.COPY_DST,
+        buf: null, cap: 0, cpu: null, used: 0, uploaded: 0 },
     ];
   }
   const arenaDedupe = new Map();    // per-batch blob slice -> arena allocation (avoids uploading repeated VB/IB/uniform data)
@@ -80,7 +84,7 @@
   let arenaCur = arenaSlots[0];
   let arenaSlotIdx = 0;
   const arenaDone = [Promise.resolve(), Promise.resolve(), Promise.resolve(), Promise.resolve()];
-  const ARENA_MAIN = 0, ARENA_RW = 1;
+  const ARENA_MAIN = 0, ARENA_RW = 1, ARENA_VB = 2;
   // Bind-group cache + dynamic buffer offsets: draw bind groups hold canonical buffer bindings (arena buffer, offset 0,
   // fixed size) and per-draw uniform/storage slices are passed as dynamic offsets in setBindGroup.  A bind group then
   // only depends on which buffers/textures/samplers are bound, not on per-draw upload offsets, so repeated draws reuse it.
@@ -1606,7 +1610,7 @@ struct VsOut { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
 
   function arenaRound(n, a) { return Math.ceil(n / a) * a; }
   function arenaEstimate(cmds) {
-    let need = 0;
+    let need = 0, needVb = 0;
     const pad = (x) => arenaRound(x, 256);
     for (const c of cmds) {
       if (c.op !== 'draw' && c.op !== 'dispatch') continue;
@@ -1617,20 +1621,22 @@ struct VsOut { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
         need += pad(b.sread ? 65536 : len + 256);
       }
       if (c.op === 'draw') {
-        for (const vb of (c.vb || [])) need += pad(vb.len + 256);
-        if (c.ib) need += pad(c.ib.len + 256);
+        for (const vb of (c.vb || [])) needVb += pad(vb.len + 256);
+        if (c.ib) needVb += pad(c.ib.len + 256);
       }
     }
-    return need;
+    return { main: need, vb: needVb };
   }
   function arenaReset(cmds, bin) {
-    const need = arenaEstimate(cmds) + 65536;
+    const est = arenaEstimate(cmds);
     arenaDedupe.clear();
     for (const a of arenaCur) { a.used = 0; a.uploaded = 0; }
     if (!arenaEnabled) return;
-    for (const a of arenaCur) {
-      if (need <= a.cap) continue;
-      const cap = Math.max(4 << 20, arenaRound(need, 1 << 20));
+    for (let ai = 0; ai < arenaCur.length; ai++) {
+      const a = arenaCur[ai];
+      const want = (ai === ARENA_VB ? est.vb : est.main) + 65536;
+      if (want <= a.cap) continue;
+      const cap = Math.max(4 << 20, arenaRound(want, 1 << 20));
       let nb;
       try {
         nb = device.createBuffer({ label: 'nvn batch arena ' + a.name + ' ' + (cap >> 20) + 'MB', size: cap, usage: a.usage });
@@ -1654,7 +1660,7 @@ struct VsOut { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
   }
   function arenaUploadPending() {
     for (const a of arenaCur) {
-      if (!arenaEnabled || !a.buf || a.uploaded >= a.used) continue;
+      if (!arenaEnabled || !a.buf || !a.cpu || a.uploaded >= a.used) continue;
       try {
         device.queue.writeBuffer(a.buf, a.uploaded, a.cpu, a.uploaded, a.used - a.uploaded);
         stats.arenaUpBytes = (stats.arenaUpBytes || 0) + (a.used - a.uploaded);
@@ -2424,8 +2430,8 @@ struct VsOut { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
       const data = binU8(bin, vb.off, vb.len);
       let rec = null;
       if (arenaEnabled) {
-        const off = arenaAlloc(ARENA_MAIN, data, vb.len, arenaRound(Math.max(4, vb.len), 4), 0);
-        if (off >= 0) rec = { buf: arenaCur[ARENA_MAIN].buf, off, size: vb.len };
+        const off = arenaAlloc(ARENA_VB, data, vb.len, arenaRound(Math.max(4, vb.len), 4), 0);
+        if (off >= 0) rec = { buf: arenaCur[ARENA_VB].buf, off, size: vb.len };
       }
       if (!rec) rec = { buf: makeBuffer(data, GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST, vb.len), off: 0, size: vb.len };
       arenaDedupe.set(ck, rec);
@@ -2439,8 +2445,8 @@ struct VsOut { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
       if (!ibuf) {
         const data = binU8(bin, d.ib.off, d.ib.len);
         if (arenaEnabled) {
-          const off = arenaAlloc(ARENA_MAIN, data, d.ib.len, arenaRound(Math.max(4, d.ib.len), 4), 0);
-          if (off >= 0) ibuf = { buf: arenaCur[ARENA_MAIN].buf, off, size: d.ib.len };
+          const off = arenaAlloc(ARENA_VB, data, d.ib.len, arenaRound(Math.max(4, d.ib.len), 4), 0);
+          if (off >= 0) ibuf = { buf: arenaCur[ARENA_VB].buf, off, size: d.ib.len };
         }
         if (!ibuf) ibuf = { buf: makeBuffer(data, GPUBufferUsage.INDEX | GPUBufferUsage.COPY_DST, d.ib.len), off: 0, size: d.ib.len };
         arenaDedupe.set(ck, ibuf);
@@ -2804,6 +2810,7 @@ struct VsOut { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
         const snQ = (k) => ((stats[k] || 0) - (sn[k] || 0)) / dp;
         winStr = ' win=' + (dp / dt).toFixed(1) + 'fps b/f' + pf(stats.batches - sn.batches) +
           ' q[b' + snQ('qBatchMs').toFixed(1) + ',p' + snQ('qPresMs').toFixed(1) + '] prT' + snQ('presMs').toFixed(1) + ' gt' + snQ('getTexMs').toFixed(1) + ' ps' + snQ('presSubMs').toFixed(1) +
+          ' aw/f' + snQ('arenaWaitMs').toFixed(1) +
           ' js/f' + pf(stats.pbMs - sn.pbMs) + ' sub/f' + pf(stats.subMs - sn.subMs) + ' gpu/f' + pf(stats.gpuMs - sn.gpuMs) +
           ' gpuA/f' + (((stats.gpuActMs || 0) - (sn.gpuActMs || 0)) / dp).toFixed(1) +
           ' cmds/f' + pf(stats.cmds - sn.cmds) + ' buf/f' + pf(stats.bufNew - sn.bufNew) + ' bg/f' + pf(stats.bgNew - sn.bgNew) +
@@ -2815,7 +2822,7 @@ struct VsOut { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
                         bgHit: stats.bgHit || 0, bgClear: stats.bgClear || 0, gpuActMs: stats.gpuActMs || 0,
                         opMs: Object.assign({}, stats.opMs), opCnt: Object.assign({}, stats.opCnt),
                         dT: Object.assign({}, stats.dT), qBatchMs: stats.qBatchMs, qPresMs: stats.qPresMs, presMs: stats.presMs,
-                        getTexMs: stats.getTexMs, presSubMs: stats.presSubMs };
+                        getTexMs: stats.getTexMs, presSubMs: stats.presSubMs, arenaWaitMs: stats.arenaWaitMs || 0 };
       log('C2 PRESENTER: present #' + stats.presents + ' t=' + Math.round(performance.now()) + ' tex=' + msg.id + ' draws=' + (stats.drawsDrawn | 0) + '/' + stats.draws +
           ' miss=' + JSON.stringify(missTop) + ' cdmis=' + (stats.computeDrawMismatch || 0) + ' pdup=' + (stats.pipeDup || 0) + ' pcmd=' + (stats.pipeCmds || 0) + '=' + (stats.pipeCmdIds || []).join(',') + ' have=' + Array.from(pipelines.keys()).filter(k => pipelines.get(k)).length + ' null=' + Array.from(pipelines.keys()).filter(k => !pipelines.get(k)).join(',') +
           ' disp=' + (stats.dispatchDrawn | 0) + '/' + (stats.dispatchDrawn || 0) + '/' + (stats.dispSkipped || 0) +
@@ -3265,6 +3272,7 @@ struct VsOut { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
             const tw0 = performance.now();
             await arenaDone[slot];
             const tw1 = performance.now();
+            stats.arenaWaitMs += tw1 - tw0;
             arenaCur = arenaSlots[slot];
             const tb0 = performance.now();
             await processBatch(d);

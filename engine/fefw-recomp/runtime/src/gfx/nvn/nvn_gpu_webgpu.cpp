@@ -74,10 +74,15 @@ constexpr const char* kTag = "nvn.webgpu";
 // Flow control between the wasm game worker and the page presenter.  BroadcastChannel copies every batch into the
 // renderer's queue; without a limit a slow presenter lets movie frames and scene-loading uploads pile up to gigabytes.
 // The presenter stores the highest fully processed batch sequence into g_batch_ack_word (shared wasm memory).
-constexpr size_t kBatchRingSlots = 4;
-constexpr size_t kBatchRingSlotCap = 24ull << 20;
+// 3 ring slots x (36 MiB blob + 4 MiB JSON text) = 120 MiB shared staging (8 MiB more than the previous 4 x 28 MiB).
+// The 36 MiB slots and 28 MiB split threshold keep the densest 3D frames (~23 MiB of commands + vertex data) in one
+// batch instead of splitting at 16 MiB, while still leaving 8 MiB of headroom before a new record is appended.
+constexpr size_t kBatchRingSlots = 3;
+constexpr size_t kBatchRingSlotCap = 36ull << 20;
 constexpr size_t kBatchTextCap = 4ull << 20;             // JSON text bytes staged after each slot's blob area
 constexpr size_t kBatchRingSlotStride = kBatchRingSlotCap + kBatchTextCap;
+constexpr size_t kBatchFlushBytes = 28ull << 20;
+constexpr size_t kBatchFlushJson = 2ull << 20;
 alignas(64) uint32_t g_batch_ack_word = 0;
 // Wait for the presenter to ack a batch: the page stores the ack word and calls Atomics.notify on it, so a wasm
 // atomic wait wakes immediately instead of a 200 us nanosleep poll (which overshoots by up to ~1 ms under load).
@@ -91,7 +96,7 @@ inline void wait_batch_ack_slice() {
 }
 uint32_t g_batch_post_seq = 0, g_batch_ack_seen = 0;
 uint64_t g_batch_out_bytes = 0, g_batch_pending_bytes[256] = {};
-constexpr uint32_t kMaxInflightBatches = 4;
+constexpr uint32_t kMaxInflightBatches = 3;
 constexpr uint64_t kMaxInflightBytes = 128ull << 20;
 uint8_t* g_batch_ring_base = nullptr;
 
@@ -1461,7 +1466,7 @@ void upload_remote_texture(GpuState& g, Texture* t, RTex& rt, bool fullWanted = 
         if (lv.size == 0 || lv.offset > prep.data.size() || lv.offset + lv.size > prep.data.size()) continue;
         const uint32_t rows = static_cast<uint32_t>((lv.height + prep.block_h - 1) / prep.block_h);
         const uint64_t bpr = static_cast<uint64_t>(lv.row_blocks) * prep.block_bytes;
-        if (g.blobSafeFlush && g.batch.cmds > 0 && g.batch.blob.size() + lv.size > (20ull << 20)) flush_batch(g);
+        if (g.blobSafeFlush && g.batch.cmds > 0 && g.batch.blob.size() + lv.size > kBatchFlushBytes) flush_batch(g);
         const size_t off = b.add_cat(0, prep.data.data() + lv.offset, static_cast<size_t>(lv.size));
         b.open("upload");
         b.keyu("id", t->id);
@@ -5078,7 +5083,7 @@ void walk_list(GpuState& g, const CmdList& list, int depth) {
     for (RecordReader r(list); r.next();) {
         // Split very large loading command lists (dozens of texture uploads in one submit) into bounded batches so the
         // presenter can consume them while the worker keeps walking and no single 100+ MB blob is retained forever.
-        if (g.batch.blob.size() >= (16ull << 20) || g.batch.js.size() >= (2ull << 20)) flush_batch(g);
+        if (g.batch.blob.size() >= kBatchFlushBytes || g.batch.js.size() >= kBatchFlushJson) flush_batch(g);
         const Op op = r.op();
         const int opi = static_cast<int>(op);
         g.ops.fetch_add(1, std::memory_order_relaxed);
@@ -5679,7 +5684,7 @@ void flush_batch(GpuState& g) {
         if (w2t0 != 0) { const double w = prof_ms() - w2t0; g.prof_flush_wait += w; g.prof_fw_ring += w; }
         g.batch.blob.use_external(g_batch_ring_base + (nextSeq % kBatchRingSlots) * kBatchRingSlotStride, kBatchRingSlotCap);
     } else {
-        g.batch.blob.shrink(24ull << 20);
+        g.batch.blob.shrink(28ull << 20);
     }
     g.batch.cmds = 0;
     g.vb_dedupe.clear();
@@ -5839,7 +5844,7 @@ uint64_t submit(const std::vector<Ref<CmdList>>& lists) {
     g.prof_walk += prof_ms() - t_walk0;
     // Batch once per presented frame (present() flushes); only force a flush during long no-present bursts when the
     // pending blob gets large, so intra-frame VB/index duplicates can be deduplicated within one batch.
-    if (g.batch.blob.size() >= (16ull << 20) || g.batch.js.size() >= (2ull << 20)) flush_batch(g);
+    if (g.batch.blob.size() >= kBatchFlushBytes || g.batch.js.size() >= kBatchFlushJson) flush_batch(g);
     static const int statsMs = static_cast<int>(nxrt::config_get_int("nvn", "stats_ms", 3000));
     if (statsMs > 0 && now >= g.st.next_dump_ms) {
         const double t_dump0 = prof_ms();
