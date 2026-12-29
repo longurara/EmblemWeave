@@ -294,15 +294,44 @@ inline char* put_fixed(char* p, double v, int prec) {
     }
     return p;
 }
+// Tiny stack line writer for the per-draw binding fragments (bindsJson): one append to the batch string per binding
+// instead of several libc++ std::string operations per JSON field.
+struct JLine {
+    char* p;
+    explicit JLine(char* out) : p(out) {}
+    template <size_t N> void raw(const char (&s)[N]) { std::memcpy(p, s, N - 1); p += N - 1; }
+    void mem(const char* s, size_t n) { std::memcpy(p, s, n); p += n; }
+    void u64(uint64_t v) {
+        char t[24]; char* const e = t + sizeof t; char* q = e;
+        do { *--q = static_cast<char>('0' + (v % 10)); v /= 10; } while (v);
+        const size_t l = static_cast<size_t>(e - q);
+        std::memcpy(p, q, l); p += l;
+    }
+    void i64(long long v) { if (v < 0) { *p++ = '-'; u64(static_cast<uint64_t>(-(v + 1)) + 1); } else u64(static_cast<uint64_t>(v)); }
+    void qstr(const char* s) { *p++ = '"'; const size_t l = std::strlen(s); std::memcpy(p, s, l); p += l; *p++ = '"'; }
+};
 struct Batch {
     std::string js;
     ByteBuf blob;
     int cmds = 0;
     Batch() { js.reserve(1 << 20); }
 
+    // Command/key prefixes are built in a small stack buffer and appended in one std::string::append: the string grows
+    // geometrically and keeps its capacity between batches (cleared in flush_batch), so the per-op reserve + three
+    // appends the hot path used before only added capacity checks and memcpy setup per draw field.
     void openRaw(const char* op, size_t n) {
-        if (cmds++) js += ',';
-        js.reserve(js.size() + n + 10);
+        const bool comma = cmds++ != 0;
+        char buf[96];
+        if (n <= sizeof buf - 10) {
+            char* p = buf;
+            if (comma) *p++ = ',';
+            std::memcpy(p, "{\"op\":\"", 7); p += 7;
+            std::memcpy(p, op, n); p += n;
+            *p++ = '"';
+            js.append(buf, static_cast<size_t>(p - buf));
+            return;
+        }
+        if (comma) js += ',';
         js.append("{\"op\":\"", 7);
         js.append(op, n);
         js += '"';
@@ -311,7 +340,15 @@ struct Batch {
     template <size_t N> void open(const char (&op)[N]) { openRaw(op, N - 1); }
     void close() { js += '}'; }
     Batch& keyRaw(const char* key, size_t n) {
-        js.reserve(js.size() + n + 4);
+        char buf[96];
+        if (n <= sizeof buf - 4) {
+            std::memcpy(buf, ",\"", 2);
+            std::memcpy(buf + 2, key, n);
+            buf[n + 2] = '"';
+            buf[n + 3] = ':';
+            js.append(buf, n + 4);
+            return *this;
+        }
         js.append(",\"", 2);
         js.append(key, n);
         js.append("\":", 2);
@@ -626,6 +663,7 @@ struct PipeHasher {
     void f64(double v) { uint64_t x = 0; std::memcpy(&x, &v, 8); u64(x); }
     void str(const char* s) {
         const char* e = s + std::strlen(s);
+        const size_t n = static_cast<size_t>(e - s);
         while (e - s >= 8) {
             uint64_t w;
             std::memcpy(&w, s, 8);
@@ -637,8 +675,26 @@ struct PipeHasher {
             for (size_t i = 0; s + i < e; ++i) t |= static_cast<uint64_t>(static_cast<unsigned char>(s[i])) << (8 * i);
             u64(t);
         }
-        u64(0x9E3779B97F4A7C15ull ^ static_cast<uint64_t>(e - s));
+        u64(0x9E3779B97F4A7C15ull ^ static_cast<uint64_t>(n));
         u64(0xFF6D6978ull);
+    }
+};
+
+// Per-draw pipeline keys hash the same vertex/fragment shader hash strings hundreds of times per frame. Cache a
+// 128-bit PipeHasher digest of each ShaderInfo::hash string in a tiny recently-used set (draws switch programs rarely).
+struct PipeStrCache {
+    struct Ent { const void* owner = nullptr; uint64_t lo = 0, hi = 0; };
+    Ent e[4];
+    unsigned next = 0;
+    void add(PipeHasher& h, const void* owner, const std::string& s) {
+        for (const Ent& x : e) {
+            if (x.owner == owner) { h.u64(x.lo); h.u64(x.hi); return; }
+        }
+        PipeHasher d;
+        d.str(s.c_str());
+        Ent& dst = e[next++ & 3u];
+        dst.owner = owner; dst.lo = d.a; dst.hi = d.b;
+        h.u64(dst.lo); h.u64(dst.hi);
     }
 };
 
@@ -667,6 +723,7 @@ struct DrawBindRec {
 struct GpuState {
     std::mutex mu;
     Batch batch;
+    PipeStrCache pipe_str_cache;
     std::vector<DrawVBB> sc_vbs;
     std::vector<DrawVBA> sc_vattrs;
     std::vector<DrawRTarget> sc_rts;
@@ -838,6 +895,36 @@ void once_log(GpuState& g, const std::string& key, const char* fmt, ...) {
     NXLOG_I(kTag, "%s", buf);
 }
 
+#if defined(NX_GUEST_PAGED)
+#define NX_GR_LIKELY(x) __builtin_expect(!!(x), 1)
+// Inline single-chunk fast paths around the out-of-line nx_guest_read/write loop: most NVN copies (uniform blocks, push
+// constants, small index/vertex slices) stay inside one 64 KiB chunk, so avoid the extra call and chunk loop.
+inline void guest_read_fast(uint64_t addr, void* dst, size_t n) {
+    if (n && n <= 0x10000u) {
+        const uint64_t off = addr - NX_GUEST_PAGE_BASE;
+        const size_t in = static_cast<size_t>(off & 0xFFFFu);
+        if (NX_GR_LIKELY(off < (NX_GUEST_PAGE_LIMIT - NX_GUEST_PAGE_BASE) && n <= 0x10000u - in)) {
+            const uint8_t* p = nx_guest_page_table ? nx_guest_page_table[off >> 16] : nullptr;
+            if (NX_GR_LIKELY(p != nullptr)) { std::memcpy(dst, p + in, n); return; }
+        }
+    }
+    nx_guest_read(addr, dst, n);
+}
+inline void guest_write_fast(uint64_t addr, const void* src, size_t n) {
+    if (n && n <= 0x10000u) {
+        const uint64_t off = addr - NX_GUEST_PAGE_BASE;
+        const size_t in = static_cast<size_t>(off & 0xFFFFu);
+        if (NX_GR_LIKELY(off < (NX_GUEST_PAGE_LIMIT - NX_GUEST_PAGE_BASE) && n <= 0x10000u - in)) {
+            uint8_t* p = nx_guest_page_table ? nx_guest_page_table[off >> 16] : nullptr;
+            if (NX_GR_LIKELY(p != nullptr)) { std::memcpy(p + in, src, n); return; }
+        }
+    }
+    nx_guest_write(addr, src, n);
+}
+#else
+inline void guest_read_fast(uint64_t addr, void* dst, size_t n) { nx_guest_read(addr, dst, n); }
+inline void guest_write_fast(uint64_t addr, const void* src, size_t n) { nx_guest_write(addr, src, n); }
+#endif
 void guest_read_logged(GpuState& g, int line, uint64_t addr, void* dst, size_t n) {
     if (addr < 0x100000000ull) {
         once_log(g, "badread:" + std::to_string(line) + ":" + std::to_string(addr),
@@ -845,7 +932,7 @@ void guest_read_logged(GpuState& g, int line, uint64_t addr, void* dst, size_t n
         if (n) std::memset(dst, 0, n);
         return;
     }
-    nx_guest_read(addr, dst, n);
+    guest_read_fast(addr, dst, n);
 }
 #define GREED(g, a, d, n) guest_read_logged(g, __LINE__, (a), (d), (n))
 // Append n bytes copied straight from guest memory into the batch blob (one copy instead of guest->scratch->blob).
@@ -853,14 +940,14 @@ size_t add_guest_cat(GpuState& g, int cat, uint64_t addr, size_t n) {
     if (!n) return g.batch.blob.size();
     size_t off = 0;
     uint8_t* dst = g.batch.add_uninit(n, &off);
-    nx_guest_read(addr, dst, n);
+    guest_read_fast(addr, dst, n);
     g.batch.cat[cat] += n;
     return off;
 }
 size_t add_guest_cat_pad(GpuState& g, int cat, uint64_t addr, size_t want, size_t n) {
     size_t off = 0;
     uint8_t* dst = g.batch.add_uninit(n, &off);
-    if (want) nx_guest_read(addr, dst, want);
+    if (want) guest_read_fast(addr, dst, want);
     if (n > want) std::memset(dst + want, 0, n - want);
     g.batch.cat[cat] += n;
     return off;
@@ -871,7 +958,7 @@ void guest_write_logged(GpuState& g, int line, uint64_t addr, const void* src, s
                  "guest_write invalid addr=0x%llx len=%zu at line %d", static_cast<unsigned long long>(addr), n, line);
         return;
     }
-    nx_guest_write(addr, src, n);
+    guest_write_fast(addr, src, n);
 }
 #define GWRITE(g, a, s, n) guest_write_logged(g, __LINE__, (a), (s), (n))
 
@@ -2632,7 +2719,7 @@ void replay_graphics_draw(GpuState& g, const DrawInput& di) {
                 } else if (isz == 2) {
                     size_t ioff = 0;
                     uint8_t* raw = g.batch.add_uninit(static_cast<size_t>(bytes), &ioff);
-                    nx_guest_read(di.index_address, raw, static_cast<size_t>(bytes));
+                    guest_read_fast(di.index_address, raw, static_cast<size_t>(bytes));
                     g.batch.cat[1] += bytes;
                     scan_index_minmax(raw, di.count, 2, mn, mx);
                     indexOff = ioff;
@@ -2640,7 +2727,7 @@ void replay_graphics_draw(GpuState& g, const DrawInput& di) {
                 } else {
                     size_t ioff = 0;
                     uint8_t* raw = g.batch.add_uninit(static_cast<size_t>(bytes), &ioff);
-                    nx_guest_read(di.index_address, raw, static_cast<size_t>(bytes));
+                    guest_read_fast(di.index_address, raw, static_cast<size_t>(bytes));
                     g.batch.cat[1] += bytes;
                     scan_index_minmax(raw, di.count, 4, mn, mx);
                     indexOff = ioff;
@@ -2923,8 +3010,8 @@ void replay_graphics_draw(GpuState& g, const DrawInput& di) {
     if (bindRecs.capacity() < 16) bindRecs.reserve(16);
     PipeHasher h;
     h.u32(0x7634u);
-    h.str(vs->hash.c_str());
-    h.str(fs->hash.c_str());
+    g.pipe_str_cache.add(h, vs, vs->hash);
+    g.pipe_str_cache.add(h, fs, fs->hash);
     h.str(topo);
     if (indexed && std::strcmp(topo, "triangle-strip") == 0) h.str(indexFmt.c_str());
     std::vector<std::pair<const std::string*, const char*>>& varSampleType = g.sc_varSampleType;
@@ -2990,18 +3077,20 @@ void replay_graphics_draw(GpuState& g, const DrawInput& di) {
                 bindRecs.push_back(rec);
                 h.u32(rec.kind); h.u32(rec.g); h.u32(rec.b); h.i32(rec.vis); h.u32(rec.flags);
             }
-            if (!bindsJson.empty()) bindsJson += ',';
-            bindsJson += '{';
             {
-                JObj o(bindsJson);
-                o.num("g", lb.g).num("b", lb.b);
-                if (marker == 1) o.boolean("sup", true);
-                else if (marker == 2) o.boolean("drv", true);
-                else if (zero) o.boolean("z", true);
-                else o.num("off", static_cast<long long>(off)).num("len", len);
-                if (uniConv && !zero) o.boolean("sread", true);
+                char jb[256];
+                JLine j{jb};
+                j.raw("{\"g\":"); j.u64(lb.g);
+                j.raw(",\"b\":"); j.u64(lb.b);
+                if (marker == 1) j.raw(",\"sup\":true");
+                else if (marker == 2) j.raw(",\"drv\":true");
+                else if (zero) j.raw(",\"z\":true");
+                else { j.raw(",\"off\":"); j.u64(off); j.raw(",\"len\":"); j.u64(len); }
+                if (uniConv && !zero) j.raw(",\"sread\":true");
+                j.raw("}");
+                if (!bindsJson.empty()) bindsJson += ',';
+                bindsJson.append(jb, static_cast<size_t>(j.p - jb));
             }
-            bindsJson += '}';
             continue;
         }
         if (v.kind == 2) {
@@ -3045,19 +3134,21 @@ void replay_graphics_draw(GpuState& g, const DrawInput& di) {
                 bindRecs.push_back(rec);
                 h.u32(rec.kind); h.u32(rec.g); h.u32(rec.b); h.i32(rec.vis); h.u32(rec.flags);
             }
-            if (!bindsJson.empty()) bindsJson += ',';
-            bindsJson += '{';
             {
-                JObj o(bindsJson);
-                o.num("g", lb.g).num("b", lb.b);
-                if (zero) o.boolean("z", true);
-                else if (!dirtyAddr.empty()) o.str("addr", dirtyAddr.c_str()).num("size", dirtySize);
+                char jb[320];
+                JLine j{jb};
+                j.raw("{\"g\":"); j.u64(lb.g);
+                j.raw(",\"b\":"); j.u64(lb.b);
+                if (zero) j.raw(",\"z\":true");
+                else if (!dirtyAddr.empty()) { j.raw(",\"addr\":"); j.qstr(dirtyAddr.c_str()); j.raw(",\"size\":"); j.u64(dirtySize); }
                 else {
-                    if (!uploadAddr.empty()) o.str("addr", uploadAddr.c_str()).num("size", uploadAddrSize);
-                    o.num("off", static_cast<long long>(off)).num("len", len);
+                    if (!uploadAddr.empty()) { j.raw(",\"addr\":"); j.qstr(uploadAddr.c_str()); j.raw(",\"size\":"); j.u64(uploadAddrSize); }
+                    j.raw(",\"off\":"); j.u64(off); j.raw(",\"len\":"); j.u64(len);
                 }
+                j.raw("}");
+                if (!bindsJson.empty()) bindsJson += ',';
+                bindsJson.append(jb, static_cast<size_t>(j.p - jb));
             }
-            bindsJson += '}';
             continue;
         }
         const bool is_sampler = (v.kind == 3 || v.kind == 4);
@@ -3135,13 +3226,17 @@ void replay_graphics_draw(GpuState& g, const DrawInput& di) {
                 bindRecs.push_back(rec);
                 h.u32(rec.kind); h.u32(rec.g); h.u32(rec.b); h.i32(rec.vis); h.u32(rec.flags);
             }
-            if (!bindsJson.empty()) bindsJson += ',';
             {
-                bindsJson += "{\"g\":"; append_u64(bindsJson, lb.g);
-                bindsJson += ",\"b\":"; append_u64(bindsJson, lb.b);
-                bindsJson += ",\"sm\":";
-                bindsJson += sampler_json_cached(g, smp);
-                bindsJson += '}';
+                char jb[384];
+                JLine j{jb};
+                j.raw("{\"g\":"); j.u64(lb.g);
+                j.raw(",\"b\":"); j.u64(lb.b);
+                j.raw(",\"sm\":");
+                const std::string& smj = sampler_json_cached(g, smp);
+                j.mem(smj.data(), smj.size());
+                j.raw("}");
+                if (!bindsJson.empty()) bindsJson += ',';
+                bindsJson.append(jb, static_cast<size_t>(j.p - jb));
             }
             if (sCache) {
                 SmpBindCache& c = lb.smc;
@@ -3193,14 +3288,20 @@ void replay_graphics_draw(GpuState& g, const DrawInput& di) {
                 h.u32(rec.kind); h.u32(rec.g); h.u32(rec.b); h.i32(rec.vis); h.u32(rec.flags);
                 h.str(rec.sxFmt); h.str(rec.sxAcc); h.str(rec.s1);
             }
-            if (!bindsJson.empty()) bindsJson += ',';
-            bindsJson += '{';
             {
-                JObj o(bindsJson);
-                o.num("g", lb.g).num("b", lb.b).num("id", id).num("mip", mip).num("layer", layer).str("dim", dim.c_str());
-                if (useMirror) { o.boolean("mir", true); o.boolean("wr", true); }
+                char jb[256];
+                JLine j{jb};
+                j.raw("{\"g\":"); j.u64(lb.g);
+                j.raw(",\"b\":"); j.u64(lb.b);
+                j.raw(",\"id\":"); j.u64(id);
+                j.raw(",\"mip\":"); j.u64(mip);
+                j.raw(",\"layer\":"); j.u64(layer);
+                j.raw(",\"dim\":"); j.qstr(dim.c_str());
+                if (useMirror) j.raw(",\"mir\":true,\"wr\":true");
+                j.raw("}");
+                if (!bindsJson.empty()) bindsJson += ',';
+                bindsJson.append(jb, static_cast<size_t>(j.p - jb));
             }
-            bindsJson += '}';
             continue;
         }
         if (is_tex) {
@@ -3351,14 +3452,22 @@ void replay_graphics_draw(GpuState& g, const DrawInput& di) {
                 h.str(rec.s1); h.str(rec.s2);
                 for (int q = 0; q < 4; ++q) h.i32(rec.swz[q]);
             }
-            if (!bindsJson.empty()) bindsJson += ',';
-            bindsJson += '{';
             {
-                JObj o(bindsJson);
-                o.num("g", lb.g).num("b", lb.b).num("id", id).num("mip", mip).num("mips", mips).num("layer", layer).num("layers", layers).str("dim", dim.c_str());
-                if (depthAsFloat) o.boolean("dm", true);
+                char jb[288];
+                JLine j{jb};
+                j.raw("{\"g\":"); j.u64(lb.g);
+                j.raw(",\"b\":"); j.u64(lb.b);
+                j.raw(",\"id\":"); j.u64(id);
+                j.raw(",\"mip\":"); j.u64(mip);
+                j.raw(",\"mips\":"); j.u64(mips);
+                j.raw(",\"layer\":"); j.u64(layer);
+                j.raw(",\"layers\":"); j.u64(layers);
+                j.raw(",\"dim\":"); j.qstr(dim.c_str());
+                if (depthAsFloat) j.raw(",\"dm\":true");
+                j.raw("}");
+                if (!bindsJson.empty()) bindsJson += ',';
+                bindsJson.append(jb, static_cast<size_t>(j.p - jb));
             }
-            bindsJson += '}';
             if (tCache) {
                 TexBindCache& c = lb.txc;
                 c.valid = true; c.handle = thandle; c.tpool = tpoolPtr; c.tpUid = tpUid; c.tpVer = tpVer; c.texGen = curTexGen;
@@ -3829,7 +3938,7 @@ void replay_graphics_draw(GpuState& g, const DrawInput& di) {
             ++g.prof_vb_copy_n;
             size_t off = 0;
             uint8_t* dst = g.batch.add_uninit(n, &off);
-            nx_guest_read(r.addr + srcOff, dst, static_cast<size_t>(want));
+            guest_read_fast(r.addr + srcOff, dst, static_cast<size_t>(want));
             if (n > want) std::memset(dst + want, 0, n - want);
             g.batch.cat[4] += n;
             vbdata.push_back({static_cast<int>(i), off, n});
@@ -3863,7 +3972,7 @@ void replay_graphics_draw(GpuState& g, const DrawInput& di) {
             const size_t srcBytes = static_cast<size_t>(srcBytes64);
             if (!srcBytes) continue;
             std::vector<uint8_t> src(srcBytes, 0);
-            nx_guest_read(r.addr + srcSkip, src.data(), srcBytes);
+            guest_read_fast(r.addr + srcSkip, src.data(), srcBytes);
             for (uint64_t k = 0; k < elems; ++k) {
                 const uint64_t so = k * c.stride;
                 if (so >= srcBytes) break;
@@ -3881,76 +3990,69 @@ void replay_graphics_draw(GpuState& g, const DrawInput& di) {
 #if NX_WEB_PROF
     { const double t = prof_ms(); g.prof_d_emit += t - d_mark; d_mark = t; }
 #endif
-    // draw command
+    // draw command: build the fixed fields in stack buffers and append them in three chunks (the binding fragment sits in
+    // the middle), instead of 60-80 std::string appends/pushes per draw.
     Batch& db = g.batch;
     db.open("draw");
-    db.keyu("pipe", pid);
-    db.k("rt"); db.js += '[';
-    for (uint32_t i = 0; i < targetCount; ++i) {
-        if (i) db.js += ',';
-        if (i < rts.size() && rts[i].id) {
-            db.js += "{\"id\":"; append_u64(db.js, rts[i].id);
-            db.js += ",\"mip\":"; append_u64(db.js, rts[i].mip);
-            db.js += ",\"layer\":"; append_u64(db.js, rts[i].layer);
-            db.js += '}';
-        } else db.js += "null";
-    }
-    db.js += ']';
-    if (hasDepthTarget) {
-        db.k("dp"); db.js += "{\"id\":"; append_u64(db.js, drt.id);
-        db.js += ",\"mip\":"; append_u64(db.js, drt.mip);
-        db.js += ",\"layer\":"; append_u64(db.js, drt.layer);
-        db.js += '}';
-    }
-    char vp[192];
     {
-        char* p = vp;
-        *p++ = '[';
-        p = put_fixed(p, vx, 4); *p++ = ',';
-        p = put_fixed(p, vy, 4); *p++ = ',';
-        p = put_fixed(p, vw, 4); *p++ = ',';
-        p = put_fixed(p, vh, 4); *p++ = ',';
-        p = put_fixed(p, minD, 6); *p++ = ',';
-        p = put_fixed(p, maxD, 6); *p++ = ']';
-        db.keyRaw("vp", 2);
-        db.js.append(vp, static_cast<size_t>(p - vp));
+        char jb[1024];
+        JLine j{jb};
+        j.raw(",\"pipe\":"); j.u64(pid);
+        j.raw(",\"rt\":[");
+        for (uint32_t i = 0; i < targetCount; ++i) {
+            if (i) j.raw(",");
+            if (i < rts.size() && rts[i].id) {
+                j.raw("{\"id\":"); j.u64(rts[i].id);
+                j.raw(",\"mip\":"); j.u64(rts[i].mip);
+                j.raw(",\"layer\":"); j.u64(rts[i].layer);
+                j.raw("}");
+            } else j.raw("null");
+        }
+        j.raw("]");
+        if (hasDepthTarget) {
+            j.raw(",\"dp\":{\"id\":"); j.u64(drt.id);
+            j.raw(",\"mip\":"); j.u64(drt.mip);
+            j.raw(",\"layer\":"); j.u64(drt.layer);
+            j.raw("}");
+        }
+        j.raw(",\"vp\":[");
+        j.p = put_fixed(j.p, vx, 4); *j.p++ = ',';
+        j.p = put_fixed(j.p, vy, 4); *j.p++ = ',';
+        j.p = put_fixed(j.p, vw, 4); *j.p++ = ',';
+        j.p = put_fixed(j.p, vh, 4); *j.p++ = ',';
+        j.p = put_fixed(j.p, minD, 6); *j.p++ = ',';
+        j.p = put_fixed(j.p, maxD, 6); *j.p++ = ']';
+        j.raw(",\"sc\":[");
+        j.i64(sx); j.raw(","); j.i64(sy); j.raw(","); j.i64(sw); j.raw(","); j.i64(sh);
+        j.raw("],\"binds\":[");
+        db.js.append(jb, static_cast<size_t>(j.p - jb));
     }
-    {
-        db.keyRaw("sc", 2);
-        db.js += '[';
-        append_i64(db.js, sx); db.js += ',';
-        append_i64(db.js, sy); db.js += ',';
-        append_i64(db.js, sw); db.js += ',';
-        append_i64(db.js, sh); db.js += ']';
-    }
-    db.k("binds");
-    db.js += '[';
     db.js += bindsJson;
-    db.js += ']';
-    db.k("vb");
-    db.js += '[';
-    for (size_t i = 0; i < vbdata.size(); ++i) {
-        if (i) db.js += ',';
-        db.js += "{\"slot\":"; append_i64(db.js, vbdata[i].slot);
-        db.js += ",\"off\":"; append_u64(db.js, vbdata[i].off);
-        db.js += ",\"len\":"; append_u64(db.js, vbdata[i].len);
-        db.js += '}';
+    {
+        char jb[1536];
+        JLine j{jb};
+        j.raw("],\"vb\":[");
+        for (size_t i = 0; i < vbdata.size(); ++i) {
+            if (i) j.raw(",");
+            j.raw("{\"slot\":"); j.i64(vbdata[i].slot);
+            j.raw(",\"off\":"); j.u64(vbdata[i].off);
+            j.raw(",\"len\":"); j.u64(vbdata[i].len);
+            j.raw("}");
+        }
+        j.raw("]");
+        if (indexed) {
+            j.raw(",\"ib\":{\"off\":"); j.u64(static_cast<uint64_t>(indexOff));
+            j.raw(",\"len\":"); j.u64(indexLen);
+            j.raw(",\"fmt\":\""); j.mem(indexFmt.data(), indexFmt.size()); j.raw("\"}");
+        }
+        j.raw(",\"dr\":{\"count\":"); j.i64(drawCount);
+        j.raw(",\"inst\":"); j.i64(instances);
+        j.raw(",\"first\":"); j.i64(firstVertex);
+        j.raw(",\"baseV\":"); j.i64(baseVertex);
+        j.raw(",\"firstInst\":"); j.i64(firstInstance);
+        j.raw("}}");
+        db.js.append(jb, static_cast<size_t>(j.p - jb));
     }
-    db.js += ']';
-    if (indexed) {
-        db.keyRaw("ib", 2);
-        db.js += "{\"off\":"; append_u64(db.js, static_cast<uint64_t>(indexOff));
-        db.js += ",\"len\":"; append_u64(db.js, indexLen);
-        db.js += ",\"fmt\":\""; db.js += indexFmt; db.js += "\"}";
-    }
-    db.keyRaw("dr", 2);
-    db.js += "{\"count\":"; append_i64(db.js, drawCount);
-    db.js += ",\"inst\":"; append_i64(db.js, instances);
-    db.js += ",\"first\":"; append_i64(db.js, firstVertex);
-    db.js += ",\"baseV\":"; append_i64(db.js, baseVertex);
-    db.js += ",\"firstInst\":"; append_i64(db.js, firstInstance);
-    db.js += '}';
-    db.close();
     ++st.draws_sent;
 #if NX_WEB_PROF
     { const double t = prof_ms(); g.prof_d_json += t - d_mark; g.prof_t_json += t - d_mark; }

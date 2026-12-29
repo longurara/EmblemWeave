@@ -1220,6 +1220,9 @@ struct VsOut { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
         a.idx.push(k);
       });
       groupPlan.sort((a, b) => a.g - b.g);
+      // Layout identity prefix is constant for the lifetime of the pipeline: precompute it once instead of building
+      // objId(layout) + '|' per group per draw while assembling bind-group cache keys.
+      for (const grp of groupPlan) grp.prefix = objId(layouts[grp.g]) + '|';
     }
     pipelines.set(c.id, {
       id: c.id, pipe, layouts, layout: c.layout, layoutDyn, dummy: c.dummy, vbs, targets, dynSet, groupPlan,
@@ -1288,7 +1291,13 @@ struct VsOut { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
       reportError('createTexture ' + c.id + ' ' + c.w + 'x' + c.h + 'x' + depthOrLayers + ' ' + c.fmt + ' mips=' + c.mips + ' dim=' + c.dim + ' full=' + !!c.full + ': ' + e);
       return;
     }
-    textures.set(c.id, { tex, w: c.w, h: c.h, d: c.d || 1, layers: c.layers, mips: c.mips, fmt: c.fmt, dim: c.dim, full: !!c.full && !BLOCK_COMPRESSED.test(c.fmt), gen: ++texGen, vc: new Map() });
+    const rec = { tex, w: c.w, h: c.h, d: c.d || 1, layers: c.layers, mips: c.mips, fmt: c.fmt, dim: c.dim, full: !!c.full && !BLOCK_COMPRESSED.test(c.fmt), gen: ++texGen, vc: new Map() };
+    // Resource-table keys only depend on this record's immutable shape/generation: build them once here instead of
+    // concatenating strings for every tableTex command (hundreds per frame in heavy scenes, almost all quick hits).
+    rec.tkey = 't:' + c.id + ':' + rec.gen;
+    rec.mkey = c.id + '|' + rec.w + '|' + rec.h + '|' + rec.d + '|' + rec.layers + '|' + rec.mips + '|' + rec.fmt;
+    rec.mslot = 'm:' + c.id + ':' + rec.mkey;
+    textures.set(c.id, rec);
   }
 
   // A GPUResourceTable slot becomes reusable only after the commands that referenced its previous content have
@@ -1337,11 +1346,10 @@ struct VsOut { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
     const dim = c.dim || '2d';
     if (!rec.full) {
       if (dim === 'cube' && rec.layers < 6) return true;
-      return tableSlotKeys.get(c.id) === ('t:' + c.id + ':' + rec.gen);
+      return tableSlotKeys.get(c.id) === rec.tkey;
     }
-    const mkey = c.id + '|' + rec.w + '|' + rec.h + '|' + rec.d + '|' + rec.layers + '|' + rec.mips + '|' + rec.fmt;
     const m = mirrors.get(c.id);
-    return !!(m && m.key === mkey && tableSlotKeys.get(c.id) === ('m:' + c.id + ':' + mkey) && !c.cp);
+    return !!(m && m.key === rec.mkey && tableSlotKeys.get(c.id) === rec.mslot && !c.cp);
   }
   async function handleTableTex(c) {
     if (!resourceTable) return;
@@ -1355,11 +1363,11 @@ struct VsOut { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
       if (dim === 'cube') { if (rec.layers < 6) return; layers = 6; }
       const view = getView(c.id, 0, rec.mips, 0, layers, dim);
       if (!view) return;
-      await tableSet(c.id, view, 't:' + c.id + ':' + rec.gen, 't');
+      await tableSet(c.id, view, rec.tkey, 't');
       return;
     }
     // full-usage texture (render target): mirror it into a sample-only texture for the resource table
-    const mkey = c.id + '|' + rec.w + '|' + rec.h + '|' + rec.d + '|' + rec.layers + '|' + rec.mips + '|' + rec.fmt;
+    const mkey = rec.mkey;
     let m = mirrors.get(c.id);
     let created = false;
     if (!m || m.key !== mkey) {
@@ -1383,10 +1391,10 @@ struct VsOut { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
       mirrors.set(c.id, m);
       stats.mirrors++;
       created = true;
-      const ok = await tableSet(c.id, m.view, 'm:' + c.id + ':' + mkey, 't');
+      const ok = await tableSet(c.id, m.view, rec.mslot, 't');
       if (!ok) return;
     } else {
-      const ok = await tableSet(c.id, m.view, 'm:' + c.id + ':' + mkey, 't');
+      const ok = await tableSet(c.id, m.view, rec.mslot, 't');
       if (!ok) return;
     }
     // A freshly created mirror is copied once; afterwards only render-target updates (`cp`) refresh it.  A plain pool
@@ -2304,7 +2312,7 @@ struct VsOut { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
     for (const grp of prec.groupPlan) {
       const g = grp.g;
       const idxs = grp.idx, nb = idxs.length;
-      let key = objId(prec.layouts[g]) + '|';
+      let key = grp.prefix;
       let cacheable = bgCacheEnabled;
       let dyns = null;
       for (let q = 0; q < nb; q++) {

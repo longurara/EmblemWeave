@@ -67,7 +67,7 @@ def main():
             return (f.name, 0.0, True, o.stat().st_size, "")
         cmd = [
             emxx, "-std=c++20", "-O3", "-msimd128", "-fno-exceptions", "-fno-rtti", "-fno-strict-aliasing", "-ffp-contract=off",
-            "-sMEMORY64=1", "-pthread", "-DNX_GUEST_PAGED", *extra_flags,
+            "-sMEMORY64=1", "-pthread", "-DNX_GUEST_PAGED", "-DNX_INLINE_INDIRECT", *extra_flags,
             f"-I{inc}", "-c", str(f), "-o", str(o),
         ]
         t0 = time.time()

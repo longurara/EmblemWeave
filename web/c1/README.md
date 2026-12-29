@@ -332,9 +332,11 @@ Requires the Emscripten SDK (default `C:\Users\Hikari\emsdk`) and Chrome (defaul
 
 Current web build/run pipeline (desktop Chrome, wasm64 + pthreads + WebGPU, user's local dump):
 
-- **Lifted modules** compile with `-O3 -msimd128 -DNX_GUEST_PAGED` (`compile_lifted.py`; if an LLVM wasm backend bug
-  hits a shard it retries with `-fno-vectorize -fno-slp-vectorize` so the explicit SIMD intrinsics stay enabled, and
-  falls back to a scalar shard only as a last resort). **NVN web objects** compile with `-O3` (`compile_nvn_web.py`);
+- **Lifted modules** compile with `-O3 -msimd128 -DNX_GUEST_PAGED -DNX_INLINE_INDIRECT` (`compile_lifted.py`; if an
+  LLVM wasm backend bug hits a shard it retries with `-fno-vectorize -fno-slp-vectorize` so the explicit SIMD
+  intrinsics stay enabled, and falls back to a scalar shard only as a last resort). `NX_INLINE_INDIRECT` lets every
+  lifted `call_indirect` site read the runtime flat function table directly instead of calling through
+  `dispatch_call` for main-module targets. **NVN web objects** compile with `-O3 -msimd128` (`compile_nvn_web.py`);
   the link flags in `run_nxrt_lifted_boot.ps1` include `-msimd128`.
 - **NEON helpers** (`recomp/include/nxrecomp/neon.h`): WebAssembly SIMD128 packed fast paths for the single-precision
   `v_f3v`/`v_f3e`/`v_f1v` forms (ADD/SUB/MUL/DIV/ABD/CMxx/MAX/MIN/ADDP and ABS/NEG/SQRT/SCVTF/CMxx0), with the exact
@@ -346,17 +348,28 @@ Current web build/run pipeline (desktop Chrome, wasm64 + pthreads + WebGPU, user
   batch JSON text is staged in shared ring memory and decoded on the page (no worker TextDecoder, no megabyte string
   clones over BroadcastChannel); the presenter acks a batch once its GPU commands are submitted (queue writes and
   texture uploads consume the ring bytes synchronously), with 4 arena slots so encoding can run ahead of GPU completion; 1 ms atomic wait
-  slices on the ack word; fast integer/key/float JSON writers, bulk JSON escaping, reusable per-draw scratch vectors,
-  and `NX_WEB_PROF=0` release builds strip compute-dispatch clock probes.
+  slices on the ack word; SIMD128 min/max scan of uint16/uint32 index buffers; inline single-chunk guest read/write
+  fast paths around the bulk chunk loop; 128-bit structural pipeline-key hashing directly from compact binding
+  records (layout/pkey JSON rebuilt only on a pipeline-cache miss), cached shader-hash digests, stack `JLine`
+  writers for binding fragments and the fixed draw-command fields (draw JSON is appended in three chunks instead of
+  60-80 string appends), bulk JSON escaping, reusable per-draw scratch vectors, and `NX_WEB_PROF=0` release builds
+  strip compute-dispatch clock probes.
 - **Presenter** (`web/c2/presenter.js`): shader modules are registered and every new render/compute pipeline in a
   batch is created concurrently with `createRenderPipelineAsync`/`createComputePipelineAsync` before the ordered
-  command stream replays (scene-load pipeline bursts no longer compile one by one).
+  command stream replays (scene-load pipeline bursts no longer compile one by one); resource-table slot keys and
+  bind-group layout prefixes are computed once per texture/pipeline instead of per draw.
 - **Kernel/platform**: web `yield_cpu()` is a tiny wasm backoff instead of Emscripten's `sched_yield()` JS round trip;
   kernel spin loops check the clock every 64/128 iterations and short guest sleeps every 256 yields.
 
 Measured in headless Chrome 159 with an RTX 4070 (`--force_high_performance_gpu`), release build (`NX_WEB_PROF=0`):
-light scenes stay locked at 30 fps; the heavy dialogue 3D scene at 440-840 draws/frame runs at ~18-24 fps (submit/walk
-11-23 ms/frame, `errors=0`, `pipeErr=0`, `skipped=0`), up from ~10-18 fps before this pass. The DLSS/resolution-switch
-scene transition stall dropped from ~6 s (2.5 s + 3.8 s batch tasks) to ~3.7 s (2.2 s + 1.5 s, new pipelines compile
-concurrently). Wasm heap sbrk is ~3.2 GB at the 3D scene (2.1 GB game guest heap, the rest runtime/ring/stacks/page
-table); page JS heap is ~400 MB.
+light scenes stay locked at 30 fps; the heavy dialogue 3D scene runs at ~19-23 fps with 440-770 draws/frame and
+~14-16 fps in the densest ~820-draw frames (blob over 16 MiB splits into two batches per frame, page/CPU bound;
+`errors=0`, `pipeErr=0`, `skipped=0`), up from ~10-18 fps before this pass. Worker profiling (10 s window, 70 wasm workers) shows the main
+game worker active ~86% of wall time after `NX_INLINE_INDIRECT` (dispatch overhead self time ~615 -> ~410 ms, worker
+work ~8.0 -> ~7.4 s) with `_do_futex_wait` ~14-15% (mostly waiting on job workers, `wait_for_address`) and NVN replay
+~23%; page JS in the heaviest frames is ~40 ms/frame (draw binds ~9 ms, vertex-buffer staging ~10 ms) while the
+worker ring waits on the page. The DLSS/resolution-switch scene transition stall dropped from ~6 s (2.5 s + 3.8 s
+batch tasks) to ~3.7 s (2.2 s + 1.5 s, new pipelines compile concurrently in `createRenderPipelineAsync`).
+Wasm heap sbrk is ~3.2 GB at the 3D scene (2.1 GB game guest heap, the rest runtime/ring/stacks/page table); page JS
+heap is ~400 MB. `[kernel] wait_stats` and `spin_us` overrides are diagnostic only and removed from the release
+`web.ini` (500 us spin hurt load time and did not improve heavy-scene fps).
