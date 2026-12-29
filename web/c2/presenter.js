@@ -53,6 +53,7 @@
   let depthRectBuf = null;
   const mirrorBlitPipes = new Map();
   let taauPipe = null, taauBgl = null, taauLayout = null, taauUniform = null, taauSampler = null, taauZeroView = null;
+  let bc1Pipe = null, bc1BglLayout = null;
   const taauHist = new Map();        // dlss network id -> { w,h,texs,views,cur,valid,prevJ }
   let texGen = 0;
   let presentFrame = 0;
@@ -94,7 +95,6 @@
   const arenaDedupe = new Map();    // per-batch blob slice -> arena allocation (avoids uploading repeated VB/IB data)
   const uniformDedupe = new Map();  // per-batch blob slice -> uniform arena allocation (C++ dedupes identical payload offsets)
   const blobRing = [null, null, null, null]; // per-batch arena slot -> { buf, cap }: whole batch blob uploaded once; aligned VB/IB slices bind into it directly
-  const blobTail4 = new Uint8Array(4);
   let curBlobRec = null;
   let curArenaSlot = 0;
   // Four arena slots let the presenter encode several batches ahead while earlier submissions finish on the GPU (with two
@@ -1593,6 +1593,15 @@ struct VsOut { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
       if (dm) { depthMirrors.delete(id); destroyTexLater(dm.tex); }
       const sm = storageMirrors.get(id);
       if (sm) { storageMirrors.delete(id); destroyTexLater(sm.tex); }
+      // The resource-table mirror duplicates this idle render target; retire it too (slot swapped to the dummy view in
+      // the next batched slot-kill flush) so old scene targets do not keep their sample-only copies alive forever.
+      const mm = mirrors.get(id);
+      if (mm) {
+        mirrors.delete(id);
+        dirtyMirrors.delete(id);
+        if (tableSlotKeys.get(id) === rec.mslot) retireSlotTexture(id, rec.mslot, mm.tex, rec, true);
+        else destroyTexLater(mm.tex);
+      }
       destroyTexLater(oldTex);
       evicted++;
     }
@@ -1694,6 +1703,9 @@ struct VsOut { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
   // remove the old binding, wait for completion, then update.
   async function tableSet(slot, resource, key, kind) {
     if (!resourceTable) return false;
+    // A slot whose old mirror is in the batched slot-kill queue will become the dummy view soon; a new binding for the
+    // same key must replace it now, not short-circuit as "already set".
+    if (tableSlotKeys.get(slot) === key && pendingSlotKills.has(slot)) tableSlotKeys.delete(slot);
     if (tableSlotKeys.get(slot) === key) return true;
     // Replacing a slot that was already populated in an earlier batch: Dawn keeps a resource-table slot busy until the
     // recorded work that referenced it completes, so flush, remove and wait before updating (avoids failed updates and
@@ -1873,6 +1885,170 @@ struct VsOut { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
     await tableSet(c.slot | 0, smp, 's:' + (c.smp || []).join('|'), 'sm');
   }
 
+  // RGBA8 -> BC1 encoder for opaque ASTC textures decoded on the C++ side. One invocation per 4x4 block; port of the
+  // runtime's bc1_encode.comp (principal-axis endpoints + two least-squares refinement passes, edge texels clamped).
+  const BC1_ENCODE_WGSL = `
+struct Params { width: u32, height: u32, stride: u32, _pad: u32 };
+@group(0) @binding(0) var<uniform> P: Params;
+@group(0) @binding(1) var<storage, read> px: array<u32>;
+@group(0) @binding(2) var<storage, read_write> outb: array<u32>;
+
+struct AssignOut { err: f32, st: array<u32, 16> };
+
+fn texel(x: u32, y: u32) -> vec3<f32> {
+  let cx = min(x, P.width - 1u);
+  let cy = min(y, P.height - 1u);
+  let c = unpack4x8unorm(px[cy * P.width + cx]);
+  return c.rgb * 255.0;
+}
+fn to565(c: vec3<f32>) -> u32 {
+  let q = vec3<u32>(round(clamp(c, vec3<f32>(0.0), vec3<f32>(255.0)) * vec3<f32>(31.0, 63.0, 31.0) / 255.0));
+  return (q.x << 11u) | (q.y << 5u) | q.z;
+}
+fn from565(v: u32) -> vec3<f32> {
+  let q = vec3<u32>((v >> 11u) & 31u, (v >> 5u) & 63u, v & 31u);
+  return vec3<f32>(f32((q.x << 3u) | (q.x >> 2u)), f32((q.y << 2u) | (q.y >> 4u)), f32((q.z << 3u) | (q.z >> 2u)));
+}
+fn assign(e0: vec3<f32>, e1: vec3<f32>, T: array<vec3<f32>, 16>) -> AssignOut {
+  var o: AssignOut;
+  let d = e1 - e0;
+  let l2 = dot(d, d);
+  let sc = select(0.0, 3.0 / l2, l2 > 0.0);
+  var err = 0.0;
+  for (var i = 0; i < 16; i++) {
+    let s = clamp(round(dot(T[i] - e0, d) * sc), 0.0, 3.0);
+    o.st[i] = u32(s);
+    let e = T[i] - (e0 + d * (s / 3.0));
+    err += dot(e, e);
+  }
+  o.err = err;
+  return o;
+}
+@compute @workgroup_size(8, 8, 1)
+fn main(@builtin(global_invocation_id) id: vec3<u32>) {
+  let bx = (P.width + 3u) / 4u;
+  let by = (P.height + 3u) / 4u;
+  if (id.x >= bx || id.y >= by) { return; }
+  var T: array<vec3<f32>, 16>;
+  var mean = vec3<f32>(0.0);
+  for (var i = 0u; i < 16u; i++) {
+    T[i] = texel(id.x * 4u + (i & 3u), id.y * 4u + (i >> 2u));
+    mean += T[i];
+  }
+  mean /= 16.0;
+  var c0v = vec3<f32>(0.0); var c1v = vec3<f32>(0.0); var c2v = vec3<f32>(0.0);
+  for (var i = 0; i < 16; i++) {
+    let d = T[i] - mean;
+    c0v += d * d.x; c1v += d * d.y; c2v += d * d.z;
+  }
+  let dg = vec3<f32>(c0v.x, c1v.y, c2v.z);
+  let m = max(dg.x, max(dg.y, dg.z));
+  var ax = vec3<f32>(0.0);
+  if (m >= 1e-3) {
+    ax = select(select(c2v, c1v, dg.y == m), c0v, dg.x == m);
+    for (var k = 0; k < 4; k++) {
+      let nx = c0v * ax.x + c1v * ax.y + c2v * ax.z;
+      ax = nx * inverseSqrt(max(dot(nx, nx), 1e-30));
+    }
+  }
+  var lo = 0.0; var hi = 0.0;
+  for (var i = 0; i < 16; i++) {
+    let p = dot(T[i] - mean, ax);
+    lo = min(lo, p); hi = max(hi, p);
+  }
+  var c0 = to565(mean + ax * hi);
+  var c1 = to565(mean + ax * lo);
+  var ao = assign(from565(c0), from565(c1), T);
+  var err = ao.err;
+  var st = ao.st;
+  for (var it = 0; it < 2 && err > 0.0; it++) {
+    var aa = 0.0; var ab = 0.0; var bb = 0.0;
+    var pa = vec3<f32>(0.0); var pb = vec3<f32>(0.0);
+    for (var i = 0; i < 16; i++) {
+      let w = f32(st[i]) / 3.0; let u = 1.0 - w;
+      aa += u * u; ab += u * w; bb += w * w;
+      pa += u * T[i]; pb += w * T[i];
+    }
+    let det = aa * bb - ab * ab;
+    if (abs(det) < 1e-4) { break; }
+    let n0 = to565((pa * bb - pb * ab) / det);
+    let n1 = to565((pb * aa - pa * ab) / det);
+    let nao = assign(from565(n0), from565(n1), T);
+    if (nao.err >= err) { break; }
+    err = nao.err; c0 = n0; c1 = n1; st = nao.st;
+  }
+  var idx = 0u;
+  if (c0 != c1) {
+    let swapped = c0 < c1;
+    if (swapped) { let s = c0; c0 = c1; c1 = s; }
+    for (var i = 0u; i < 16u; i++) {
+      let s = select(st[i], 3u - st[i], swapped);
+      let code = select(select(s + 1u, 1u, s == 3u), 0u, s == 0u);
+      idx |= code << (2u * i);
+    }
+  }
+  let base = id.y * P.stride + id.x * 2u;
+  outb[base] = (c0 & 0xFFFFu) | ((c1 & 0xFFFFu) << 16u);
+  outb[base + 1u] = idx;
+}`;
+  function getBc1Pipeline() {
+    if (bc1Pipe) return bc1Pipe;
+    try {
+      const mod = device.createShaderModule({ label: 'nvn bc1 encode', code: BC1_ENCODE_WGSL });
+      bc1BglLayout = device.createBindGroupLayout({ label: 'nvn bc1 encode bgl', entries: [
+        { binding: 0, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'uniform' } },
+        { binding: 1, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'read-only-storage' } },
+        { binding: 2, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'storage' } },
+      ] });
+      const layout = device.createPipelineLayout({ label: 'nvn bc1 encode layout', bindGroupLayouts: [bc1BglLayout] });
+      bc1Pipe = device.createComputePipeline({ label: 'nvn bc1 encode pipe', layout, compute: { module: mod, entryPoint: 'main' } });
+    } catch (e) { reportError('bc1 pipeline: ' + e); bc1Pipe = null; }
+    return bc1Pipe;
+  }
+  function encodeBc1Upload(rec, c, data) {
+    const pipe = getBc1Pipeline();
+    if (!pipe) return false;
+    const w = c.w | 0, h = c.h | 0;
+    if (!(w > 0 && h > 0) || c.len !== w * h * 4) {
+      reportError('bc1 upload bad size ' + c.id + ' mip ' + c.mip + ' ' + w + 'x' + h + ' len=' + c.len);
+      return false;
+    }
+    const bx = (w + 3) >> 2, by = (h + 3) >> 2;
+    const strideBytes = Math.ceil((bx * 8) / 256) * 256;
+    submitEnc();   // flush already-recorded commands so the upload keeps its place in the queue
+    let inBuf = null, outBuf = null, pBuf = null;
+    try {
+      inBuf = device.createBuffer({ size: Math.max(16, c.len), usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
+      outBuf = device.createBuffer({ size: Math.max(16, strideBytes * by), usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC });
+      pBuf = device.createBuffer({ size: 16, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+      device.queue.writeBuffer(inBuf, 0, data);
+      device.queue.writeBuffer(pBuf, 0, new Uint32Array([w, h, strideBytes >> 2, 0]));
+      const bg = device.createBindGroup({ layout: bc1BglLayout, entries: [
+        { binding: 0, resource: { buffer: pBuf } },
+        { binding: 1, resource: { buffer: inBuf } },
+        { binding: 2, resource: { buffer: outBuf } },
+      ] });
+      const e = device.createCommandEncoder({ label: 'nvn bc1 encode' });
+      const cp = e.beginComputePass();
+      cp.setPipeline(pipe); cp.setBindGroup(0, bg);
+      cp.dispatchWorkgroups((bx + 7) >> 3, (by + 7) >> 3, 1);
+      cp.end();
+      e.copyBufferToTexture({ buffer: outBuf, offset: 0, bytesPerRow: strideBytes, rowsPerImage: by },
+        { texture: rec.tex, mipLevel: c.mip | 0, origin: { x: 0, y: 0, z: 0 } },
+        { width: bx * 4, height: by * 4, depthOrArrayLayers: 1 });
+      device.queue.submit([e.finish()]);
+      stats.bc1Encodes = (stats.bc1Encodes || 0) + 1;
+      stats.bc1Bytes = (stats.bc1Bytes || 0) + bx * by * 8;
+      const bufs = [inBuf, outBuf, pBuf];
+      device.queue.onSubmittedWorkDone().then(() => { for (const b of bufs) { try { b.destroy(); } catch (_) {} } }, () => {});
+      return true;
+    } catch (e) {
+      for (const b of [inBuf, outBuf, pBuf]) { try { b && b.destroy(); } catch (_) {} }
+      reportError('bc1 encode ' + c.id + ' mip ' + c.mip + ': ' + e);
+      return false;
+    }
+  }
+
   function handleUpload(c, bin) {
     const rec = textures.get(c.id);
     if (!rec) { reportError('upload to missing texture ' + c.id); return; }
@@ -1881,6 +2057,15 @@ struct VsOut { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
     flushPendingClears(c.id);
     if (c.off + c.len > bin.byteLength) { reportError('upload out of bounds for texture ' + c.id); return; }
     const data = binU8(bin, c.off, c.len).slice();
+    if (c.bc1 && /^bc1-/.test(rec.fmt)) {
+      if (encodeBc1Upload(rec, c, data)) {
+        rec.uniform = null;
+        stats.uploads++;
+        stats.uploadBytes += c.len;
+        if ((stats.bc1Encodes || 0) <= 4) log('C2 PRESENTER: bc1 encode tex ' + c.id + ' mip ' + c.mip + ' ' + c.w + 'x' + c.h + ' bytes=' + c.len);
+      }
+      return;
+    }
     const depthOrArrayLayers = Math.max(1, c.d * c.layers);
     const layout = { offset: 0, bytesPerRow: c.bpr, rowsPerImage: c.rpi };
     let cw = c.w, ch = c.h;
@@ -2268,16 +2453,36 @@ struct VsOut { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
   }
 
   function arenaRound(n, a) { return Math.ceil(n / a) * a; }
-  function prepareBlobBuffer(bin) {
+  // Pack only the unique vertex/index byte ranges actually referenced by this batch into the blob ring. The rest of
+  // the batch binary (uniform/storage slices and texture uploads) is never copied into GPU vertex/index buffers.
+  let pendingBlobRecs = null;
+  function prepareBlobBuffer(cmds, bin) {
     curBlobRec = null;
+    pendingBlobRecs = null;
     if (!bin || !bin.byteLength) return;
-    const len = bin.byteLength;
-    const need = len + 4;
+    const list = [];
+    const seen = new Set();
+    let total = 0;
+    const addSlice = (off, len, isIb) => {
+      if (!(len > 0) || off < 0 || off + len > bin.byteLength) return;
+      const ck = (off * 67108864 + len) * 2 + (isIb ? 1 : 0);
+      if (seen.has(ck)) return;
+      seen.add(ck);
+      const padLen = arenaRound(len, 4);
+      list.push({ ck, off, len, dst: total });
+      total += padLen;
+    };
+    for (const c of cmds) {
+      if (c.op !== 'draw') continue;
+      for (const vb of (c.vb || [])) addSlice(vb.off, vb.len, false);
+      if (c.ib) addSlice(c.ib.off, c.ib.len, true);
+    }
+    if (!list.length || total <= 0) return;
     const slot = curArenaSlot;
     let rec = blobRing[slot];
-    const shrink = rec && rec.cap > need * 1.6 + (4 << 20);
-    if (!rec || rec.cap < need || shrink) {
-      const cap = Math.max(4 << 20, arenaRound(need + (2 << 20), 1 << 20));
+    const shrink = rec && rec.cap > total * 1.6 + (4 << 20);
+    if (!rec || rec.cap < total || shrink) {
+      const cap = Math.max(4 << 20, arenaRound(total + (2 << 20), 1 << 20));
       try {
         const buf = device.createBuffer({ label: 'nvn batch blob ' + cap, size: cap, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.VERTEX | GPUBufferUsage.INDEX });
         if (rec) { try { rec.buf.destroy(); } catch (_) {} }
@@ -2286,18 +2491,20 @@ struct VsOut { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
       } catch (e) { reportError('blob buffer ' + cap + ': ' + e); blobRing[slot] = null; return; }
     }
     try {
-      const view = binU8(bin, 0, len);
-      const main = len & ~3;
-      if (main > 0) device.queue.writeBuffer(rec.buf, 0, view, 0, main);
-      if (len > main) {
-        blobTail4.fill(0);
-        for (let i = main; i < len; i++) blobTail4[i - main] = view[i];
-        device.queue.writeBuffer(rec.buf, main, blobTail4, 0, 4);
+      // total is a multiple of 4; zero padding between/after slices stands in for alignment (vertex buffers are read at
+      // their attribute stride, so the tail padding is never sampled).
+      const cpu = new Uint8Array(total);
+      for (const it of list) cpu.set(binU8(bin, it.off, it.len), it.dst);
+      device.queue.writeBuffer(rec.buf, 0, cpu);
+      const recs = new Array(list.length);
+      for (let i = 0; i < list.length; i++) {
+        const it = list[i];
+        recs[i] = [it.ck, { buf: rec.buf, off: it.dst, size: it.len, fromBlob: true }];
       }
+      pendingBlobRecs = recs;
       curBlobRec = rec;
-      stats.blobUpBytes = (stats.blobUpBytes || 0) + len;
-      stats.arenaUpBytes = (stats.arenaUpBytes || 0) + len;
-    } catch (e) { reportError('blob write: ' + e); curBlobRec = null; }
+      stats.blobUpBytes = (stats.blobUpBytes || 0) + total;
+    } catch (e) { reportError('blob write: ' + e); curBlobRec = null; pendingBlobRecs = null; }
   }
 
   function arenaEstimate(cmds) {
@@ -2315,9 +2522,6 @@ struct VsOut { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
         if (!curBlobRec) {
           for (const vb of (c.vb || [])) needVb += pad(vb.len + 256);
           if (c.ib) needVb += pad(c.ib.len + 256);
-        } else {
-          for (const vb of (c.vb || [])) if ((vb.off & 3) !== 0) needVb += pad(vb.len + 256);
-          if (c.ib && (c.ib.off % (c.ib.fmt === 'uint32' ? 4 : 2)) !== 0) needVb += pad(c.ib.len + 256);
         }
       }
     }
@@ -3245,14 +3449,8 @@ struct VsOut { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
     for (const vb of (d.vb || [])) {
       if (vb.off + vb.len > bin.byteLength) { stats.drawsSkipped++; stats.lastDrawError = 'vb oob'; return; }
       const ck = (vb.off * 67108864 + vb.len) * 2;
-      if (curBlobRec && (vb.off & 3) === 0) {
-        let rec = arenaDedupe.get(ck);
-        if (!rec) { rec = { buf: curBlobRec.buf, off: vb.off, size: vb.len }; arenaDedupe.set(ck, rec); stats.vbDirect = (stats.vbDirect || 0) + 1; }
-        vbBufs[vb.slot] = rec;
-        continue;
-      }
       const hit = arenaDedupe.get(ck);
-      if (hit) { vbBufs[vb.slot] = hit; stats.vbHits = (stats.vbHits || 0) + 1; continue; }
+      if (hit) { vbBufs[vb.slot] = hit; if (hit.fromBlob) stats.vbDirect = (stats.vbDirect || 0) + 1; else stats.vbHits = (stats.vbHits || 0) + 1; continue; }
       const data = binU8(bin, vb.off, vb.len);
       let rec = null;
       if (arenaEnabled) {
@@ -3268,11 +3466,7 @@ struct VsOut { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
       if (d.ib.off + d.ib.len > bin.byteLength) { stats.drawsSkipped++; stats.lastDrawError = 'ib oob'; return; }
       const ck = (d.ib.off * 67108864 + d.ib.len) * 2 + 1;
       ibuf = arenaDedupe.get(ck) || null;
-      if (!ibuf && curBlobRec && (d.ib.off % (d.ib.fmt === 'uint32' ? 4 : 2)) === 0) {
-        ibuf = { buf: curBlobRec.buf, off: d.ib.off, size: d.ib.len };
-        arenaDedupe.set(ck, ibuf);
-        stats.ibDirect = (stats.ibDirect || 0) + 1;
-      }
+      if (ibuf && ibuf.fromBlob) stats.ibDirect = (stats.ibDirect || 0) + 1;
       if (ibuf) stats.vbHits = (stats.vbHits || 0) + 1;
       if (!ibuf) {
         const data = binU8(bin, d.ib.off, d.ib.len);
@@ -3484,15 +3678,19 @@ struct VsOut { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
       bin = new Uint8Array(wm.buffer, msg.binOff, msg.binLen);
     } else bin = new Uint8Array(0);
     let hasDrawVb = false, hasUpload = false;
-    for (const cc of cmds) { if (cc.op === 'draw') hasDrawVb = true; else if (cc.op === 'upload' || cc.op === 'writetex') { hasUpload = true; break; } }
-    if (hasDrawVb && !hasUpload) prepareBlobBuffer(bin);
-    else {
-      // A batch carrying texture uploads has a binary payload dominated by texels: copying all of it into a GPU blob
-      // buffer for vertex/index data wastes VRAM and upload bandwidth (the uploads are written separately anyway).
-      curBlobRec = null;
-      if (hasUpload) { const old = blobRing[curArenaSlot]; if (old) { try { old.buf.destroy(); } catch (_) {} blobRing[curArenaSlot] = null; } }
+    for (const cc of cmds) { if (cc.op === 'draw') { hasDrawVb = true; if (hasUpload) break; } else if (cc.op === 'upload' || cc.op === 'writetex') { hasUpload = true; if (hasDrawVb) break; } }
+    curBlobRec = null;
+    pendingBlobRecs = null;
+    if (hasDrawVb) prepareBlobBuffer(cmds, bin);
+    else if (hasUpload) {
+      // No draws in this upload-only batch: release the slot's old blob buffer so it does not sit in VRAM unused.
+      const old = blobRing[curArenaSlot]; if (old) { try { old.buf.destroy(); } catch (_) {} blobRing[curArenaSlot] = null; }
     }
     arenaReset(cmds, bin);
+    if (pendingBlobRecs) {
+      for (const [ck, rec] of pendingBlobRecs) arenaDedupe.set(ck, rec);
+      pendingBlobRecs = null;
+    }
     const tbArena = performance.now();
     // Register shader modules and kick off all new pipelines of this batch concurrently before running the ordered
     // command stream: scene loads create dozens of pipelines in one batch, which used to compile them strictly serially.

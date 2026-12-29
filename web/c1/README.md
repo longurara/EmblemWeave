@@ -591,3 +591,46 @@ uncompressed ASTC as configured in web.ini), the battle-map peak went from ~6.3-
 - Known pre-existing flake: some page reloads crash the game worker during early boot (nxrt guest memory:
   unmapped guest address 0x14/0x28, before frame 120 / before any eviction); a fresh Chrome launch booted
   cleanly for the final smoke check.
+
+
+## VRAM pass 3: packed VB/IB blob, idle mirror eviction, GPU BC1 for opaque ASTC textures (2026-12-30)
+
+- **Packed blob**: prepareBlobBuffer now scans the batch draw commands and packs only the unique vertex/index byte
+  slices into the blob ring (4-byte aligned, padded to a multiple of 4); the uniform/storage slices and texture uploads
+  that dominate the binary batch payload are no longer copied into a GPU vertex buffer. Records are injected into
+  arenaDedupe after arenaReset so draw bindings hit them directly; batches with no draws release the slot's old blob.
+  Blob ring at battle-map steady state is ~60 MB (down from ~64-100+ MB and up to 172 MB during loads), and blob upload
+  bytes no longer include texel data.
+- **Idle mirror eviction**: evictIdleTextures now also retires the resource-table mirror and depth/storage mirrors of an
+  idle full-usage render target (>180 presented frames without a table emit/render). The mirror is queued through
+  pendingSlotKills (slot swapped to the 1x1 dummy view in the next batched flush); tableSet no longer short-circuits
+  when a same-key slot is already queued for a kill, so a later tableTex recreates and rebinds it cleanly. Removed
+  ~27 MB of mirrors left behind by previously source-evicted full targets.
+- **GPU BC1 transcode for opaque ASTC textures**: the web build decodes ASTC on the CPU to RGBA8 (4x the VRAM of BC).
+  upload_remote_texture now detects ASTC-transcoded RGBA8 textures eligible for BC1 (2D, single layer, not full/RT,
+  width and height multiples of 4, at least 256x256 texels), scans level 0 alpha for full opacity, emits the texture
+  shape as bc1-rgba-unorm / bc1-rgba-unorm-srgb and tags each upload command with bc1=true. The presenter compiles a
+  WGSL port of the runtime's bc1_encode.comp (principal-axis endpoints, two least-squares refinement passes, 8x8 blocks)
+  and encodes each uploaded level in a compute pass into a row-padded block buffer, then copyBufferToTexture into the
+  BC1 mip (block-aligned mips kept by ensure_remote_tex_shape; non-opaque/NPOT/small textures stay RGBA8).
+  Runtime counters: bc1Encodes / bc1Bytes in __nxPresenter. This turns ~170 MB of encoded blocks into the final
+  compressed textures instead of ~680 MB of RGBA8 at battle-map load; sampled RGBA8 at steady state fell from
+  ~506 MB to ~356 MB (the remaining RGBA8 are alpha-tested/NPOT/UI/depth or native RGBA8).
+- **Measured on the 8 GB RTX 4070 Laptop / 16 GB RAM machine (fresh Chrome, clean embedded config max_seconds=1800,
+  stats_detail=0, astc_quality=uncompressed)**:
+  - boot/autosave: nvidia-smi 1147-1151 MiB, pres 401-633, errors=0, 30.4 fps; live 421.5 MB, mirrors 265.9 MB.
+  - character creator: ~1.7-1.8 GiB (live 526-561 MB after BC1, previously 612-712 MB); blue-room dialogues ~1.72-1.76 GiB.
+  - battle-map load: ~1.9-2.06 GiB peak live ~852-864 MB (previously ~2.5-2.8 GiB load with ~1.3-1.5 GB live).
+  - battle-map steady state (intro dialogue -> gameplay): nvidia-smi 2386-2425 MiB (vs 2701-2709 MiB before this pass,
+    2818-2858 MiB in the previous commit, 7.5 GiB at the start of the pass). Tracked 1408-1451 MB: live textures
+    716-727 MB (253-269 textures; full RTs 420-425, BC1 44-46 MB, RGBA8 356), RT mirrors 334-339, depth mirrors 128.4,
+    storage mirrors 43.6, read snapshots 18.3, TAAU history 56.3, blob 60, arenas 18, gbufs ~30; untracked Dawn/D3D12
+    heap/staging ~0.98 GB. bc1Encodes ~1875-1984 levels / ~168-171 MB blocks; errors=0, no validation errors.
+    FPS ~17-19 (js/f ~26-30 ms, gpuA/f ~30-34 ms).
+  - RAM with this page + the two agent processes still running: Chrome renderer WS ~3.8 GB (commit ~10.9 GB including
+    the 8 GB wasm64 reservation, JS heap ~254 MB), GPU process WS ~1.5 GB (commit ~4.95 GB), OS free 1.3 GB /
+    available 1.2 GB of 16 GB (agent processes ~2 GB WS + compression). Without the agent processes the game + Chrome
+    leaves several GB of physical RAM headroom on a 16 GB machine.
+  - Visual checks: autosave, intro movie, story cutscenes, blue/black room dialogues, character creator (Select Body /
+    Type B / confirm), battle-map intro, dialogue, map gameplay and unit selection all render correctly with BC1 and
+    packed blobs; alpha-tested grass/UI textures remain RGBA8.

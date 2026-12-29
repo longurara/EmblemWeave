@@ -1539,13 +1539,37 @@ void upload_remote_texture(GpuState& g, Texture* t, RTex& rt, bool fullWanted = 
                  t->id, static_cast<int>(prep.format), t->b.format);
         return;
     }
-    const std::string fmt = wi.name;
     bool is3d = t->b.target == NVN_TEXTURE_TARGET_3D;
     uint32_t w = static_cast<uint32_t>(t->b.width);
     uint32_t h = static_cast<uint32_t>(t->b.height);
     uint32_t layers = is3d ? static_cast<uint32_t>(t->b.depth > 0 ? t->b.depth : 1)
                            : static_cast<uint32_t>(prep.layers > 0 ? prep.layers : 1);
     uint32_t mips = prep.levels > 0 ? prep.levels : 1;
+    // ASTC textures decoded to RGBA8 are stored as BC1 when the decoded level 0 is fully opaque: 4x less VRAM than RGBA8
+    // (the web build has no GPU ASTC decoder; the page encodes the decoded RGBA8 levels to BC1 in a compute shader).
+    // Alpha-tested textures, non-2D/array textures and ones that may become render targets stay RGBA8.
+    std::string fmt = wi.name;
+    bool bc1 = false;
+    if (prep.transcoded && (wi.name == "rgba8unorm" || wi.name == "rgba8unorm-srgb") &&
+        t->b.target == NVN_TEXTURE_TARGET_2D && !is3d && layers == 1 && !prep.provisional && !prep.compact &&
+        !rt.full && !fullWanted && prep.block_bytes == 4 && !prep.level.empty() &&
+        t->b.width > 0 && t->b.height > 0 && (t->b.width & 3) == 0 && (t->b.height & 3) == 0 &&
+        static_cast<uint64_t>(t->b.width) * static_cast<uint64_t>(t->b.height) >= 65536ull) {
+        const PreparedLevel& l0 = prep.level[0];
+        const uint64_t n = static_cast<uint64_t>(l0.width) * l0.height;
+        if (l0.row_blocks == l0.width && l0.width > 0 && l0.height > 0 && n > 0 &&
+            l0.offset + n * 4 <= prep.data.size() && l0.size >= n * 4) {
+            bool opaque = true;
+            const uint8_t* p = prep.data.data() + l0.offset;
+            for (uint64_t i = 0; i < n; ++i) {
+                if (p[i * 4 + 3] != 0xFF) { opaque = false; break; }
+            }
+            if (opaque) {
+                bc1 = true;
+                fmt = wi.name == "rgba8unorm-srgb" ? "bc1-rgba-unorm-srgb" : "bc1-rgba-unorm";
+            }
+        }
+    }
     ensure_remote_tex_shape(g, t, fmt, w, h, layers, mips, is3d, false, wi.filterable, rt.full || fullWanted);
     rt.srcFormat = t->b.format;
     rt.srcW = t->b.width;
@@ -1572,6 +1596,7 @@ void upload_remote_texture(GpuState& g, Texture* t, RTex& rt, bool fullWanted = 
         b.keyu("d", lv.depth);
         b.key("bpr").u(static_cast<uint32_t>(bpr));
         b.keyu("rpi", rows);
+        if (bc1) b.keyb("bc1", true);
         b.key("off").u(static_cast<uint32_t>(off));
         b.key("len").u(static_cast<uint32_t>(lv.size));
         b.close();
