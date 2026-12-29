@@ -343,7 +343,8 @@ Current web build/run pipeline (desktop Chrome, wasm64 + pthreads + WebGPU, user
   scalar path taken on any NaN result/operand; FMA/reciprocal-step forms stay on the exact scalar path.
 - **Guest memory accessors** (`platform_web.cpp`): single range check + chunk-table load fast path, out-of-line slow
   paths for cross-chunk/out-of-window/lazy-commit accesses; page-table lookups stay out-of-line to keep lifted code
-  compact.
+  compact. `nx_guest_read`/`nx_guest_write` have a single-chunk fast path for the common NEON structure / small NVN
+  copies; `wake_thread` skips `cond_signal` when the waiter's `in_cv` flag shows it caught the wake in its spin loop.
 - **NVN web backend** (`nvn_gpu_webgpu.cpp`): 3-slot batch ring with a 36 MiB blob plus 4 MiB JSON text area per slot
   (120 MiB shared staging, up 8 MiB); batches split only when the pending blob reaches 28 MiB, so the densest ~18-23 MiB
   frames stay in one batch instead of splitting at 16 MiB and deduplicating vertex data twice;
@@ -395,3 +396,13 @@ with no sustained gain, so the macro and shard list were removed. Sampler intern
 `stats.lastWin`) kept `errors=0/skipped=0/pipeErr=0` with no crash and cut dense JSON size and sampler lookup cost,
 but dense fps remained ~13.3-14.2 fps (within run variance of 13.7-15.4 fps), confirming the remaining ceiling is the
 main worker's guest/lifted code plus NVN replay (~61 ms/frame), not page JSON parsing or GPU waits.
+
+Re-profile (`prof83`, probe profiler A/B on the sampler build): during the transition stall the worker blocks in
+`flush_batch` ring-ack wait ~2.1 s; in the following heavy scene the main worker splits roughly NVN 23%, lifted code
+22%, guest memory helpers 18%, guest futex waits 16% (`arbitrate_lock` ~1.0 s, `wait_for_address` ~0.46 s per 9 s),
+dispatch 4.7%, with `nx_guest_ld64/st64/ld8/ld32`, `guest_read_fast` and `nx_guest_read/write` the largest single
+helpers. `[kernel] lock_spin_us = 200` (main only) tested with probe sampling (prof84) gave 13.5-14.7 fps dense and was
+reverted. The kept runtime fast paths + clean `web.ini` (prof85, probe `stats.lastWin`) measured dense rows
+15.6 / 15.6 / 15.0 / 15.1 fps (js/f 37-41 ms), 860-draw rows 19.6-20.7 fps, light scenes 30 fps, `errors=0`,
+`skipped=0`, `pipeErr=0`, no crash, sbrk 3215 MB, and prof85.png nonblack 1932/2074 sampled pixels; transitions still
+stall on `createRenderPipelineAsync` (13 pipes / ~1.9 s prep, 9 pipes / ~1.5 s prep on the DLSS switches).

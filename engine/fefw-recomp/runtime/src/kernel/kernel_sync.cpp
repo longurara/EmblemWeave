@@ -308,7 +308,9 @@ void stats_report_loop(int64_t seconds) {
 // waiter, so let the caller recheck its condition and deadline before sleeping again.
 void sleep_locked(KThread& t, uint32_t ms, platform::Mutex* lock) {
     if (auto fn = blocked_hook_here()) {
+        t.in_cv.store(true, std::memory_order_release);
         platform::cond_wait_ms(thread_cv(t), lock, std::min<uint32_t>(ms, 10));
+        t.in_cv.store(false, std::memory_order_relaxed);
         // Unrelated event notifications can wake a synchronization wait more
         // often than every 10 ms. The keyboard must still get a chance to run.
         platform::mutex_unlock(lock);
@@ -316,11 +318,13 @@ void sleep_locked(KThread& t, uint32_t ms, platform::Mutex* lock) {
         platform::mutex_lock(lock);
         return;
     }
+    t.in_cv.store(true, std::memory_order_release);
     if (ms == UINT32_MAX) {
         platform::cond_wait(thread_cv(t), lock);
     } else {
         platform::cond_wait_ms(thread_cv(t), lock, ms);
     }
+    t.in_cv.store(false, std::memory_order_relaxed);
 }
 
 // Waits (g_k held, released while sleeping) until t.wake or the timeout; false on timeout.
@@ -385,7 +389,8 @@ void wake_thread(KThread& t, uint32_t result) {
     __atomic_store_n(&t.wake, true, __ATOMIC_RELEASE);     // read without g_k by a thread spinning in block_on_wake
     if (g_stats.load(std::memory_order_relaxed)) g_woken_at[&t] = qpc_now();
     if (g_occ_on && t.occ_group == 1) occ_main_woken();
-    nxrt::platform::cond_signal(thread_cv(t));
+    // A thread spinning in block_on_wake sees t.wake without touching its condvar; skip the host futex wake for it.
+    if (t.in_cv.load(std::memory_order_acquire)) nxrt::platform::cond_signal(thread_cv(t));
 }
 
 void thread_mark_exited(KThread& t) {

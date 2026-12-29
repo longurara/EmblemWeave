@@ -172,8 +172,18 @@ void nx_guest_st64(uint64_t a, uint64_t v) { guest_st<uint64_t>(a, v); }
 void nx_guest_st32(uint64_t a, uint32_t v) { guest_st<uint32_t>(a, v); }
 void nx_guest_st16(uint64_t a, uint16_t v) { guest_st<uint16_t>(a, v); }
 void nx_guest_st8(uint64_t a, uint8_t v) { guest_st<uint8_t>(a, v); }
+// Single-chunk fast path: NEON structure loads/stores and the NVN binding/vertex copies are mostly small copies that
+// stay inside one materialised 64 KiB chunk, so skip the chunk loop and nx_guest_host's lazy-resolve path for them.
 void nx_guest_read(uint64_t a, void *dst, size_t n) {
     if (n == 0) return;
+    if (NX_MEM_LIKELY(n <= 0x10000u)) {
+        const uint64_t off = a - kGuestLo;
+        const size_t in = static_cast<size_t>(off & 0xFFFFu);
+        if (NX_MEM_LIKELY(off < kGuestSpan && n <= 0x10000u - in)) {
+            const uint8_t *p = nx_guest_page_table[off >> 16];
+            if (NX_MEM_LIKELY(p != nullptr)) { std::memcpy(dst, p + in, n); return; }
+        }
+    }
     auto *d = static_cast<uint8_t *>(dst);
     while (n > 0) {
         const size_t in_chunk = 0x10000u - static_cast<size_t>(a & 0xFFFFu);
@@ -185,6 +195,14 @@ void nx_guest_read(uint64_t a, void *dst, size_t n) {
 size_t nx_guest_chunk_bytes() { return static_cast<size_t>(g_guest_chunk_bytes.load(std::memory_order_relaxed)); }
 void nx_guest_write(uint64_t a, const void *src, size_t n) {
     if (n == 0) return;
+    if (NX_MEM_LIKELY(n <= 0x10000u)) {
+        const uint64_t off = a - kGuestLo;
+        const size_t in = static_cast<size_t>(off & 0xFFFFu);
+        if (NX_MEM_LIKELY(off < kGuestSpan && n <= 0x10000u - in)) {
+            uint8_t *p = nx_guest_page_table[off >> 16];
+            if (NX_MEM_LIKELY(p != nullptr)) { std::memcpy(p + in, src, n); return; }
+        }
+    }
     auto *s = static_cast<const uint8_t *>(src);
     while (n > 0) {
         const size_t in_chunk = 0x10000u - static_cast<size_t>(a & 0xFFFFu);
