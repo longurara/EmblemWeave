@@ -406,3 +406,16 @@ reverted. The kept runtime fast paths + clean `web.ini` (prof85, probe `stats.la
 15.6 / 15.6 / 15.0 / 15.1 fps (js/f 37-41 ms), 860-draw rows 19.6-20.7 fps, light scenes 30 fps, `errors=0`,
 `skipped=0`, `pipeErr=0`, no crash, sbrk 3215 MB, and prof85.png nonblack 1932/2074 sampled pixels; transitions still
 stall on `createRenderPipelineAsync` (13 pipes / ~1.9 s prep, 9 pipes / ~1.5 s prep on the DLSS switches).
+
+Dense-steady-only profile (`prof86`, probe waits for `cmds/f >= 1000` before sampling 6 s A + 6 s B): main worker
+wall 7.3 s = 5.66 s active (78%) + 1.63 s waiting (22%); `_do_futex_wait` 21.4% is almost all guest mutexes
+(`arbitrate_lock` ~1.14 s, `wait_for_address` ~0.33 s), while profile worker W2 spends 1.38 s of its 2.12 s work in
+`nx_guest_ld64` (lock/convoy partner). Active hotspots: `nx_guest_read` 631 ms (333 ms of it NVN large copies via
+`guest_read_fast`), `nx_guest_ld64` 437 ms, `replay_graphics_draw` 377 ms, `dispatch_call` 288 ms, `nx_guest_st64`
+218 ms, `walk_list` 120 ms, `nx_guest_ld8` 116 ms, `PipeHasher::str` 90 ms, `replay_compute_dispatch` 68 ms,
+`add_guest_cat` 66 ms; families NVN 17.6%, lifted 20.7%, guest ld/st 12.5%, guest read/write 9.7%, futex 22.4%.
+Page during the same window: 4.28 s busy / 6.67 s (64%), 2.38 s idle waiting the worker (`(program)` 1398 ms,
+`arenaAlloc` 473 ms, `writeBuffer` 321 ms, `uniformResource` 185 ms). An experiment hoisting bounds checks out of the
+multi-chunk `nx_guest_read/write` loop hung the game around present #4110 / t=181 s in prof87 (audio kept running,
+main guest thread stuck); it was reverted and the build re-verified by prof88: dense 15.6 / 14.4 / 15.1 / 14.1 fps,
+`errors=0`, `skipped=0`, `pipeErr=0`, no crash, image nonblack 14125/14400.
