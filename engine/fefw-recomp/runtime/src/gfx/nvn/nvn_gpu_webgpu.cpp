@@ -751,8 +751,9 @@ struct GpuState {
     std::unique_ptr<uint8_t[]> tmpbuf;
     size_t tmpcap = 0;
     std::string sc_layout, sc_binds, sc_pkey;
-    struct SmpJsonEnt { uint64_t hash = 0; std::string json; };
+    struct SmpJsonEnt { uint64_t hash = 0; uint32_t id = 0; std::string json; };
     std::vector<SmpJsonEnt> smp_json_cache;
+    uint32_t smp_next_id = 0;
     std::unordered_map<BatchDedupeKey, std::pair<size_t, uint32_t>, BatchDedupeHash> vb_dedupe;
     std::unordered_map<BatchDedupeKey, IbDedupeVal, BatchDedupeHash> ib_dedupe;
     uint64_t last_flush_ms = 0;
@@ -1734,8 +1735,10 @@ void emit_sampler_str(std::string& out, const SamplerInfo& s) {
     out += ']';
 }
 
-// Cached sampler JSON (the formatted sampler tuple repeats for every binding of the same sampler state).
-const std::string& sampler_json_cached(GpuState& g, const SamplerInfo& s) {
+// Interned sampler definitions: each unique sampler tuple is emitted once as a `samp` command in the batch stream
+// (before the first draw/dispatch that uses it) and bindings carry a small numeric id instead of repeating the ~100-byte
+// sampler JSON array on every binding of every draw (~1 MB of batch JSON per frame in the dense 3D scene).
+uint32_t sampler_id_for(GpuState& g, const SamplerInfo& s) {
     uint64_t h = 1469598103934665603ull;
     auto mix = [&](uint64_t v) { h = (h ^ v) * 1099511628211ull; };
     mix(static_cast<uint64_t>(static_cast<uint32_t>(s.mag_filter)));
@@ -1748,12 +1751,18 @@ const std::string& sampler_json_cached(GpuState& g, const SamplerInfo& s) {
     { float f = s.lod_min; uint32_t u; std::memcpy(&u, &f, 4); mix(u); }
     { float f = s.lod_max; uint32_t u; std::memcpy(&u, &f, 4); mix(u); }
     { float f = s.max_anisotropy; uint32_t u; std::memcpy(&u, &f, 4); mix(u); }
-    for (const auto& e : g.smp_json_cache) if (e.hash == h) return e.json;
-    GpuState::SmpJsonEnt ent; ent.hash = h;
+    for (const auto& e : g.smp_json_cache) if (e.hash == h) return e.id;
+    GpuState::SmpJsonEnt ent; ent.hash = h; ent.id = ++g.smp_next_id;
     emit_sampler_str(ent.json, s);
     if (g.smp_json_cache.size() >= 512) g.smp_json_cache.clear();
     g.smp_json_cache.push_back(std::move(ent));
-    return g.smp_json_cache.back().json;
+    const GpuState::SmpJsonEnt& stored = g.smp_json_cache.back();
+    Batch& b = g.batch;
+    b.open("samp");
+    b.keyu("id", stored.id);
+    b.k("sm"); b.js += stored.json;
+    b.close();
+    return stored.id;
 }
 
 struct DrawInput {
@@ -3237,8 +3246,7 @@ void replay_graphics_draw(GpuState& g, const DrawInput& di) {
                 j.raw("{\"g\":"); j.u64(lb.g);
                 j.raw(",\"b\":"); j.u64(lb.b);
                 j.raw(",\"sm\":");
-                const std::string& smj = sampler_json_cached(g, smp);
-                j.mem(smj.data(), smj.size());
+                j.u64(sampler_id_for(g, smp));
                 j.raw("}");
                 if (!bindsJson.empty()) bindsJson += ',';
                 bindsJson.append(jb, static_cast<size_t>(j.p - jb));
@@ -4599,7 +4607,7 @@ void replay_compute_dispatch(GpuState& g, const P_Dispatch& dp) {
                 bindsJson += "{\"g\":"; append_u64(bindsJson, v.group);
                 bindsJson += ",\"b\":"; append_u64(bindsJson, v.binding);
                 bindsJson += ",\"sm\":";
-                bindsJson += sampler_json_cached(g, smp);
+                append_u64(bindsJson, sampler_id_for(g, smp));
                 bindsJson += '}';
             }
             mix_num(3); mix_num(v.group); mix_num(v.binding); mix_num((cmp ? 1 : 0) | (nonFiltering ? 2 : 0));

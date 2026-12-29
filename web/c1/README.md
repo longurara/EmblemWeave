@@ -352,18 +352,23 @@ Current web build/run pipeline (desktop Chrome, wasm64 + pthreads + WebGPU, user
   texture uploads consume the ring bytes synchronously), with 4 arena slots so encoding can run ahead of GPU completion; 1 ms atomic wait
   slices on the ack word; SIMD128 min/max scan of uint16/uint32 index buffers; inline single-chunk guest read/write
   fast paths around the bulk chunk loop; 128-bit structural pipeline-key hashing directly from compact binding
-  records (layout/pkey JSON rebuilt only on a pipeline-cache miss), cached shader-hash digests, stack `JLine`
-  writers for binding fragments and the fixed draw-command fields (draw JSON is appended in three chunks instead of
-  60-80 string appends), bulk JSON escaping, reusable per-draw scratch vectors, and `NX_WEB_PROF=0` release builds
-  strip compute-dispatch clock probes.
+  records (layout/pkey JSON rebuilt only on a pipeline-cache miss), cached shader-hash digests, interned sampler
+  tuples (a new sampler is emitted once as a `samp` command and bindings carry a numeric id instead of repeating the
+  ~100-byte sampler JSON array on every binding of every draw; dense batch JSON drops from ~0.96 to ~0.75 MB/frame),
+  stack `JLine` writers for binding fragments and the fixed draw-command fields (draw JSON is appended in three chunks
+  instead of 60-80 string appends), bulk JSON escaping, reusable per-draw scratch vectors, and `NX_WEB_PROF=0`
+  release builds strip compute-dispatch clock probes.
 - **Presenter** (`web/c2/presenter.js`): shader modules are registered and every new render/compute pipeline in a
   batch is created concurrently with `createRenderPipelineAsync`/`createComputePipelineAsync` before the ordered
   command stream replays (scene-load pipeline bursts no longer compile one by one); resource-table slot keys and
-  bind-group layout prefixes are computed once per texture/pipeline instead of per draw; vertex/index staging has its
-  own per-slot arena so the uniform/storage arenas are not sized for vertex data. Direct per-buffer
+  bind-group layout prefixes are computed once per texture/pipeline instead of per draw; interned sampler ids are
+  resolved through a cached `(id, nf)` map instead of `sm.join('|')` + array copies per binding; vertex/index staging
+  has its own per-slot arena so the uniform/storage arenas are not sized for vertex data. Direct per-buffer
   `queue.writeBuffer` from the SharedArrayBuffer batch blob was benchmarked and rejected (800 x 10 KiB writes took
   ~4.7 ms vs ~1.1 ms for one JS arena copy + one upload); the window line also reports `aw/f` (arena-slot GPU wait),
   which stays ~0 ms in the dense scene, showing the steady dense frame is CPU/worker bound rather than GPU-queue bound.
+  `stats.lastWin` mirrors the latest window summary so probe scripts can sample dense-scene fps even when the page's
+  DOM log is trimmed.
 - **Kernel/platform**: web `yield_cpu()` is a tiny wasm backoff instead of Emscripten's `sched_yield()` JS round trip;
   kernel spin loops check the clock every 64/128 iterations and short guest sleeps every 256 yields.
 
@@ -382,3 +387,11 @@ transition stall dropped from ~6 s (2.5 s + 3.8 s batch tasks) to ~3-3.7 s (e.g.
 at the 3D scene (2.1 GB game guest heap, 120 MiB ring staging, the rest runtime/stacks/page table); page JS heap is
 ~400 MB. `[kernel] wait_stats` and `spin_us` overrides are diagnostic only and removed from the release `web.ini`
 (500 us spin hurt load time and did not improve heavy-scene fps).
+
+Additional experiments benchmarked and not kept: (1) direct per-vertex `queue.writeBuffer` from the SAB blob (above,
+slower than the staged arena copy); (2) inlining the guest-memory fast path into the 15 hottest main shards via
+`-DNX_INLINE_MEM` (+26.5 MB wasm, 153 s compile): dense rows were 14.7 / 13.3 / 14.7 fps vs 14.3-15.0 fps baseline
+with no sustained gain, so the macro and shard list were removed. Sampler interning (prof82, probe sampled
+`stats.lastWin`) kept `errors=0/skipped=0/pipeErr=0` with no crash and cut dense JSON size and sampler lookup cost,
+but dense fps remained ~13.3-14.2 fps (within run variance of 13.7-15.4 fps), confirming the remaining ceiling is the
+main worker's guest/lifted code plus NVN replay (~61 ms/frame), not page JSON parsing or GPU waits.

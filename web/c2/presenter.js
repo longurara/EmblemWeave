@@ -35,6 +35,8 @@
   const modules = new Map();       // hash -> GPUShaderModule | null
   const pipelines = new Map();     // id -> rec | null
   const samplers = new Map();      // key -> GPUSampler
+  const smpDefs = new Map();       // interned sampler id -> sampler tuple emitted by a `samp` command
+  const smpIdCache = new Map();    // (sampler id, nearest-filter override) -> GPUSampler
   const fallbackViews = new Map(); // key -> GPUTextureView
   const pendingClears = new Map(); // viewKey -> {kind:'c'|'d', ...}
   let resourceTable = null;
@@ -770,6 +772,17 @@ struct VsOut { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
     a[8] = 1;
     return getSampler(a);
   }
+  function getSamplerForId(id, nf) {
+    const ck = id * 2 + (nf ? 1 : 0);
+    let s = smpIdCache.get(ck);
+    if (s !== undefined) return s;
+    const sm = smpDefs.get(id);
+    if (!sm) return null;
+    s = getSamplerFor(sm, !!nf);
+    smpIdCache.set(ck, s);
+    return s;
+  }
+  function handleSamp(c) { if (c.id !== undefined && c.sm) smpDefs.set(c.id, c.sm); }
   // ---- shared buffers ------------------------------------------------------------------------------------
   function initShared() {
     zeroUniform = device.createBuffer({ label: 'zero uniform', size: 65536, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
@@ -2056,7 +2069,7 @@ struct VsOut { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
             resource = storageResource(bin, bd.off, len, size, !!le.ro);
           }
         } else if (le.k === 'sm') {
-          resource = getSamplerFor(bd.sm, le.nf);
+          resource = (typeof bd.sm === 'number') ? getSamplerForId(bd.sm, le.nf) : getSamplerFor(bd.sm, le.nf);
           if (!resource) return { err: 'sampler' };
         } else if (le.k === 't') {
           let v = null;
@@ -2356,7 +2369,7 @@ struct VsOut { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
           }
         } else if (lk === 'sm') {
           kind = 1;
-          resource = getSamplerFor(bd.sm, le.nf);
+          resource = (typeof bd.sm === 'number') ? getSamplerForId(bd.sm, le.nf) : getSamplerFor(bd.sm, le.nf);
           if (!resource) { stats.drawsSkipped++; return; }
         } else if (lk === 't') {
           let v = null;
@@ -2688,6 +2701,7 @@ struct VsOut { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
       try {
         switch (c.op) {
           case 'shader': break;   // registered in the pre-pass above
+          case 'samp': handleSamp(c); break;
           case 'tex': handleTex(c); break;
           case 'upload': handleUpload(c, bin); break;
           case 'clearc': handleColClear(c); break;
@@ -2823,6 +2837,7 @@ struct VsOut { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
                         opMs: Object.assign({}, stats.opMs), opCnt: Object.assign({}, stats.opCnt),
                         dT: Object.assign({}, stats.dT), qBatchMs: stats.qBatchMs, qPresMs: stats.qPresMs, presMs: stats.presMs,
                         getTexMs: stats.getTexMs, presSubMs: stats.presSubMs, arenaWaitMs: stats.arenaWaitMs || 0 };
+      stats.lastWin = '#' + stats.presents + ' t=' + Math.round(performance.now()) + winStr;
       log('C2 PRESENTER: present #' + stats.presents + ' t=' + Math.round(performance.now()) + ' tex=' + msg.id + ' draws=' + (stats.drawsDrawn | 0) + '/' + stats.draws +
           ' miss=' + JSON.stringify(missTop) + ' cdmis=' + (stats.computeDrawMismatch || 0) + ' pdup=' + (stats.pipeDup || 0) + ' pcmd=' + (stats.pipeCmds || 0) + '=' + (stats.pipeCmdIds || []).join(',') + ' have=' + Array.from(pipelines.keys()).filter(k => pipelines.get(k)).length + ' null=' + Array.from(pipelines.keys()).filter(k => !pipelines.get(k)).join(',') +
           ' disp=' + (stats.dispatchDrawn | 0) + '/' + (stats.dispatchDrawn || 0) + '/' + (stats.dispSkipped || 0) +
