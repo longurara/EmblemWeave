@@ -50,12 +50,14 @@
 
 namespace nxrt::nvn::abi { extern thread_local double t_thunk_ms; extern thread_local unsigned long long t_thunk_calls; }
 
+namespace nxrt::nvn::be::gpu { void note_remote_texture_destroyed(uint32_t id); }
 namespace nxrt::nvn::be {
 struct TexGpu {
     WGPUTexture tex = nullptr;
 };
 Texture::~Texture() {
     lifetime_texture_freed(this);
+    if (id) gpu::note_remote_texture_destroyed(id);
     if (gpu) gpu::destroy_texture_gpu(gpu);
     gpu = nullptr;
 }
@@ -859,7 +861,7 @@ struct GpuState {
         bool has_tpool = false, has_spool = false;
     };
     std::unordered_map<const void*, PoolSyncState> pool_sync;
-    std::unordered_map<uint32_t, Ref<Texture>> table_textures;   // textures placed in the page resource table
+    std::unordered_map<uint32_t, Texture*> table_textures;   // textures placed in the page resource table (non-owning: the pool/guest owns them)
     std::unordered_set<uint32_t> table_rt_dirty;                  // table textures rendered to since last tableTex
     std::mutex dirty_mu;
     std::vector<Texture*> dirty_queue;
@@ -2116,7 +2118,7 @@ void emit_table_texture(GpuState& g, Texture* t, bool contentDirty = false) {
     if (contentDirty) b.keyb("cp", true);   // render-target mirror needs a fresh copy; a plain pool re-registration does not
     b.close();
     ++g.prof_table_tex;
-    g.table_textures[t->id] = Ref<Texture>::share(t);
+    g.table_textures[t->id] = t;
 }
 
 void emit_table_sampler(GpuState& g, uint32_t sid, const SamplerInfo& s) {
@@ -2223,7 +2225,7 @@ void sync_pools_for_table(GpuState& g) {
         for (uint32_t id : ids) {
             auto it = g.table_textures.find(id);
             if (it != g.table_textures.end() && it->second) {
-                emit_table_texture(g, it->second.get(), true);
+                emit_table_texture(g, it->second, true);
             } else {
                 Batch& b = g.batch;
                 b.open("tableTex");
@@ -2245,7 +2247,7 @@ void drain_dirty_queue(GpuState& g) {
     for (Texture* t : q) {
         if (!t) continue;
         auto it = g.table_textures.find(t->id);
-        if (it == g.table_textures.end() || it->second.get() != t) continue;
+        if (it == g.table_textures.end() || it->second != t) continue;
         auto rit = g.rtex.find(t->id);
         if (rit != g.rtex.end()) upload_remote_texture(g, t, rit->second);
         emit_table_texture(g, t, true);
@@ -6042,6 +6044,31 @@ void walk_list(GpuState& g, const CmdList& list, int depth) {
             }
             break;
         }
+        case Op::Downsample: {
+            const auto& p = r.payload<P_Downsample>();
+            Texture* st = p.src; Texture* dt = p.dst;
+            if (!st || !dt) break;
+            RTex* srt = ensure_remote_texture(g, st, true);
+            RTex* drt = ensure_remote_texture(g, dt, true);
+            if (!srt || !drt) break;
+            if (st->mem || st->vpool) upload_remote_texture(g, st, *srt);
+            if (dt->mem || dt->vpool) upload_remote_texture(g, dt, *drt);
+            const uint32_t smip = (p.has_views && p.src_view.has_levels) ? static_cast<uint32_t>(std::max(0, p.src_view.min_level)) : 0u;
+            const uint32_t dmip = (p.has_views && p.dst_view.has_levels) ? static_cast<uint32_t>(std::max(0, p.dst_view.min_level)) : 0u;
+            const uint32_t slayer = (p.has_views && p.src_view.has_layers) ? static_cast<uint32_t>(std::max(0, p.src_view.min_layer)) : 0u;
+            const uint32_t dlayer = (p.has_views && p.dst_view.has_layers) ? static_cast<uint32_t>(std::max(0, p.dst_view.min_layer)) : 0u;
+            Batch& b = g.batch;
+            b.open("downsample");
+            b.keyu("src", st->id).keyu("smip", smip).keyu("slayer", slayer);
+            b.keyu("dst", dt->id).keyu("dmip", dmip).keyu("dlayer", dlayer);
+            b.close();
+            once_log(g, "downsample:" + std::to_string(st->id) + ":" + std::to_string(dt->id) + ":" + std::to_string(smip) + ":" + std::to_string(dmip),
+                     "downsample src %u %dx%d fmt=%s mip=%u layer=%u -> dst %u %dx%d fmt=%s mip=%u layer=%u",
+                     st->id, st->b.width, st->b.height, srt->format.c_str(), smip, slayer,
+                     dt->id, dt->b.width, dt->b.height, drt->format.c_str(), dmip, dlayer);
+            if (g.table_textures.count(dt->id)) g.table_rt_dirty.insert(dt->id);
+            break;
+        }
         case Op::EvaluateDlss: {
             DlssEval* e = static_cast<DlssEval*>(r.payload<P_EvaluateDlss>().eval);
             if (!e || !e->color || !e->output) break;
@@ -6068,12 +6095,48 @@ void walk_list(GpuState& g, const CmdList& list, int depth) {
             dlss_region(col, e->color_view, e->has_color_view, p.color_base[0], p.color_base[1], p.in_size[0], p.in_size[1], cmip, clayer, sx, sy, sw, sh);
             dlss_region(out, e->output_view, e->has_output_view, p.out_base[0], p.out_base[1], e->out_w, e->out_h, dmip, dlayer, dx, dy, dw, dh);
             if (sw <= 0 || sh <= 0 || dw <= 0 || dh <= 0) break;
+            // Auxiliary TAAU inputs (depth, motion vectors, bias mask) and their regions. The region semantics match
+            // api_dlss_replay.cpp: region_of() clamps the requested base/size to the (mip) texture extent, and the
+            // page computes aux_map() ratios from the actual texture sizes.
+            const int nf = e->net ? e->net->flags : 0;
+            const bool mv_low = (nf & kDlssFlagMvLowRes) != 0;
+            struct AuxRegion { bool ok = false; uint32_t id = 0, mip = 0, lay = 0; int x = 0, y = 0, w = 0, h = 0; };
+            auto aux_region = [&](const Ref<Texture>& tex, const TextureViewInfo& view, bool has_view, int bx, int by, int defw, int defh) {
+                AuxRegion ar;
+                Texture* t = tex.get();
+                if (!t) return ar;
+                if (!remote_texture_for_use(g, t, true, false)) return ar;
+                dlss_region(t, view, has_view, bx, by, defw, defh, ar.mip, ar.lay, ar.x, ar.y, ar.w, ar.h);
+                if (ar.w > 0 && ar.h > 0) { ar.ok = true; ar.id = t->id; }
+                return ar;
+            };
+            AuxRegion dep = aux_region(e->depth, e->depth_view, e->has_depth_view, p.depth_base[0], p.depth_base[1], sw, sh);
+            AuxRegion mot = aux_region(e->motion, e->motion_view, e->has_motion_view, p.mv_base[0], p.mv_base[1],
+                                       mv_low ? sw : dw, mv_low ? sh : dh);
+            AuxRegion msk = aux_region(e->mask, e->mask_view, e->has_mask_view, p.mask_base[0], p.mask_base[1], sw, sh);
             Batch& b = g.batch;
             b.open("dlss");
+            b.keyu("net", e->net ? e->net->id : 0u);
             b.keyu("src", col->id).keyu("smip", cmip).keyu("slayer", clayer);
             b.keyi("sx", sx).keyi("sy", sy).keyi("sw", sw).keyi("sh", sh);
             b.keyu("dst", out->id).keyu("dmip", dmip).keyu("dlayer", dlayer);
             b.keyi("dx", dx).keyi("dy", dy).keyi("dw", dw).keyi("dh", dh);
+            b.keyf("jx", p.jitter[0]).keyf("jy", p.jitter[1]);
+            b.keyi("nf", nf);
+            b.keyf("mvsx", p.mv_scale[0]).keyf("mvsy", p.mv_scale[1]);
+            b.keyb("reset", p.reset != 0);
+            if (dep.ok) {
+                b.keyu("did", dep.id).keyu("dm", dep.mip).keyu("dl", dep.lay);
+                b.keyi("dbx", dep.x).keyi("dby", dep.y).keyi("dbw", dep.w).keyi("dbh", dep.h);
+            }
+            if (mot.ok) {
+                b.keyu("mid", mot.id).keyu("mm", mot.mip).keyu("ml", mot.lay);
+                b.keyi("mbx", mot.x).keyi("mby", mot.y).keyi("mbw", mot.w).keyi("mbh", mot.h);
+            }
+            if (msk.ok) {
+                b.keyu("kid", msk.id).keyu("km", msk.mip).keyu("kl", msk.lay);
+                b.keyi("kbx", msk.x).keyi("kby", msk.y).keyi("kbw", msk.w).keyi("kbh", msk.h);
+            }
             b.close();
             if (g.table_textures.count(out->id)) g.table_rt_dirty.insert(out->id);
             once_log(g, "dlss:" + std::to_string(col->id) + ":" + std::to_string(out->id),
@@ -6316,6 +6379,8 @@ void dump_stats(GpuState& g, const char* why) {
 }  // namespace
 
 // ---- boundary implementation -------------------------------------------------------------------------------------
+extern std::mutex g_deltex_mu;
+extern std::vector<uint32_t> g_deltex_ids;
 bool active() { return true; }
 bool debug_labels() { return false; }
 
@@ -6328,6 +6393,20 @@ uint64_t submit(const std::vector<Ref<CmdList>>& lists) {
     g.submits.fetch_add(1, std::memory_order_relaxed);
     const uint64_t now = mono_ms();
     if (!g.st.start_ms) { g.st.start_ms = now; g.st.next_dump_ms = now + 2500; }
+    // Finalized textures: drop the C++ side table/metadata entries before the dirty queue runs (its raw pointers must not
+    // resolve to a freed texture), and tell the page to free the GPU texture + resource-table mirror right away. Without
+    // this, stale texture-pool entries keep the host Texture alive forever and the page never sees the texture die.
+    {
+        std::vector<uint32_t> del;
+        { std::lock_guard<std::mutex> dl(g_deltex_mu); del.swap(g_deltex_ids); }
+        for (uint32_t id : del) {
+            g.table_textures.erase(id);
+            g.table_rt_dirty.erase(id);
+            g.rtex.erase(id);
+            Batch& b = g.batch;
+            b.open("deltex"); b.keyu("id", id); b.close();
+        }
+    }
     { const double t_dr0 = prof_ms(); drain_dirty_queue(g); g.prof_drain += prof_ms() - t_dr0; }
     const double t_walk0 = prof_ms();
     for (const Ref<CmdList>& l : lists)
@@ -6456,12 +6535,23 @@ void present(Window* window, int index) {
     }
 }
 
+std::mutex g_deltex_mu;
+std::vector<uint32_t> g_deltex_ids;
+void note_remote_texture_destroyed(uint32_t id) {
+    std::lock_guard<std::mutex> lk(g_deltex_mu);
+    if (g_deltex_ids.size() < 262144) g_deltex_ids.push_back(id);
+}
 void destroy_texture_gpu(TexGpu* t) {
     if (!t) return;
     delete t;
 }
 void destroy_pool_gpu(PoolGpu*) {}
-void release_texture_gpu(Texture*) {}
+void release_texture_gpu(Texture* t) {
+    // NVN texture-pool entries are descriptors that do not own the texture; the host Texture can stay alive in a pool
+    // entry after the game finalized it. Release the page-side allocation (and table mirror) at finalization rather than
+    // waiting for the host object's destructor, which may never run while a stale pool entry points at it.
+    if (t && t->id) note_remote_texture_destroyed(t->id);
+}
 void prefetch_pool(MemoryPool*) {}
 void prewarm_program_shaders(const ShaderInfo* const*) {}
 void program_bound(const ShaderInfo* const*) {}

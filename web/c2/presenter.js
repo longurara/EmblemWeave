@@ -41,14 +41,21 @@
   const pendingClears = new Map(); // viewKey -> {kind:'c'|'d', ...}
   let resourceTable = null;
   const tableSlotKeys = new Map();   // slot -> key of the resource currently placed there
+  const pendingSlotKills = new Map(); // resource-table slot -> { key, tex, bytes } awaiting a batched swap to a dummy view + destroy
+  let pendingSlotKillBytes = 0;
+  let tableDummyView = null;
   const mirrors = new Map();         // texture id -> sample-only mirror for full-usage textures in the table
+  const dirtyMirrors = new Set();    // texture ids whose resource-table mirror needs a copy before the next table-using pass
   const gbufs = new Map();           // guest storage buffer key -> { buf, cap } persistent GPU buffer
   const storageMirrors = new Map();  // texture id -> storage-capable mirror texture for compute storage image writes
   const depthMirrors = new Map();    // depth texture id -> r32float color mirror refreshed after depth render passes
   let passDepth = null;              // { id, mip, layer } of the open render pass depth attachment
   let depthRectBuf = null;
   const mirrorBlitPipes = new Map();
+  let taauPipe = null, taauBgl = null, taauLayout = null, taauUniform = null, taauSampler = null, taauZeroView = null;
+  const taauHist = new Map();        // dlss network id -> { w,h,texs,views,cur,valid,prevJ }
   let texGen = 0;
+  let presentFrame = 0;
   let enc = null, pass = null, passKey = '', passViewKeys = new Set();
   // Last pipeline/bind-group/viewport state in the open render pass (skip redundant state-setting calls on repeated draws).
   let passPipe = null, passBgs = [], passDyns = [], passVp = [-1, -1, -1, -1, 2, -1], passSc = [-1, -1, -1, -1];
@@ -79,7 +86,11 @@
         buf: null, cap: 0, cpu: null, used: 0, uploaded: 0 },
     ];
   }
-  const arenaDedupe = new Map();    // per-batch blob slice -> arena allocation (avoids uploading repeated VB/IB/uniform data)
+  const arenaDedupe = new Map();    // per-batch blob slice -> arena allocation (avoids uploading repeated VB/IB data)
+  const blobRing = [null, null, null, null]; // per-batch arena slot -> { buf, cap }: whole batch blob uploaded once; aligned VB/IB slices bind into it directly
+  const blobTail4 = new Uint8Array(4);
+  let curBlobRec = null;
+  let curArenaSlot = 0;
   // Four arena slots let the presenter encode several batches ahead while earlier submissions finish on the GPU (with two
   // slots the queue serialised every second batch on onSubmittedWorkDone, back-pressuring the wasm worker ring).
   const arenaSlots = [makeArenaSlot(0), makeArenaSlot(1), makeArenaSlot(2), makeArenaSlot(3)];
@@ -587,6 +598,182 @@ struct VsOut {
 }`;
 
   const COPY_BLIT_WGSL = BLIT_WGSL;
+  // Port of the runtime's built-in temporal upscaler (extras/taau_shaders.inc, taau.comp) for the web presenter.
+  // Reconstructs an unjittered image from the jittered low-res colour, depth, motion vectors, optional bias mask and the
+  // previous history; the history holds linear colour + accumulated weight in alpha (rgba16f, ping-pong).
+  const TAAU_WGSL = `
+struct TaauPush {
+  in_size: vec2f, in_base: vec2f, out_size: vec2f, jitter: vec2f,
+  mv_scale: vec2f, mv_offset: vec2f, depth_base: vec2f, depth_ratio: vec2f,
+  mv_base: vec2f, mv_ratio: vec2f, mask_base: vec2f, mask_ratio: vec2f,
+  flags: u32, max_weight: f32,
+};
+@group(0) @binding(0) var<uniform> pc: TaauPush;
+@group(0) @binding(1) var u_color: texture_2d<f32>;
+@group(0) @binding(2) var u_hist: texture_2d<f32>;
+@group(0) @binding(3) var u_hsmp: sampler;
+@group(0) @binding(4) var u_depth: texture_2d<f32>;
+@group(0) @binding(5) var u_motion: texture_2d<f32>;
+@group(0) @binding(6) var u_mask: texture_2d<f32>;
+@group(0) @binding(7) var o_hist: texture_storage_2d<rgba16float, write>;
+
+fn maxc(c: vec3f) -> f32 { return max(max(c.r, c.g), c.b); }
+fn safe_color(c0: vec3f) -> vec3f {
+  let c = select(c0, vec3f(0.0), c0 != c0);
+  return clamp(c, vec3f(0.0), vec3f(65000.0));
+}
+fn tonemap(c: vec3f, k: f32) -> vec3f { return c / (k + maxc(c)); }
+fn untonemap(c: vec3f, k: f32) -> vec3f { return k * c / max(1.0 - maxc(c), 1e-6); }
+fn ycocg(c: vec3f) -> vec3f {
+  return vec3f(dot(c, vec3f(0.25, 0.5, 0.25)), dot(c, vec3f(0.5, 0.0, -0.5)), dot(c, vec3f(-0.25, 0.5, -0.25)));
+}
+fn rgb(y: vec3f) -> vec3f { return vec3f(y.x + y.y - y.z, y.x + y.z, y.x - y.y - y.z); }
+fn region(t: vec2i) -> vec2i {
+  return clamp(t, vec2i(0), vec2i(i32(pc.in_size.x), i32(pc.in_size.y)) - vec2i(1));
+}
+fn aux(base: vec2f, ratio: vec2f, t: vec2i) -> vec2i {
+  return vec2i(floor(base + (vec2f(f32(t.x), f32(t.y)) + vec2f(0.5)) * ratio));
+}
+fn color_at(t: vec2i) -> vec3f {
+  let ib = vec2i(i32(pc.in_base.x), i32(pc.in_base.y));
+  return safe_color(textureLoad(u_color, ib + region(t), 0).rgb);
+}
+fn depth_aux(t: vec2i) -> f32 {
+  return textureLoad(u_depth, aux(pc.depth_base, pc.depth_ratio, t), 0).r;
+}
+fn history(uv: vec2f) -> vec3f {
+  let pos = uv * pc.out_size;
+  let tc = floor(pos - vec2f(0.5)) + vec2f(0.5);
+  let f = pos - tc;
+  let w0 = f * (vec2f(-0.5) + f * (vec2f(1.0) - vec2f(0.5) * f));
+  let w1 = vec2f(1.0) + f * f * (vec2f(-2.5) + vec2f(1.5) * f);
+  let w2 = f * (vec2f(0.5) + f * (vec2f(2.0) - vec2f(1.5) * f));
+  let w3 = f * f * (vec2f(-0.5) + vec2f(0.5) * f);
+  let w12 = w1 + w2;
+  let t0 = (tc - vec2f(1.0)) / pc.out_size;
+  let t3 = (tc + vec2f(2.0)) / pc.out_size;
+  let t12 = (tc + w2 / w12) / pc.out_size;
+  var r = textureSampleLevel(u_hist, u_hsmp, vec2f(t12.x, t0.y), 0.0).rgb * (w12.x * w0.y);
+  r += textureSampleLevel(u_hist, u_hsmp, vec2f(t0.x, t12.y), 0.0).rgb * (w0.x * w12.y);
+  r += textureSampleLevel(u_hist, u_hsmp, t12, 0.0).rgb * (w12.x * w12.y);
+  r += textureSampleLevel(u_hist, u_hsmp, vec2f(t3.x, t12.y), 0.0).rgb * (w3.x * w12.y);
+  r += textureSampleLevel(u_hist, u_hsmp, vec2f(t12.x, t3.y), 0.0).rgb * (w12.x * w3.y);
+  let ws = w12.x * w0.y + w0.x * w12.y + w12.x * w12.y + w3.x * w12.y + w12.x * w3.y;
+  return safe_color(r / ws);
+}
+fn clip_box(lo: vec3f, hi: vec3f, h: vec3f) -> vec3f {
+  let c = vec3f(0.5) * (hi + lo);
+  let e = vec3f(0.5) * (hi - lo) + vec3f(1e-5);
+  let v = h - c;
+  let a = abs(v / e);
+  let m = max(a.x, max(a.y, a.z));
+  return select(h, c + v / m, m > 1.0);
+}
+@compute @workgroup_size(8, 8, 1)
+fn main(@builtin(global_invocation_id) gid: vec3u) {
+  let opos = vec2f(f32(gid.x), f32(gid.y));
+  if (opos.x >= pc.out_size.x || opos.y >= pc.out_size.y) { return; }
+  let o = vec2i(i32(gid.x), i32(gid.y));
+  let uv = (opos + vec2f(0.5)) / pc.out_size;
+  let q = uv * pc.in_size + pc.jitter;
+  let ic = vec2i(floor(q));
+  let kscale = pc.out_size / pc.in_size;
+  let inv = (pc.flags & 2u) != 0u;
+  var lin: array<vec3f, 9>;
+  var k = 0.0;
+  for (var i = 0; i < 9; i = i + 1) {
+    let ix = i % 3 - 1;
+    let iy = i / 3 - 1;
+    lin[i] = color_at(ic + vec2i(ix, iy));
+    k += dot(lin[i], vec3f(0.25, 0.5, 0.25));
+  }
+  k = max(k / 9.0, 1e-8);
+  var sum = vec3f(0.0);
+  var m1 = vec3f(0.0);
+  var m2 = vec3f(0.0);
+  var bmin = vec3f(1e9);
+  var bmax = vec3f(-1e9);
+  var best = region(ic);
+  var best_z = depth_aux(best);
+  var wsum = 0.0;
+  var wmax = 0.0;
+  for (var dy = -1; dy <= 1; dy = dy + 1) {
+    for (var dx = -1; dx <= 1; dx = dx + 1) {
+      let t = ic + vec2i(dx, dy);
+      let tc = region(t);
+      let cc = tonemap(lin[(dy + 1) * 3 + dx + 1], k);
+      let d = (vec2f(f32(t.x), f32(t.y)) + vec2f(0.5) - q) * kscale;
+      let w = exp(-2.0 * dot(d, d));
+      sum += cc * w;
+      wsum += w;
+      wmax = max(wmax, w);
+      let y = ycocg(cc);
+      m1 += y;
+      m2 += y * y;
+      bmin = min(bmin, y);
+      bmax = max(bmax, y);
+      let z = depth_aux(tc);
+      var nearer = z < best_z;
+      if (inv) { nearer = z > best_z; }
+      if (nearer) {
+        best_z = z;
+        best = tc;
+      }
+    }
+  }
+  let cur = sum / max(wsum, 1e-6);
+  let mean = m1 / 9.0;
+  let sd = sqrt(max(m2 / 9.0 - mean * mean, vec3f(0.0)));
+  let lo = max(bmin, mean - vec3f(1.25) * sd);
+  let hi = min(bmax, mean + vec3f(1.25) * sd);
+  var mt = aux(pc.mv_base, pc.mv_ratio, best);
+  if ((pc.flags & 4u) != 0u) {
+    mt = vec2i(pc.mv_base + floor((opos + vec2f(0.5)) * pc.mv_ratio));
+  }
+  let puv = uv + textureLoad(u_motion, mt, 0).rg * pc.mv_scale + pc.mv_offset;
+  var hw = 0.0;
+  var hist = cur;
+  if ((pc.flags & 1u) == 0u && all(puv >= vec2f(0.0)) && all(puv <= vec2f(1.0))) {
+    let hy = ycocg(tonemap(history(puv), k));
+    let cy = clip_box(lo, hi, hy);
+    hist = rgb(cy);
+    hw = textureSampleLevel(u_hist, u_hsmp, puv, 0.0).a * clamp(1.0 - 4.0 * length(cy - hy), 0.0, 1.0);
+  }
+  if ((pc.flags & 8u) != 0u) {
+    hw *= 1.0 - clamp(textureLoad(u_mask, aux(pc.mask_base, pc.mask_ratio, region(ic)), 0).r, 0.0, 1.0);
+  }
+  let total = min(hw + wmax, pc.max_weight);
+  let a = select(1.0, clamp(wmax / total, 0.0, 1.0), total > 1e-6);
+  textureStore(o_hist, o, vec4f(untonemap(mix(hist, cur, a), k), total));
+}`;
+  // NVN nvnCommandBufferDownsample resolves/downsamples a source texture into the destination.  For resolution changes
+  // the hardware filters the whole source footprint; use an exact box average over each destination pixel's source
+  // rectangle (also acts as a plain 1:1 resolve when the dimensions match).
+  const BOX_DOWNSAMPLE_WGSL = `
+struct VsOut { @builtin(position) pos: vec4f };
+@vertex fn vs(@builtin(vertex_index) vi: u32) -> VsOut {
+  var p = array<vec2f, 3>(vec2f(-1.0, -1.0), vec2f(3.0, -1.0), vec2f(-1.0, 3.0));
+  var o: VsOut;
+  o.pos = vec4f(p[vi], 0.0, 1.0);
+  return o;
+}
+@group(0) @binding(0) var src_tex: texture_2d<f32>;
+@group(0) @binding(1) var<uniform> dims: vec4<u32>;
+@fragment fn fs(in: VsOut) -> @location(0) vec4f {
+  let sw = i32(dims.x); let sh = i32(dims.y); let dw = i32(dims.z); let dh = i32(dims.w);
+  let dp = vec2<i32>(in.pos.xy);
+  let x0 = clamp((dp.x * sw) / dw, 0, sw - 1);
+  let x1 = clamp(((dp.x + 1) * sw + dw - 1) / dw, x0 + 1, sw);
+  let y0 = clamp((dp.y * sh) / dh, 0, sh - 1);
+  let y1 = clamp(((dp.y + 1) * sh + dh - 1) / dh, y0 + 1, sh);
+  var acc = vec4f(0.0);
+  for (var y = y0; y < y1; y++) {
+    for (var x = x0; x < x1; x++) {
+      acc += textureLoad(src_tex, vec2<i32>(x, y), 0);
+    }
+  }
+  return acc / f32((x1 - x0) * (y1 - y0));
+}`;
   const DEPTH_COPY_WGSL = (linear) => `
 struct VsOut { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
 @vertex fn vs(@builtin(vertex_index) vi: u32) -> VsOut {
@@ -673,6 +860,8 @@ struct VsOut { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
   function getView(id, mip, mips, layer, layers, dim, fmt) {
     const rec = textures.get(id);
     if (!rec) return null;
+    rec.lastUse = presentFrame;
+    if (!rec.tex) ensureTex(rec);
     let ck = 0;
     if (!fmt) {
       // per-texture numeric key: (mip,mips,layer,layers,dim) fits a safe integer; avoids building a key string per bind
@@ -683,6 +872,7 @@ struct VsOut { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
     const key = fmt ? vkey(id, mip, mips, layer, layers, dim, fmt) : null;
     let v = fmt ? views.get(key) : null;
     if (v) return v;
+    if (!rec.tex) return null;
     const fail = () => { if (!fmt) rec.vc.set(ck, null); return null; };
     const baseMip = Math.max(0, Math.min(rec.mips - 1, mip | 0));
     const mipCount = Math.max(1, Math.min(rec.mips - baseMip, mips | 0));
@@ -882,6 +1072,14 @@ struct VsOut { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
           p.end();
           encodeDepthResolve(e, id, mip, layer);
         }
+        // Track whole-texture clears: a full clear to the same value as the resource-table mirror already holds can
+        // skip the (large) mirror copy until something actually draws into the texture.
+        const full = mip === 0 && layer === 0 && rec.mips === 1 && rec.layers === 1 && (rec.dim === '2d' || rec.dim === undefined);
+        if (full) {
+          if (pc.kind === 'c') rec.uniform = 'c:' + pc.r + ',' + pc.g + ',' + pc.b + ',' + pc.a;
+          else if (pc.kind === 'd' && pc.hd && (pc.hs || !/stencil/.test(rec.fmt || ''))) rec.uniform = 'd:' + pc.depth + ':' + (pc.hs ? pc.stencil : '');
+          else rec.uniform = null;
+        } else rec.uniform = null;
       } catch (err) { reportError('clear pass ' + key + ': ' + err); }
     }
     try { device.queue.submit([e.finish()]); } catch (err) { reportError('clear submit: ' + err); }
@@ -1258,7 +1456,19 @@ struct VsOut { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
 
   function handleTex(c) {
     const old = textures.get(c.id);
+    const newFull = !!c.full && !BLOCK_COMPRESSED.test(c.fmt);
+    // Games routinely re-declare a render target with the same id/shape/usage every frame. Keep the existing GPU
+    // texture (and its bind-group/resource-table views) instead of destroy+recreating it: less VRAM churn and no
+    // per-frame table-slot invalidation.
+    if (old && old.tex && old.w === c.w && old.h === c.h && old.d === (c.d || 1) && old.layers === c.layers &&
+        old.mips === c.mips && old.fmt === c.fmt && old.dim === c.dim && old.full === newFull) {
+      old.lastUse = presentFrame;
+      old.reused = (old.reused || 0) + 1;
+      stats.texReused = (stats.texReused || 0) + 1;
+      return;
+    }
     if (old) {
+      dirtyMirrors.delete(c.id);
       log('C2 PRESENTER: RECREATE tex ' + c.id + ' old=' + old.w + 'x' + old.h + 'x' + old.layers + ' m' + old.mips + ' ' + old.fmt + ' full=' + old.full + ' new=' + c.w + 'x' + c.h + 'x' + (c.dim === '3d' ? c.d : c.layers) + ' m' + c.mips + ' ' + c.fmt + ' full=' + !!c.full + ' at present ' + stats.presents);
       if (pass) endPass();
       submitEnc();            // flush any recorded commands that may still reference the old texture
@@ -1279,10 +1489,25 @@ struct VsOut { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
         readSnapshots.delete(k);
         if (s) device.queue.onSubmittedWorkDone().then(() => { try { s.tex.destroy(); } catch (_) {} }, () => {});
       }
-      // A resource-table slot may still reference the old view: keep it alive until the slot is updated.
-      if (!tableSlotKeys.has(c.id)) {
-        const oldTex = old.tex;
-        device.queue.onSubmittedWorkDone().then(() => { try { oldTex.destroy(); } catch (_) {} }, () => {});
+      // A resource-table slot holding the old texture's view keeps it alive until that slot is updated. Retire it into the
+      // batched slot-kill list instead of leaking it into a map that is never drained.
+      const slotKey = tableSlotKeys.get(c.id);
+      if (!old.full && slotKey === old.tkey && old.tex) retireSlotTexture(c.id, old.tkey, old.tex, old, false);
+      else if (old.tex) destroyTexLater(old.tex);
+      {
+        const sm = storageMirrors.get(c.id);
+        if (sm) {
+          storageMirrors.delete(c.id);
+          if (sm.tex) destroyTexLater(sm.tex);
+        }
+      }
+      {
+        const mm = mirrors.get(c.id);
+        if (mm) {
+          mirrors.delete(c.id);
+          if (old.full && slotKey === old.mslot && mm.tex) retireSlotTexture(c.id, old.mslot, mm.tex, old, true);
+          else if (mm.tex) destroyTexLater(mm.tex);
+        }
       }
       textures.delete(c.id);
     }
@@ -1295,26 +1520,156 @@ struct VsOut { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
       usage = GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST | GPUTextureUsage.COPY_SRC;
     }
     const depthOrLayers = c.dim === '3d' ? c.d : c.layers;
+    const desc = {
+      label: 'nvn tex ' + c.id + ' ' + c.fmt,
+      size: { width: c.w, height: c.h, depthOrArrayLayers: Math.max(1, depthOrLayers) },
+      format: c.fmt, mipLevelCount: c.mips, sampleCount: 1, dimension: c.dim, usage,
+    };
+    if (/-srgb$/.test(c.fmt) && !/^bc/.test(c.fmt)) desc.viewFormats = [c.fmt.replace(/-srgb$/, '')];
     let tex;
     try {
-      const desc = {
-        label: 'nvn tex ' + c.id + ' ' + c.fmt,
-        size: { width: c.w, height: c.h, depthOrArrayLayers: Math.max(1, depthOrLayers) },
-        format: c.fmt, mipLevelCount: c.mips, sampleCount: 1, dimension: c.dim, usage,
-      };
-      if (/-srgb$/.test(c.fmt) && !/^bc/.test(c.fmt)) desc.viewFormats = [c.fmt.replace(/-srgb$/, '')];
       tex = device.createTexture(desc);
     } catch (e) {
       reportError('createTexture ' + c.id + ' ' + c.w + 'x' + c.h + 'x' + depthOrLayers + ' ' + c.fmt + ' mips=' + c.mips + ' dim=' + c.dim + ' full=' + !!c.full + ': ' + e);
       return;
     }
-    const rec = { tex, w: c.w, h: c.h, d: c.d || 1, layers: c.layers, mips: c.mips, fmt: c.fmt, dim: c.dim, full: !!c.full && !BLOCK_COMPRESSED.test(c.fmt), gen: ++texGen, vc: new Map() };
+    const rec = { id: c.id, tex, desc, lastUse: presentFrame, w: c.w, h: c.h, d: c.d || 1, layers: c.layers, mips: c.mips, fmt: c.fmt, dim: c.dim, full: !!c.full && !BLOCK_COMPRESSED.test(c.fmt), gen: ++texGen, vc: new Map() };
     // Resource-table keys only depend on this record's immutable shape/generation: build them once here instead of
     // concatenating strings for every tableTex command (hundreds per frame in heavy scenes, almost all quick hits).
     rec.tkey = 't:' + c.id + ':' + rec.gen;
     rec.mkey = c.id + '|' + rec.w + '|' + rec.h + '|' + rec.d + '|' + rec.layers + '|' + rec.mips + '|' + rec.fmt;
     rec.mslot = 'm:' + c.id + ':' + rec.mkey;
     textures.set(c.id, rec);
+  }
+
+  function ensureTex(rec) {
+    if (rec.tex) return rec.tex;
+    try {
+      rec.tex = device.createTexture(rec.desc);
+      rec.vc = new Map();
+      rec.uniform = null;
+      stats.texRemat = (stats.texRemat || 0) + 1;
+    } catch (e) {
+      reportError('recreate texture ' + rec.id + ' ' + rec.w + 'x' + rec.h + ' ' + rec.fmt + ': ' + e);
+      rec.tex = null;
+    }
+    return rec.tex;
+  }
+  // Full-usage render targets/depth pools hold several GB of VRAM across scenes and the game rarely finalizes them.
+  // Evict allocations that have not been touched for a few hundred presented frames: a live target is referenced
+  // every frame, while an old scene's shadow cascade / screen-space buffers can be recreated empty if ever used again.
+  function evictIdleTextures() {
+    const cutoff = presentFrame - 180;
+    let evicted = 0;
+    for (const [id, rec] of textures) {
+      if (!rec.full || !rec.tex) continue;
+      if ((rec.lastUse || 0) > cutoff) continue;
+      if (dirtyMirrors.has(id)) continue;
+      // A direct resource-table binding still references this texture view; leaving it allocated is safer than
+      // invalidating the live slot (these are only a small subset of targets).
+      if (tableSlotKeys.get(id) === rec.tkey) continue;
+      const oldTex = rec.tex;
+      rec.tex = null;
+      rec.vc = new Map();
+      rec.uniform = null;
+      for (const k of Array.from(views.keys())) if (k.startsWith(id + '|')) views.delete(k);
+      for (const k of Array.from(pendingClears.keys())) if (k.startsWith(id + '|')) pendingClears.delete(k);
+      const dm = depthMirrors.get(id);
+      if (dm) { depthMirrors.delete(id); destroyTexLater(dm.tex); }
+      const sm = storageMirrors.get(id);
+      if (sm) { storageMirrors.delete(id); destroyTexLater(sm.tex); }
+      destroyTexLater(oldTex);
+      evicted++;
+    }
+    if (evicted) {
+      clearBgCache('evict idle');
+      stats.evicted = (stats.evicted || 0) + evicted;
+    }
+  }
+
+  function destroyTexLater(tex) {
+    if (!tex) return;
+    try { device.queue.onSubmittedWorkDone().then(() => { try { tex.destroy(); } catch (_) {} }, () => {}); } catch (_) {}
+  }
+  function recGpuBytes(rec) {
+    const layers = rec.dim === '3d' ? (rec.d || 1) : (rec.layers || 1);
+    return Math.max(1, Math.ceil(__nxFmtBpp(rec.fmt) * rec.w * rec.h * layers * (rec.mips > 1 ? 4 / 3 : 1)));
+  }
+  function getTableDummyView() {
+    if (!tableDummyView) {
+      const dt = device.createTexture({ label: 'nvn table dummy', size: { width: 1, height: 1, depthOrArrayLayers: 1 },
+        format: 'rgba8unorm', mipLevelCount: 1, sampleCount: 1, dimension: '2d', usage: GPUTextureUsage.TEXTURE_BINDING });
+      tableDummyView = dt.createView({ dimension: '2d', baseMipLevel: 0, mipLevelCount: 1, baseArrayLayer: 0, arrayLayerCount: 1 });
+    }
+    return tableDummyView;
+  }
+  // A texture whose view still sits in a resource-table slot cannot be freed before that slot is swapped: the slot
+  // stays busy until the GPU work that referenced it completes.  Record it and reclaim it in a batch later (one queue
+  // wait for many slots) instead of leaking every deleted texture into the table forever.
+  function retireSlotTexture(slot, oldKey, tex, rec, isMirror) {
+    if (!tex) return;
+    if (!resourceTable || tableSlotKeys.get(slot) !== oldKey) { destroyTexLater(tex); return; }
+    const prev = pendingSlotKills.get(slot);
+    if (prev) { pendingSlotKillBytes -= prev.bytes; destroyTexLater(prev.tex); }
+    const bytes = recGpuBytes(rec);
+    pendingSlotKills.set(slot, { key: oldKey, tex, bytes });
+    pendingSlotKillBytes += bytes;
+  }
+  async function flushSlotKills() {
+    if (!resourceTable || !pendingSlotKills.size) return;
+    if (pass) endPass();
+    submitEnc();
+    try { await device.queue.onSubmittedWorkDone(); } catch (e) { reportError('slot kill wait: ' + e); return; }
+    const dummy = getTableDummyView();
+    let n = 0, freed = 0;
+    for (const [slot, ent] of Array.from(pendingSlotKills)) {
+      pendingSlotKills.delete(slot); pendingSlotKillBytes -= ent.bytes;
+      if (tableSlotKeys.get(slot) === ent.key) {
+        try { resourceTable.remove(slot); } catch (_) {}
+        try {
+          resourceTable.update(slot, dummy);
+          tableSlotKeys.set(slot, 'dummy:' + slot);
+        } catch (e) {
+          stats.slotKillErr = (stats.slotKillErr || 0) + 1;
+          if (stats.slotKillErr <= 4) reportError('slot kill update ' + slot + ': ' + e);
+        }
+      }
+      try { ent.tex.destroy(); } catch (_) {}
+      n++; freed += ent.bytes;
+    }
+    stats.slotKills = (stats.slotKills || 0) + n;
+    stats.slotKillMB = (stats.slotKillMB || 0) + freed / 1048576;
+    clearBgCache('slot kill');
+  }
+  // The game finalized and released an NVN texture: free its GPU allocation (and any derived mirrors/snapshots).
+  // Resource-table slots keep their current resource until tableSet swaps it, so those allocations are retired by key.
+  function handleDelTex(c) {
+    const id = c.id | 0;
+    const rec = textures.get(id);
+    if (!rec) return;
+    if (nxDebug.trace) { stats.traceBuf = stats.traceBuf || []; stats.traceBuf.push('del' + id); }
+    textures.delete(id);
+    dirtyMirrors.delete(id);
+    for (const k of Array.from(views.keys())) if (k.startsWith(id + '|')) views.delete(k);
+    for (const k of Array.from(pendingClears.keys())) if (k.startsWith(id + '|')) pendingClears.delete(k);
+    for (const k of Array.from(readSnapshots.keys())) if (k.startsWith(id + '|')) {
+      const s = readSnapshots.get(k);
+      readSnapshots.delete(k);
+      if (s) destroyTexLater(s.tex);
+    }
+    const slotKey = tableSlotKeys.get(id);
+    const m = mirrors.get(id);
+    if (m) {
+      mirrors.delete(id);
+      if (rec.full && slotKey === rec.mslot) retireSlotTexture(id, rec.mslot, m.tex, rec, true); else destroyTexLater(m.tex);
+    }
+    const dm = depthMirrors.get(id);
+    if (dm) { depthMirrors.delete(id); destroyTexLater(dm.tex); }
+    const sm = storageMirrors.get(id);
+    if (sm) { storageMirrors.delete(id); destroyTexLater(sm.tex); }
+    if (!rec.full && slotKey === rec.tkey) retireSlotTexture(id, rec.tkey, rec.tex, rec, false); else destroyTexLater(rec.tex);
+    clearBgCache('deltex');
+    stats.deltex = (stats.deltex || 0) + 1;
   }
 
   // A GPUResourceTable slot becomes reusable only after the commands that referenced its previous content have
@@ -1328,18 +1683,24 @@ struct VsOut { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
     // recorded work that referenced it completes, so flush, remove and wait before updating (avoids failed updates and
     // validation errors from the first attempt).
     const hadPrev = tableSlotKeys.has(slot);
+    const oldKey = hadPrev ? tableSlotKeys.get(slot) : undefined;
     for (let attempt = 0; attempt < 5; attempt++) {
       if (attempt > 0 || hadPrev) {
         submitEnc();
         try { resourceTable.remove(slot); } catch (e) { /* slot may already be vacant */ }
+        const tw0 = performance.now();
         try { await device.queue.onSubmittedWorkDone(); } catch (e) {
           reportError('table wait for slot ' + slot + ': ' + e);
           return false;
         }
+        stats.tableWaits = (stats.tableWaits || 0) + 1;
+        stats.tableWaitMs = (stats.tableWaitMs || 0) + (performance.now() - tw0);
       }
       try {
         resourceTable.update(slot, resource);
         tableSlotKeys.set(slot, key);
+        const pend = pendingSlotKills.get(slot);
+        if (pend) { pendingSlotKills.delete(slot); pendingSlotKillBytes -= pend.bytes; destroyTexLater(pend.tex); }
         if (kind === 't') stats.tableTex++; else stats.tableSmp++;
         if ((attempt > 0 || hadPrev) && stats.tableRecycles !== undefined && stats.tableRecycles < 8) {
           stats.tableRecycles++;
@@ -1359,6 +1720,7 @@ struct VsOut { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
     if (!resourceTable) return true;
     const rec = textures.get(c.id);
     if (!rec || c.id >= 61440) return true;
+    rec.lastUse = presentFrame;
     syncStorageMirror(c.id | 0);
     const dim = c.dim || '2d';
     if (!rec.full) {
@@ -1372,6 +1734,7 @@ struct VsOut { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
     if (!resourceTable) return;
     const rec = textures.get(c.id);
     if (!rec) return;
+    rec.lastUse = presentFrame;
     syncStorageMirror(c.id | 0);
     if (c.id >= 61440) { reportError('table texture id ' + c.id + ' collides with sampler slots'); return; }
     const dim = c.dim || '2d';
@@ -1380,14 +1743,23 @@ struct VsOut { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
       if (dim === 'cube') { if (rec.layers < 6) return; layers = 6; }
       const view = getView(c.id, 0, rec.mips, 0, layers, dim);
       if (!view) return;
-      await tableSet(c.id, view, rec.tkey, 't');
+      const ok = await tableSet(c.id, view, rec.tkey, 't');
+      if (!ok) return;
+      // A texture reused as a non-full texture may still have an old full-usage mirror bound in this slot.
+      const oldM = mirrors.get(c.id);
+      if (oldM) {
+        mirrors.delete(c.id);
+        try { oldM.tex.destroy(); } catch (_) {}
+      }
       return;
     }
-    // full-usage texture (render target): mirror it into a sample-only texture for the resource table
+    // Full-usage textures can have RENDER_ATTACHMENT/STORAGE usage, which Dawn's resource table rejects
+    // (Update requires TextureUsage::TextureBinding); expose a sample-only mirror and keep it in sync.
     const mkey = rec.mkey;
     let m = mirrors.get(c.id);
-    let created = false;
+    let created = false, oldM = null;
     if (!m || m.key !== mkey) {
+      oldM = m || null;
       const size = rec.dim === '3d' ? { width: rec.w, height: rec.h, depthOrArrayLayers: rec.d }
                                      : { width: rec.w, height: rec.h, depthOrArrayLayers: Math.max(1, rec.layers) };
       let texM;
@@ -1400,41 +1772,81 @@ struct VsOut { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
         texM = device.createTexture(descM);
       } catch (e) { reportError('mirror create ' + c.id + ' ' + rec.fmt + ': ' + e); return; }
       let v;
+      const layerCount = dim === 'cube' ? 6 : 1;
       try {
-        const layerCount = dim === 'cube' ? 6 : dim === '3d' ? 1 : 1;
         v = texM.createView({ dimension: dim, baseMipLevel: 0, mipLevelCount: rec.mips, baseArrayLayer: 0, arrayLayerCount: layerCount });
       } catch (e) { reportError('mirror view ' + c.id + ' dim=' + dim + ': ' + e); return; }
-      m = { key: mkey, tex: texM, view: v };
+      m = { key: mkey, tex: texM, view: v, w: rec.w, h: rec.h,
+            layers: Math.max(1, rec.dim === '3d' ? rec.d : rec.layers), mips: Math.max(1, rec.mips), fmt: rec.fmt, lastUse: presentFrame };
       mirrors.set(c.id, m);
       stats.mirrors++;
       created = true;
       const ok = await tableSet(c.id, m.view, rec.mslot, 't');
-      if (!ok) return;
+      if (!ok) { if (oldM) mirrors.set(c.id, oldM); else mirrors.delete(c.id); return; }
+      if (oldM) { try { oldM.tex.destroy(); } catch (_) {} }
     } else {
       const ok = await tableSet(c.id, m.view, rec.mslot, 't');
       if (!ok) return;
     }
-    // A freshly created mirror is copied once; afterwards only render-target updates (`cp`) refresh it.  A plain pool
-    // re-registration of the same texture left the mirror's content untouched, so skip the copy loop.
-    if (!created && !c.cp) return;
-    // refresh the mirror content from the full texture (queued before the draw that needs it)
+    // Defer the mirror copy until a resource-table draw/dispatch actually needs it: multiple render-target updates
+    // between samples coalesce into one copy, and targets that are never sampled through the table are not copied at all.
+    rec.lastUse = presentFrame;
+    m.lastUse = presentFrame;
+    m.cpCount = (m.cpCount || 0) + 1;
+    if (created || c.cp) {
+      if (created) m.mirroredUniform = null;
+      m.dirty = true;
+      dirtyMirrors.add(c.id);
+    }
+  }
+
+  // Copy all dirty resource-table mirrors from their render-target textures. Runs before a draw/dispatch that uses the
+  // resource table; clears are flushed first so the copies see up-to-date contents.
+  function flushDirtyMirrors() {
+    if (!dirtyMirrors.size) return;
     if (pass) endPass();
-    ensureEnc();
-    try {
-      const layers = Math.max(1, rec.layers), mips = Math.max(1, rec.mips);
-      for (let mip = 0; mip < mips; mip++) {
-        const mw = Math.max(1, rec.w >> mip), mh = Math.max(1, rec.h >> mip);
-        if (rec.dim === '3d') {
-          const md = Math.max(1, rec.d >> mip);
-          enc.copyTextureToTexture({ texture: rec.tex, mipLevel: mip, origin: { x: 0, y: 0, z: 0 } },
-            { texture: m.tex, mipLevel: mip, origin: { x: 0, y: 0, z: 0 } }, { width: mw, height: mh, depthOrArrayLayers: md });
-        } else {
-          for (let layer = 0; layer < layers; layer++)
-            enc.copyTextureToTexture({ texture: rec.tex, mipLevel: mip, origin: { x: 0, y: 0, z: layer } },
-              { texture: m.tex, mipLevel: mip, origin: { x: 0, y: 0, z: layer } }, { width: mw, height: mh, depthOrArrayLayers: 1 });
-        }
+    if (pendingClears.size) flushPendingClears();
+    for (const id of Array.from(dirtyMirrors)) {
+      dirtyMirrors.delete(id);
+      const rec = textures.get(id);
+      const m = mirrors.get(id);
+      if (!rec || !m || !m.dirty) continue;
+      m.dirty = false;
+      if (!rec.tex || !m.tex) continue;
+      m.lastUse = presentFrame;
+      // A full clear to the same value the mirror already holds leaves the mirror identical: skip the copy.
+      if (rec.uniform != null && rec.uniform === m.mirroredUniform) {
+        const bppS = __nxFmtBpp(rec.fmt);
+        const skip = rec.w * rec.h * Math.max(1, rec.layers) * bppS * (rec.mips > 1 ? 4 / 3 : 1);
+        stats.mirrorSkipBytes = (stats.mirrorSkipBytes || 0) + skip;
+        m.skipCount = (m.skipCount || 0) + 1;
+        continue;
       }
-    } catch (e) { reportError('mirror copy ' + c.id + ': ' + e); }
+      ensureEnc();
+      try {
+        const layers = Math.max(1, rec.layers), mips = Math.max(1, rec.mips);
+        const bpp = __nxFmtBpp(rec.fmt);
+        let copyBytes = 0;
+        for (let mip = 0; mip < mips; mip++) {
+          const mw = Math.max(1, rec.w >> mip), mh = Math.max(1, rec.h >> mip);
+          if (rec.dim === '3d') {
+            const md = Math.max(1, rec.d >> mip);
+            enc.copyTextureToTexture({ texture: rec.tex, mipLevel: mip, origin: { x: 0, y: 0, z: 0 } },
+              { texture: m.tex, mipLevel: mip, origin: { x: 0, y: 0, z: 0 } }, { width: mw, height: mh, depthOrArrayLayers: md });
+            copyBytes += mw * mh * md * bpp;
+          } else {
+            for (let layer = 0; layer < layers; layer++)
+              enc.copyTextureToTexture({ texture: rec.tex, mipLevel: mip, origin: { x: 0, y: 0, z: layer } },
+                { texture: m.tex, mipLevel: mip, origin: { x: 0, y: 0, z: layer } }, { width: mw, height: mh, depthOrArrayLayers: 1 });
+            copyBytes += mw * mh * layers * bpp;
+          }
+        }
+        stats.mirrorCopyBytes = (stats.mirrorCopyBytes || 0) + copyBytes;
+        stats.mirrorCopies = (stats.mirrorCopies || 0) + 1;
+        m.copyBytes = (m.copyBytes || 0) + copyBytes;
+        m.mirroredUniform = rec.uniform;
+      } catch (e) { reportError('mirror copy ' + id + ': ' + e); }
+    }
   }
 
   async function handleTableSmp(c) {
@@ -1447,6 +1859,8 @@ struct VsOut { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
   function handleUpload(c, bin) {
     const rec = textures.get(c.id);
     if (!rec) { reportError('upload to missing texture ' + c.id); return; }
+    rec.lastUse = presentFrame;
+    if (!ensureTex(rec)) return;
     flushPendingClears(c.id);
     if (c.off + c.len > bin.byteLength) { reportError('upload out of bounds for texture ' + c.id); return; }
     const data = binU8(bin, c.off, c.len).slice();
@@ -1461,6 +1875,7 @@ struct VsOut { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
       device.queue.writeTexture(
         { texture: rec.tex, mipLevel: c.mip, origin: { x: 0, y: 0, z: 0 } }, data, layout,
         { width: cw, height: ch, depthOrArrayLayers });
+      rec.uniform = null;
       stats.uploads++;
       stats.uploadBytes += c.len;
       if (stats.uploads <= 4) log('C2 PRESENTER: upload tex ' + c.id + ' mip ' + c.mip + ' ' + c.w + 'x' + c.h + ' layers=' + c.layers + ' d=' + c.d + ' fmt=' + rec.fmt + ' bytes=' + c.len + ' bpr=' + c.bpr + ' rpi=' + c.rpi);
@@ -1472,6 +1887,8 @@ struct VsOut { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
   function handleWriteTex(c, bin) {
     const rec = textures.get(c.id);
     if (!rec) { reportError('writetex missing texture ' + c.id); return; }
+    rec.lastUse = presentFrame;
+    if (!ensureTex(rec)) return;
     if (c.off + c.len > bin.byteLength) { reportError('writetex out of bounds tex ' + c.id); return; }
     const key = vkey(c.id, c.mip, 1, c.z, 1, '2d');
     if (pass && passViewKeys.has(key)) { endPass(); submitEnc(); }
@@ -1481,6 +1898,7 @@ struct VsOut { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
         { texture: rec.tex, mipLevel: c.mip, origin: { x: c.x | 0, y: c.y | 0, z: c.z | 0 } }, data,
         { offset: 0, bytesPerRow: c.bpr, rowsPerImage: c.rpi },
         { width: c.w, height: c.h, depthOrArrayLayers: c.layers });
+      rec.uniform = null;
       stats.writetex = (stats.writetex || 0) + 1;
       if (!stats.writetexLogged) { stats.writetexLogged = true; log('C2 PRESENTER: writetex first tex ' + c.id + ' mip ' + c.mip + ' origin ' + c.x + ',' + c.y + ',' + c.z + ' ' + c.w + 'x' + c.h + ' bpr=' + c.bpr + ' rpi=' + c.rpi + ' bytes=' + c.len); }
     } catch (e) {
@@ -1492,6 +1910,10 @@ struct VsOut { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
   function handleCopyTex(c) {
     const srec = textures.get(c.src), drec = textures.get(c.dst);
     if (!srec || !drec) return;
+    srec.lastUse = presentFrame; drec.lastUse = presentFrame;
+    srec.usedCopySrc = (srec.usedCopySrc || 0) + 1; drec.usedCopyDst = (drec.usedCopyDst || 0) + 1;
+    drec.uniform = null;
+    if (!ensureTex(srec) || !ensureTex(drec)) return;
     flushPendingClears(c.src);
     flushPendingClears(c.dst);
     if (pass) endPass();
@@ -1517,6 +1939,8 @@ struct VsOut { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
   function handleCopyTexRs(c) {
     const srec = textures.get(c.src), drec = textures.get(c.dst);
     if (!srec || !drec) { reportError('copytexrs missing texture ' + c.src + '->' + c.dst); return; }
+    srec.lastUse = presentFrame; drec.lastUse = presentFrame;
+    drec.uniform = null;
     if (pass) endPass();
     ensureEnc();
     const sampler = getSampler(c.linear ? ['linear', 'linear', 'nearest', 'clamp-to-edge', 'clamp-to-edge', 'clamp-to-edge', 0, 32, 1, 'none']
@@ -1559,19 +1983,218 @@ struct VsOut { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
     if (!stats.copyRsSeen.has(ck) && stats.copyRsSeen.size < 16) { stats.copyRsSeen.add(ck); log('C2 PRESENTER: copytexrs ' + ck); }
   }
 
+  // NVN nvnCommandBufferDownsample: resolve/downsample a source texture into the destination (box-filtered when the
+  // dimensions differ).  Used by the game for small reduced-resolution targets (e.g. the 16x16 auto-exposure source);
+  // without it those render targets stay zero and auto-exposure pins to its darkest value.
+  function handleDownsample(c) {
+    const srec = textures.get(c.src), drec = textures.get(c.dst);
+    if (!srec || !drec) { reportError('downsample missing texture ' + c.src + '->' + c.dst); return; }
+    srec.lastUse = presentFrame; drec.lastUse = presentFrame;
+    drec.uniform = null;
+    const smip = c.smip | 0, dmip = c.dmip | 0;
+    const smw = Math.max(1, srec.w >> smip), smh = Math.max(1, srec.h >> smip);
+    const dw = Math.max(1, drec.w >> dmip), dh = Math.max(1, drec.h >> dmip);
+    const slayer = c.slayer | 0, dlayer = c.dlayer | 0;
+    const layers = Math.max(1, Math.min(srec.dim === '3d' ? 1 : (srec.layers || 1), drec.dim === '3d' ? 1 : (drec.layers || 1)));
+    const depthSrc = /^depth/.test(srec.fmt || ''), depthDst = /^depth/.test(drec.fmt || '');
+    const boxFmt = !depthSrc && !depthDst && !/uint|sint/.test(drec.fmt || '') && smw >= dw && smh >= dh;
+    const boxPipe = boxFmt ? getBoxDownsamplePipeline(drec.fmt) : null;
+    if (!boxPipe) {
+      // Fallback: bilinear/nearest scaled blit via the copy-resize path.
+      handleCopyTexRs({ src: c.src, dst: c.dst, smip, dmip, slayer, dlayer, sx: 0, sy: 0, sw: smw, sh: smh,
+        dx: 0, dy: 0, dw, dh, layers, linear: 1, mx: 0, my: 0 });
+      stats.downsamples = (stats.downsamples || 0) + 1;
+      return;
+    }
+    flushPendingClears(c.src);
+    flushPendingClears(c.dst);
+    if (pass) endPass();
+    ensureEnc();
+    const dimsBuf = makeBuffer(new Uint32Array([smw, smh, dw, dh]), GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST, 16);
+    let done = 0;
+    for (let layer = 0; layer < layers; layer++) {
+      const sv = getView(c.src, smip, 1, slayer + layer, 1, '2d');
+      const dv = getView(c.dst, dmip, 1, dlayer + layer, 1, '2d');
+      if (!sv || !dv) { reportError('downsample views ' + c.src + '->' + c.dst); break; }
+      try {
+        const bg = device.createBindGroup({ layout: boxPipe.getBindGroupLayout(0),
+          entries: [{ binding: 0, resource: sv }, { binding: 1, resource: { buffer: dimsBuf } }] });
+        const rp = enc.beginRenderPass({ colorAttachments: [{ view: dv, loadOp: 'clear', storeOp: 'store', clearValue: { r: 0, g: 0, b: 0, a: 0 } }] });
+        rp.setPipeline(boxPipe);
+        rp.setBindGroup(0, bg);
+        rp.draw(3, 1, 0, 0);
+        rp.end();
+        done++;
+      } catch (e) {
+        stats.downsampleErr = (stats.downsampleErr || 0) + 1;
+        if (stats.downsampleErr <= 4) reportError('downsample pass ' + c.src + '->' + c.dst + ': ' + e);
+        break;
+      }
+    }
+    stats.downsamples = (stats.downsamples || 0) + (done ? 1 : 0);
+    if (nxDebug.trace) { stats.traceBuf = stats.traceBuf || []; stats.traceBuf.push('ds' + c.src + '>' + c.dst); }
+    const ck = 'ds ' + c.src + '->' + c.dst + ' ' + smw + 'x' + smh + '->' + dw + 'x' + dh + ' mip' + smip + '->' + dmip + ' layers=' + layers + ' fmt=' + drec.fmt;
+    if (!stats.downsampleSeen) stats.downsampleSeen = new Set();
+    if (!stats.downsampleSeen.has(ck) && stats.downsampleSeen.size < 12) { stats.downsampleSeen.add(ck); log('C2 PRESENTER: downsample ' + ck); }
+  }
+
   // DLSS evaluation fallback: upsample the requested input colour region into the output region (bilinear blit).  The
   // native backend runs a temporal upscaler here; for the web backend the important part is producing the output image
   // in the same pass order (the renderer's later passes consume it).
+  function runTaau(c, srec, drec, smip, smw, smh, dmip) {
+    const cw = c.sw | 0, ch = c.sh | 0, ow = c.dw | 0, oh = c.dh | 0;
+    if (!(cw > 0 && ch > 0 && ow > 0 && oh > 0)) return false;
+    const pipe = getCopyBlitPipeline(drec.fmt);
+    const colorView = getView(c.src, smip, 1, c.slayer | 0, 1, '2d');
+    const outView = getView(c.dst, dmip, 1, c.dlayer | 0, 1, '2d');
+    if (!pipe || !colorView || !outView) return false;
+    const nf = c.nf | 0, mvLow = (nf & 2) !== 0;
+    // depth input
+    let depView = null, depBase = [c.sx | 0, c.sy | 0], depRatio = [1, 1];
+    if (c.did !== undefined) {
+      const rec = textures.get(c.did | 0);
+      if (rec) {
+        const mip = c.dm | 0, lay = c.dl | 0;
+        const isDepth = /^depth/.test(rec.fmt || '');
+        const v = isDepth ? getDepthMirrorView(c.did | 0, mip, 1, lay, 1, '2d', true) : getView(c.did | 0, mip, 1, lay, 1, '2d');
+        if (v) {
+          depView = v;
+          const iw = Math.max(1, rec.w >> mip), ih = Math.max(1, rec.h >> mip);
+          const bx = Math.floor(c.dbx || 0), by = Math.floor(c.dby || 0);
+          depBase = [bx, by];
+          depRatio = [Math.max(0, Math.min(c.dbw | 0, iw - bx) / Math.max(1, cw)),
+                      Math.max(0, Math.min(c.dbh | 0, ih - by) / Math.max(1, ch))];
+        }
+      }
+    }
+    if (!depView) { depView = colorView; depBase = [c.sx | 0, c.sy | 0]; depRatio = [1, 1]; }
+    // motion input
+    let motView = taauZeroView, motBase = [0, 0], motRatio = [0, 0], motScale = [0, 0];
+    const mvPerW = mvLow ? cw : ow, mvPerH = mvLow ? ch : oh;
+    if (c.mid !== undefined) {
+      const rec = textures.get(c.mid | 0);
+      if (rec) {
+        const mip = c.mm | 0, lay = c.ml | 0;
+        const v = getView(c.mid | 0, mip, 1, lay, 1, '2d');
+        if (v) {
+          motView = v;
+          const iw = Math.max(1, rec.w >> mip), ih = Math.max(1, rec.h >> mip);
+          const bx = Math.floor(c.mbx || 0), by = Math.floor(c.mby || 0);
+          motBase = [bx, by];
+          motRatio = [Math.max(0, Math.min(c.mbw | 0, iw - bx) / Math.max(1, mvPerW)),
+                      Math.max(0, Math.min(c.mbh | 0, ih - by) / Math.max(1, mvPerH))];
+          motScale = [(c.mvsx || 0) / Math.max(1, mvPerW), (c.mvsy || 0) / Math.max(1, mvPerH)];
+        }
+      }
+    }
+    // bias mask input
+    let maskView = taauZeroView, maskBase = [0, 0], maskRatio = [0, 0], hasMask = false;
+    if (c.kid !== undefined) {
+      const rec = textures.get(c.kid | 0);
+      if (rec) {
+        const mip = c.km | 0, lay = c.kl | 0;
+        const v = getView(c.kid | 0, mip, 1, lay, 1, '2d');
+        if (v) {
+          hasMask = true; maskView = v;
+          const iw = Math.max(1, rec.w >> mip), ih = Math.max(1, rec.h >> mip);
+          const bx = Math.floor(c.kbx || 0), by = Math.floor(c.kby || 0);
+          maskBase = [bx, by];
+          maskRatio = [Math.max(0, Math.min(c.kbw | 0, iw - bx) / Math.max(1, cw)),
+                       Math.max(0, Math.min(c.kbh | 0, ih - by) / Math.max(1, ch))];
+        }
+      }
+    }
+    // history ping-pong
+    const net = c.net | 0;
+    let st = taauHist.get(net);
+    if (!st || st.w !== ow || st.h !== oh) {
+      if (st) { for (const t of st.texs) destroyTexLater(t); }
+      const texs = [], views = [];
+      for (let i = 0; i < 2; i++) {
+        const t = device.createTexture({ label: 'nvn taau history ' + i, size: { width: ow, height: oh, depthOrArrayLayers: 1 },
+          format: 'rgba16float', mipLevelCount: 1, sampleCount: 1, dimension: '2d',
+          usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.COPY_SRC });
+        texs.push(t);
+        views.push(t.createView({ dimension: '2d', baseMipLevel: 0, mipLevelCount: 1, baseArrayLayer: 0, arrayLayerCount: 1 }));
+      }
+      st = { w: ow, h: oh, texs, views, cur: 0, valid: false, prevJ: [0, 0] };
+      taauHist.set(net, st);
+    }
+    const reset = !!c.reset || !st.valid;
+    const jx = c.jx || 0, jy = c.jy || 0;
+    let mvOff = [0, 0];
+    if ((nf & 4) !== 0 && st.valid) mvOff = [(jx - st.prevJ[0]) / Math.max(1, cw), (jy - st.prevJ[1]) / Math.max(1, ch)];
+    const u32 = new Uint32Array(28), f32 = new Float32Array(u32.buffer);
+    f32[0] = cw; f32[1] = ch; f32[2] = c.sx | 0; f32[3] = c.sy | 0; f32[4] = ow; f32[5] = oh; f32[6] = jx; f32[7] = jy;
+    f32[8] = motScale[0]; f32[9] = motScale[1]; f32[10] = mvOff[0]; f32[11] = mvOff[1];
+    f32[12] = depBase[0]; f32[13] = depBase[1]; f32[14] = depRatio[0]; f32[15] = depRatio[1];
+    f32[16] = motBase[0]; f32[17] = motBase[1]; f32[18] = motRatio[0]; f32[19] = motRatio[1];
+    f32[20] = maskBase[0]; f32[21] = maskBase[1]; f32[22] = maskRatio[0]; f32[23] = maskRatio[1];
+    u32[24] = (reset ? 1 : 0) | ((nf & 8) ? 2 : 0) | (!mvLow ? 4 : 0) | (hasMask ? 8 : 0);
+    f32[25] = 12.0;
+    device.queue.writeBuffer(taauUniform, 0, u32);
+    const srcIdx = st.cur, dstIdx = st.cur ^ 1;
+    let bg;
+    try {
+      bg = device.createBindGroup({ layout: taauBgl, entries: [
+        { binding: 0, resource: { buffer: taauUniform } },
+        { binding: 1, resource: colorView },
+        { binding: 2, resource: st.views[srcIdx] },
+        { binding: 3, resource: taauSampler },
+        { binding: 4, resource: depView },
+        { binding: 5, resource: motView },
+        { binding: 6, resource: maskView },
+        { binding: 7, resource: st.views[dstIdx] },
+      ] });
+    } catch (e) { throw new Error('taau bind group: ' + e); }
+    const cp = enc.beginComputePass();
+    cp.setPipeline(taauPipe);
+    cp.setBindGroup(0, bg);
+    cp.dispatchWorkgroups(Math.ceil(ow / 8), Math.ceil(oh / 8), 1);
+    cp.end();
+    device.queue.writeBuffer(blitRectBuf, 0, new Float32Array([0, 0, 1, 1]));
+    const outBg = device.createBindGroup({ layout: pipe.getBindGroupLayout(0), entries: [
+      { binding: 0, resource: st.views[dstIdx] }, { binding: 1, resource: blitSampler }, { binding: 2, resource: { buffer: blitRectBuf } }] });
+    const rp = enc.beginRenderPass({ colorAttachments: [{ view: outView, loadOp: 'load', storeOp: 'store' }] });
+    rp.setViewport(c.dx, c.dy, c.dw, c.dh, 0, 1);
+    rp.setScissorRect(c.dx, c.dy, c.dw, c.dh);
+    rp.setPipeline(pipe); rp.setBindGroup(0, outBg); rp.draw(3, 1, 0, 0); rp.end();
+    st.cur = dstIdx; st.valid = true; st.prevJ = [jx, jy];
+    stats.taau = (stats.taau || 0) + 1;
+    return true;
+  }
+
   function handleDlss(c) {
     const srec = textures.get(c.src), drec = textures.get(c.dst);
     if (!srec || !drec) { reportError('dlss missing texture ' + c.src + '->' + c.dst); return; }
+    srec.lastUse = presentFrame; drec.lastUse = presentFrame;
+    drec.uniform = null;
     flushPendingClears(c.src);
     flushPendingClears(c.dst);
     if (pass) endPass();
     ensureEnc();
     const smip = c.smip | 0, dmip = c.dmip | 0;
     const smw = Math.max(1, srec.w >> smip), smh = Math.max(1, srec.h >> smip);
-    const u0 = c.sx / smw, v0 = c.sy / smh, u1 = (c.sx + c.sw) / smw, v1 = (c.sy + c.sh) / smh;
+    let done = false;
+    if (taauPipe && taauBgl && !nxDebug.noTaau) {
+      try { done = runTaau(c, srec, drec, smip, smw, smh, dmip); }
+      catch (e) {
+        stats.taauErr = (stats.taauErr || 0) + 1;
+        if (stats.taauErr <= 4) reportError('taau pass ' + c.src + '->' + c.dst + ': ' + e);
+        done = false;
+      }
+    }
+    if (done) {
+      stats.dlss = (stats.dlss || 0) + 1;
+      if (nxDebug.trace) { stats.traceBuf = stats.traceBuf || []; stats.traceBuf.push('dlss' + c.src + '>' + c.dst); }
+      if (!stats.taauSeen) stats.taauSeen = new Set();
+      const ck = c.src + '->' + c.dst + ' ' + c.sw + 'x' + c.sh + '->' + c.dw + 'x' + c.dh + ' mip' + smip + '->' + dmip + ' dstfmt=' + drec.fmt;
+      if (!stats.taauSeen.has(ck) && stats.taauSeen.size < 8) { stats.taauSeen.add(ck); log('C2 PRESENTER: taau ' + ck + ' nf=' + (c.nf | 0) + ' mv=' + (c.mid !== undefined) + ' dp=' + (c.did !== undefined) + ' mk=' + (c.kid !== undefined)); }
+      return;
+    }
+    // Fallback: bilinear upscale with jitter-compensated sampling positions.
+    const jxo = (c.jx || 0) / smw, jyo = (c.jy || 0) / smh;
+    const u0 = c.sx / smw + jxo, v0 = c.sy / smh + jyo, u1 = (c.sx + c.sw) / smw + jxo, v1 = (c.sy + c.sh) / smh + jyo;
     const rectBuf = makeBuffer(new Float32Array([u0, v0, u1, v1]), GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST, 16);
     const sampler = getSampler(['linear', 'linear', 'nearest', 'clamp-to-edge', 'clamp-to-edge', 'clamp-to-edge', 0, 32, 1, 'none']);
     const pipe = getCopyBlitPipeline(drec.fmt);
@@ -1597,6 +2220,7 @@ struct VsOut { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
   }
 
   function handleColClear(c) {
+    { const r0 = textures.get(c.id); if (r0) r0.usedColClear = (r0.usedColClear || 0) + 1; }
     if (nxDebug.trace) { stats.traceBuf = stats.traceBuf || []; stats.traceBuf.push('clr' + c.id + 'm' + (c.mip|0) + 'l' + (c.layer|0)); }
     const layers = Math.max(1, c.layers | 0);
     for (let i = 0; i < layers; i++) {
@@ -1606,6 +2230,7 @@ struct VsOut { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
     }
   }
   function handleDepthClear(c) {
+    { const r0 = textures.get(c.id); if (r0) r0.usedDepthClear = (r0.usedDepthClear || 0) + 1; }
     const key = vkey(c.id, c.mip, 1, c.layer, 1, '2d');
     if (pass && passViewKeys.has(key)) { endPass(); submitEnc(); }
     pendingClears.set(key, { kind: 'd', depth: c.depth, stencil: c.stencil, hd: !!c.hd, hs: !!c.hs });
@@ -1622,6 +2247,38 @@ struct VsOut { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
   }
 
   function arenaRound(n, a) { return Math.ceil(n / a) * a; }
+  function prepareBlobBuffer(bin) {
+    curBlobRec = null;
+    if (!bin || !bin.byteLength) return;
+    const len = bin.byteLength;
+    const need = len + 4;
+    const slot = curArenaSlot;
+    let rec = blobRing[slot];
+    const shrink = rec && rec.cap > need * 1.6 + (4 << 20);
+    if (!rec || rec.cap < need || shrink) {
+      const cap = Math.max(4 << 20, arenaRound(need + (2 << 20), 1 << 20));
+      try {
+        const buf = device.createBuffer({ label: 'nvn batch blob ' + cap, size: cap, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.VERTEX | GPUBufferUsage.INDEX });
+        if (rec) { try { rec.buf.destroy(); } catch (_) {} }
+        rec = blobRing[slot] = { buf, cap };
+        stats.blobGrows = (stats.blobGrows || 0) + 1;
+      } catch (e) { reportError('blob buffer ' + cap + ': ' + e); blobRing[slot] = null; return; }
+    }
+    try {
+      const view = binU8(bin, 0, len);
+      const main = len & ~3;
+      if (main > 0) device.queue.writeBuffer(rec.buf, 0, view, 0, main);
+      if (len > main) {
+        blobTail4.fill(0);
+        for (let i = main; i < len; i++) blobTail4[i - main] = view[i];
+        device.queue.writeBuffer(rec.buf, main, blobTail4, 0, 4);
+      }
+      curBlobRec = rec;
+      stats.blobUpBytes = (stats.blobUpBytes || 0) + len;
+      stats.arenaUpBytes = (stats.arenaUpBytes || 0) + len;
+    } catch (e) { reportError('blob write: ' + e); curBlobRec = null; }
+  }
+
   function arenaEstimate(cmds) {
     let need = 0, needVb = 0;
     const pad = (x) => arenaRound(x, 256);
@@ -1634,8 +2291,13 @@ struct VsOut { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
         need += pad(b.sread ? 65536 : len + 256);
       }
       if (c.op === 'draw') {
-        for (const vb of (c.vb || [])) needVb += pad(vb.len + 256);
-        if (c.ib) needVb += pad(c.ib.len + 256);
+        if (!curBlobRec) {
+          for (const vb of (c.vb || [])) needVb += pad(vb.len + 256);
+          if (c.ib) needVb += pad(c.ib.len + 256);
+        } else {
+          for (const vb of (c.vb || [])) if ((vb.off & 3) !== 0) needVb += pad(vb.len + 256);
+          if (c.ib && (c.ib.off % (c.ib.fmt === 'uint32' ? 4 : 2)) !== 0) needVb += pad(c.ib.len + 256);
+        }
       }
     }
     return { main: need, vb: needVb };
@@ -1729,7 +2391,7 @@ struct VsOut { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
     if (rec && rec.cap < size) {
       if (pass) endPass();
       ensureEnc();
-      const newCap = Math.max(size, rec.cap * 2, 65536);
+      const newCap = Math.max(size, rec.cap * 2, 256);
       const nb = device.createBuffer({ label: 'nvn ssbo grow ' + key, size: newCap, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC });
       try { enc.copyBufferToBuffer(rec.buf, 0, nb, 0, rec.cap); } catch (e) { reportError('ssbo grow copy ' + key + ': ' + e); }
       encBuffers.push(rec.buf);
@@ -1738,7 +2400,7 @@ struct VsOut { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
       gbufs.set(key, rec);
     }
     if (!rec) {
-      const cap = Math.max(size, 65536);
+      const cap = Math.max(size, 256);
       const buf = device.createBuffer({ label: 'nvn ssbo ' + key, size: cap, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC });
       rec = { buf, cap };
       gbufs.set(key, rec);
@@ -1775,6 +2437,7 @@ struct VsOut { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
   function ensureDepthMirror(id) {
     const trec = textures.get(id);
     if (!trec) return null;
+    trec.lastUse = presentFrame;
     let m = depthMirrors.get(id);
     const mkey = trec.w + 'x' + trec.h + 'x' + trec.d + 'x' + trec.layers + 'x' + trec.mips + '|' + trec.dim;
     if (m && m.key === mkey) return m;
@@ -1846,6 +2509,22 @@ struct VsOut { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
     mirrorBlitPipes.set(key, p);
     return p;
   }
+  function getBoxDownsamplePipeline(dstFmt) {
+    const key = 'box|' + dstFmt;
+    let p = mirrorBlitPipes.get(key);
+    if (p !== undefined) return p;
+    try {
+      const mod = device.createShaderModule({ label: 'nvn box downsample ' + dstFmt, code: BOX_DOWNSAMPLE_WGSL });
+      p = device.createRenderPipeline({
+        label: 'nvn box downsample ' + dstFmt, layout: 'auto',
+        vertex: { module: mod, entryPoint: 'vs' },
+        fragment: { module: mod, entryPoint: 'fs', targets: [{ format: dstFmt }] },
+        primitive: { topology: 'triangle-list' },
+      });
+    } catch (e) { reportError('box downsample pipeline ' + dstFmt + ': ' + e); p = null; }
+    mirrorBlitPipes.set(key, p);
+    return p;
+  }
   function getDepthCopyPipeline(dstFmt, linear) {
     const key = 'd|' + dstFmt + '|' + (linear ? 1 : 0);
     let p = mirrorBlitPipes.get(key);
@@ -1883,6 +2562,8 @@ struct VsOut { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
   function getStorageMirror(id, mirrorFmt, mip, layer, dim) {
     const trec = textures.get(id);
     if (!trec) return null;
+    trec.lastUse = presentFrame;
+    trec.usedStorage = (trec.usedStorage || 0) + 1;
     let m = storageMirrors.get(id);
     const mkey = mirrorFmt + '|' + trec.w + 'x' + trec.h + 'x' + trec.d + 'x' + trec.layers + 'x' + trec.mips + '|' + trec.dim;
     if (!m || m.key !== mkey) {
@@ -1936,6 +2617,8 @@ struct VsOut { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
       if (mip < 0 || mip >= m.mips || mip >= (trec.mips || 1)) continue;
       for (let layer = 0; layer < layers; layer++) {
         let sv, dv;
+        trec.lastUse = presentFrame;
+        if (!ensureTex(trec)) return;
         try {
           sv = m.tex.createView({ dimension: '2d', baseMipLevel: mip, mipLevelCount: 1, baseArrayLayer: layer, arrayLayerCount: 1 });
           dv = trec.tex.createView({ dimension: '2d', baseMipLevel: mip, mipLevelCount: 1, baseArrayLayer: layer, arrayLayerCount: 1 });
@@ -1990,6 +2673,8 @@ struct VsOut { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
         readSnapshots.set(k, s);
         if ((stats.readSnapshots || 0) < 4) { stats.readSnapshots = (stats.readSnapshots || 0) + 1; log('C2 PRESENTER: read snapshot tex ' + k + ' ' + rec.fmt + ' ' + mw + 'x' + mh); }
       }
+      if (!ensureTex(rec)) continue;
+      rec.lastUse = presentFrame;
       if (pass) endPass();
       ensureEnc();
       try {
@@ -2203,6 +2888,7 @@ struct VsOut { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
       }
     }
     for (const bd of binds) if (bd && bd.id !== undefined) flushPendingClears(bd.id | 0);
+    if (rec.rt && dirtyMirrors.size) flushDirtyMirrors();
     if (pass) endPass();
     ensureEnc();
     prepareReadSnapshots(binds);
@@ -2216,8 +2902,10 @@ struct VsOut { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
       }
     }
     if (!br.err) {
-      for (const bd of binds) if (bd && bd.mir && bd.wr && bd.id !== undefined) {
-        const m = storageMirrors.get(bd.id | 0); if (m) { m.dirty = true; m.dirtyMips.add(bd.mip | 0); }
+      for (const bd of binds) if (bd && bd.wr && bd.id !== undefined) {
+        const id0 = bd.id | 0;
+        if (bd.mir) { const m = storageMirrors.get(id0); if (m) { m.dirty = true; m.dirtyMips.add(bd.mip | 0); } }
+        const r0 = textures.get(id0); if (r0) r0.uniform = null;
       }
     }
     if (br.err) {
@@ -2438,8 +3126,14 @@ struct VsOut { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
     for (const vb of (d.vb || [])) {
       if (vb.off + vb.len > bin.byteLength) { stats.drawsSkipped++; stats.lastDrawError = 'vb oob'; return; }
       const ck = (vb.off * 67108864 + vb.len) * 2;
+      if (curBlobRec && (vb.off & 3) === 0) {
+        let rec = arenaDedupe.get(ck);
+        if (!rec) { rec = { buf: curBlobRec.buf, off: vb.off, size: vb.len }; arenaDedupe.set(ck, rec); stats.vbDirect = (stats.vbDirect || 0) + 1; }
+        vbBufs[vb.slot] = rec;
+        continue;
+      }
       const hit = arenaDedupe.get(ck);
-      if (hit) { vbBufs[vb.slot] = hit; continue; }
+      if (hit) { vbBufs[vb.slot] = hit; stats.vbHits = (stats.vbHits || 0) + 1; continue; }
       const data = binU8(bin, vb.off, vb.len);
       let rec = null;
       if (arenaEnabled) {
@@ -2455,6 +3149,12 @@ struct VsOut { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
       if (d.ib.off + d.ib.len > bin.byteLength) { stats.drawsSkipped++; stats.lastDrawError = 'ib oob'; return; }
       const ck = (d.ib.off * 67108864 + d.ib.len) * 2 + 1;
       ibuf = arenaDedupe.get(ck) || null;
+      if (!ibuf && curBlobRec && (d.ib.off % (d.ib.fmt === 'uint32' ? 4 : 2)) === 0) {
+        ibuf = { buf: curBlobRec.buf, off: d.ib.off, size: d.ib.len };
+        arenaDedupe.set(ck, ibuf);
+        stats.ibDirect = (stats.ibDirect || 0) + 1;
+      }
+      if (ibuf) stats.vbHits = (stats.vbHits || 0) + 1;
       if (!ibuf) {
         const data = binU8(bin, d.ib.off, d.ib.len);
         if (arenaEnabled) {
@@ -2467,6 +3167,7 @@ struct VsOut { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
     }
 
     { const _n = performance.now(); _T.vbi += _n - _ts; _ts = _n; }
+    if (prec.rt && dirtyMirrors.size) flushDirtyMirrors();
     // open/reuse render pass
     // Zero-target draws (storage-only fragment shaders) get their own render pass: one draw's storage output is often
     // sampled by the next draw, and WebGPU forbids a subresource being writable and read in the same pass scope.
@@ -2511,6 +3212,7 @@ struct VsOut { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
       for (let i = 0; i < rt.length; i++) {
         const t = rt[i];
         if (!t) { colorAttachments.push(null); continue; }
+        { const r0 = textures.get(t.id); if (r0) { r0.usedRT = (r0.usedRT || 0) + 1; r0.uniform = null; } }
         const key = vkey(t.id, t.mip, 1, t.layer, 1, '2d');
         const view = getView(t.id, t.mip, 1, t.layer, 1, '2d');
         if (!view) { stats.drawsSkipped++; stats.lastDrawError = 'no rt view'; return; }
@@ -2538,6 +3240,7 @@ struct VsOut { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
           if (pc.hs) { sLoad = 'clear'; sc = pc.stencil; }
         }
         const drec = textures.get(d.dp.id);
+        if (drec) { drec.usedRT = (drec.usedRT || 0) + 1; drec.uniform = null; }
         depthStencilAttachment = makeDepthAttachment(dview, drec && drec.fmt, dLoad, dc, sLoad, sc);
       }
       const rpDesc = { colorAttachments };
@@ -2598,8 +3301,10 @@ struct VsOut { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
       }
       { const _n = performance.now(); _T.set += _n - _ts; _ts = _n; }
       stats.drawsDrawn = (stats.drawsDrawn || 0) + 1;
-      for (const bd of (d.binds || [])) if (bd && bd.mir && bd.wr && bd.id !== undefined) {
-        const m = storageMirrors.get(bd.id | 0); if (m) { m.dirty = true; m.dirtyMips.add(bd.mip | 0); }
+      for (const bd of (d.binds || [])) if (bd && bd.wr && bd.id !== undefined) {
+        const id0 = bd.id | 0;
+        if (bd.mir) { const m = storageMirrors.get(id0); if (m) { m.dirty = true; m.dirtyMips.add(bd.mip | 0); } }
+        const r0 = textures.get(id0); if (r0) r0.uniform = null;
       }
       {
         const tk = rt[0] ? ('t' + rt[0].id) : (d.dp ? 'depth' : 'dummy'); stats.byTarget[tk] = (stats.byTarget[tk] || 0) + 1; stats.byPipe[d.pipe] = (stats.byPipe[d.pipe] || 0) + 1;
@@ -2658,6 +3363,9 @@ struct VsOut { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
       const wm = window.__nxWasmMemory;
       bin = new Uint8Array(wm.buffer, msg.binOff, msg.binLen);
     } else bin = new Uint8Array(0);
+    let hasDrawVb = false;
+    for (const cc of cmds) if (cc.op === 'draw') { hasDrawVb = true; break; }
+    if (hasDrawVb) prepareBlobBuffer(bin); else curBlobRec = null;
     arenaReset(cmds, bin);
     const tbArena = performance.now();
     // Register shader modules and kick off all new pipelines of this batch concurrently before running the ordered
@@ -2703,12 +3411,14 @@ struct VsOut { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
           case 'shader': break;   // registered in the pre-pass above
           case 'samp': handleSamp(c); break;
           case 'tex': handleTex(c); break;
+          case 'deltex': handleDelTex(c); break;
           case 'upload': handleUpload(c, bin); break;
           case 'clearc': handleColClear(c); break;
           case 'cleard': handleDepthClear(c); break;
           case 'copytex': handleCopyTex(c); break;
           case 'copytexrs': handleCopyTexRs(c); break;
           case 'dlss': handleDlss(c); break;
+          case 'downsample': handleDownsample(c); break;
           case 'writetex': handleWriteTex(c, bin); break;
           case 'tableTex': if (!tableTexQuick(c)) await handleTableTex(c); break;
           case 'tableSmp': await handleTableSmp(c); break;
@@ -2725,12 +3435,17 @@ struct VsOut { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
       batchOps[c.op] = (batchOps[c.op] || 0) + tCmdMs;
     }
     lastBatchTiming.loop = performance.now() - tbLoop0;
+    // Reclaim deleted textures whose resource-table slots still point at them, in one batched GPU wait.
+    if (pendingSlotKills.size >= 96 || pendingSlotKillBytes >= 128 * 1048576) await flushSlotKills();
   }
 
   // ---- present / blit -----------------------------------------------------------------------------------
   function getPresentView(id) {
     const rec = textures.get(id);
     if (!rec) return null;
+    rec.lastUse = presentFrame;
+    if (!rec.tex) ensureTex(rec);
+    if (!rec.tex) return null;
     const key = id + '|present';
     let v = views.get(key);
     if (v) return v;
@@ -2744,8 +3459,10 @@ struct VsOut { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
   async function present(msg) {
     const tPres0 = performance.now();
     stats.presents++;
+    presentFrame++;
     if (msg.syncAddr) syncBlockAddr = msg.syncAddr >>> 0;
     applyForceTexels();
+    if ((presentFrame % 30) === 0) evictIdleTextures();
     if (stats.traceBuf && stats.traceBuf.length) {
       const runs = [];
       for (const sig of stats.traceBuf) {
@@ -2829,10 +3546,11 @@ struct VsOut { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
           ' gpuA/f' + (((stats.gpuActMs || 0) - (sn.gpuActMs || 0)) / dp).toFixed(1) +
           ' cmds/f' + pf(stats.cmds - sn.cmds) + ' buf/f' + pf(stats.bufNew - sn.bufNew) + ' bg/f' + pf(stats.bgNew - sn.bgNew) +
           ' hit/f' + pf((stats.bgHit || 0) - (sn.bgHit || 0)) + ' clr' + ((stats.bgClear || 0) - (sn.bgClear || 0)) +
-          ' upKB/f' + (((stats.arenaUpBytes || 0) - (sn.arenaUpBytes || 0)) / dp / 1024).toFixed(0) + dTstr + opTop;
+          ' upKB/f' + (((stats.arenaUpBytes || 0) - (sn.arenaUpBytes || 0)) / dp / 1024).toFixed(0) +
+          ' mirMB/f' + (((stats.mirrorCopyBytes || 0) - (sn.mirrorCopyBytes || 0)) / dp / 1048576).toFixed(1) + dTstr + opTop;
       }
       stats.logSnap = { p: stats.presents, t: performance.now(), batches: stats.batches, pbMs: stats.pbMs, subMs: stats.subMs, gpuMs: stats.gpuMs,
-                        cmds: stats.cmds, bufNew: stats.bufNew, bgNew: stats.bgNew, arenaUpBytes: stats.arenaUpBytes || 0,
+                        cmds: stats.cmds, bufNew: stats.bufNew, bgNew: stats.bgNew, arenaUpBytes: stats.arenaUpBytes || 0, mirrorCopyBytes: stats.mirrorCopyBytes || 0,
                         bgHit: stats.bgHit || 0, bgClear: stats.bgClear || 0, gpuActMs: stats.gpuActMs || 0,
                         opMs: Object.assign({}, stats.opMs), opCnt: Object.assign({}, stats.opCnt),
                         dT: Object.assign({}, stats.dT), qBatchMs: stats.qBatchMs, qPresMs: stats.qPresMs, presMs: stats.presMs,
@@ -2853,6 +3571,33 @@ struct VsOut { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
   }
 
   // ---- WebGPU init --------------------------------------------------------------------------------------
+  function initTaau() {
+    try {
+      const mod = device.createShaderModule({ label: 'nvn taau', code: TAAU_WGSL });
+      taauBgl = device.createBindGroupLayout({ label: 'nvn taau bgl', entries: [
+        { binding: 0, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'uniform' } },
+        { binding: 1, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: 'unfilterable-float', viewDimension: '2d' } },
+        { binding: 2, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: 'float', viewDimension: '2d' } },
+        { binding: 3, visibility: GPUShaderStage.COMPUTE, sampler: { type: 'filtering' } },
+        { binding: 4, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: 'unfilterable-float', viewDimension: '2d' } },
+        { binding: 5, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: 'unfilterable-float', viewDimension: '2d' } },
+        { binding: 6, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: 'unfilterable-float', viewDimension: '2d' } },
+        { binding: 7, visibility: GPUShaderStage.COMPUTE, storageTexture: { access: 'write-only', format: 'rgba16float', viewDimension: '2d' } },
+      ] });
+      taauLayout = device.createPipelineLayout({ label: 'nvn taau layout', bindGroupLayouts: [taauBgl] });
+      taauPipe = device.createComputePipeline({ label: 'nvn taau', layout: taauLayout, compute: { module: mod, entryPoint: 'main' } });
+      taauUniform = device.createBuffer({ label: 'nvn taau push', size: 112, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+      taauSampler = device.createSampler({ label: 'nvn taau hist sampler', magFilter: 'linear', minFilter: 'linear', addressModeU: 'clamp-to-edge', addressModeV: 'clamp-to-edge', addressModeW: 'clamp-to-edge' });
+      const zt = device.createTexture({ label: 'nvn taau zero', size: { width: 1, height: 1, depthOrArrayLayers: 1 }, format: 'rgba16float',
+        mipLevelCount: 1, sampleCount: 1, dimension: '2d', usage: GPUTextureUsage.TEXTURE_BINDING });
+      taauZeroView = zt.createView({ dimension: '2d', baseMipLevel: 0, mipLevelCount: 1, baseArrayLayer: 0, arrayLayerCount: 1 });
+      stats.taauReady = true;
+    } catch (e) {
+      taauPipe = null;
+      reportError('taau init: ' + e);
+    }
+  }
+
   async function init() {
     if (!navigator.gpu) { log('C2 PRESENTER: navigator.gpu unavailable'); return; }
     const adapter = await navigator.gpu.requestAdapter({ powerPreference: 'high-performance' });
@@ -2900,6 +3645,7 @@ struct VsOut { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
     blitSampler = device.createSampler({ label: 'nxrt blit sampler', magFilter: 'linear', minFilter: 'linear', addressModeU: 'clamp-to-edge', addressModeV: 'clamp-to-edge' });
     blitRectBuf = device.createBuffer({ label: 'nxrt blit rect', size: 16, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
     device.queue.writeBuffer(blitRectBuf, 0, new Float32Array([0, 0, 1, 1]));
+    initTaau();
     initShared();
     if (requiredFeatures.includes('chromium-experimental-sampling-resource-table')) {
       try { resourceTable = device.createResourceTable({ size: 65536, label: 'nvn pools' }); } catch (e) { log('C2 PRESENTER: createResourceTable failed: ' + e); }
@@ -2909,6 +3655,66 @@ struct VsOut { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
   }
 
   // ---- debugging helpers (only used via DevTools; no cost unless called) -------------------------------------------
+  function __nxFmtBpp(fmt) {
+    if (/^bc1|^bc4/.test(fmt)) return 0.5;
+    if (/^bc2|^bc3|^bc5|^bc6|^bc7/.test(fmt)) return 1;
+    if (/^rgba32/.test(fmt)) return 16;
+    if (/^rg32|^rgba16/.test(fmt)) return 8;
+    if (/^rg16/.test(fmt)) return 4;
+    if (/^r32|^rg11b10|^rgb10a2|^rgba8|^bgra8/.test(fmt)) return 4;
+    if (/^depth32|^d32|^depth24/.test(fmt)) return 4;
+    if (/^depth16|^r16|^rg8/.test(fmt)) return 2;
+    if (/^r8/.test(fmt)) return 1;
+    return 4;
+  }
+  window.__nxMemStats = () => {
+    let texLive = 0, texAlloc = 0, texFreed = 0, texEvicted = 0, fullLive = 0, mipBytes = 0, mirrorBytes = 0, depthMirrorBytes = 0, storageMirrorBytes = 0;
+    const tf = (bpp, w, h, layers, mips) => bpp * w * h * Math.max(1, layers) * (mips > 1 ? 4 / 3 : 1);
+    for (const rec of textures.values()) {
+      const b = tf(__nxFmtBpp(rec.fmt), rec.w, rec.h, rec.dim === '3d' ? rec.d : rec.layers, rec.mips);
+      texAlloc += b;
+      if (rec.tex) { texLive += b; if (rec.full) fullLive += b; else if (rec.mips > 1) mipBytes += b; }
+      else texEvicted += b;
+    }
+    for (const m of mirrors.values()) mirrorBytes += tf(__nxFmtBpp(m.fmt || 'rgba8unorm'), m.w || 1, m.h || 1, m.layers || 1, m.mips || 1);
+    for (const m of depthMirrors.values()) depthMirrorBytes += tf(4, m.w || 1, m.h || 1, m.layers || 1, m.mips || 1);
+    for (const m of storageMirrors.values()) { const rec = textures.get(m.id); if (rec) storageMirrorBytes += tf(__nxFmtBpp(m.fmt || 'rgba16float'), rec.w, rec.h, rec.dim === '3d' ? rec.d : rec.layers, rec.mips); }
+    let gbufBytes = 0, gbufN = 0;
+    for (const r of gbufs.values()) { gbufBytes += r.cap; gbufN++; }
+    const MB = (v) => +(v / 1048576).toFixed(1);
+    return {
+      texCount: textures.size, texLiveCount: Array.from(textures.values()).filter(r => !!r.tex).length, texEvictedCount: Array.from(textures.values()).filter(r => !r.tex).length,
+      texLiveMB: MB(texLive), fullLiveMB: MB(fullLive), sampledMipMB: MB(mipBytes), texAllocMB: MB(texAlloc), texEvictedMB: MB(texEvicted),
+      mirrorsLive: mirrors.size, mirrorMB: MB(mirrorBytes), depthMirrorMB: MB(depthMirrorBytes), storageMirrorMB: MB(storageMirrorBytes),
+      gbufN, gbufMB: MB(gbufBytes), tableSlots: tableSlotKeys.size, pendingSlotKills: pendingSlotKills.size, pendingSlotKillMB: MB(pendingSlotKillBytes),
+      blobRingMB: MB(blobRing.reduce((s, r) => s + (r ? r.cap : 0), 0)),
+      arenaMB: MB(arenaCur.reduce((s, a) => s + a.cap, 0)),
+      slotKills: stats.slotKills || 0, slotKillMB: +(stats.slotKillMB || 0).toFixed(1),
+      evicted: stats.evicted || 0, remat: stats.texRemat || 0, reused: stats.texReused || 0, deltex: stats.deltex || 0,
+      presets: { win: stats.lastWin || null, jsMsFrame: stats.lastJsFrame || null, gpuActMsFrame: stats.lastGpuActFrame || null },
+    };
+  };
+  window.__nxMemTop = (n = 25) => {
+    const tf = (bpp, w, h, layers, mips) => bpp * w * h * Math.max(1, layers) * (mips > 1 ? 4 / 3 : 1);
+    const list = [], mirrorList = [];
+    for (const [id, rec] of textures) {
+      const bytes = tf(__nxFmtBpp(rec.fmt), rec.w, rec.h, rec.dim === '3d' ? rec.d : rec.layers, rec.mips);
+      const m = mirrors.get(id);
+      const mb = m ? tf(__nxFmtBpp(m.fmt || 'rgba8unorm'), m.w, m.h, m.layers, m.mips) : 0;
+      list.push({ id, w: rec.w, h: rec.h, fmt: rec.fmt, mips: rec.mips, layers: rec.dim === '3d' ? rec.d : rec.layers,
+        full: rec.full, live: !!rec.tex, MB: +(bytes / 1048576).toFixed(1), age: presentFrame - (rec.lastUse || 0),
+        rt: rec.usedRT || 0, st: rec.usedStorage || 0, mMB: +(mb / 1048576).toFixed(1),
+        mAge: m ? presentFrame - (m.lastUse || 0) : -1, mCp: m ? (m.cpCount || 0) : 0,
+        wc: rec.usedColClear || 0, wd: rec.usedDepthClear || 0, cps: rec.usedCopySrc || 0, cpd: rec.usedCopyDst || 0 });
+      if (m) mirrorList.push({ id, w: m.w, h: m.h, fmt: m.fmt, mips: m.mips, layers: m.layers, MB: +(mb / 1048576).toFixed(1),
+        age: presentFrame - (m.lastUse || 0), texLive: !!rec.tex, rt: rec.usedRT || 0, cp: m.cpCount || 0,
+        cpMB: +((m.copyBytes || 0) / 1048576).toFixed(1), skip: m.skipCount || 0,
+        wc: rec.usedColClear || 0, wd: rec.usedDepthClear || 0, cps: rec.usedCopySrc || 0, cpd: rec.usedCopyDst || 0 });
+    }
+    list.sort((a, b) => b.MB - a.MB); mirrorList.sort((a, b) => b.MB - a.MB);
+    const sum = (a) => +a.reduce((s, x) => s + x.MB, 0).toFixed(1);
+    return { frame: presentFrame, totalTexMB: sum(list), totalMirrorMB: sum(mirrorList), topTex: list.slice(0, n), topMirrors: mirrorList.slice(0, n) };
+  };
   window.__nxTexInfo = (id) => { const r = textures.get(id | 0); return r ? { id: r.id || (id | 0), w: r.w, h: r.h, fmt: r.fmt, dim: r.dim, layers: r.layers, mips: r.mips, full: r.full, gen: r.gen } : null; };
   window.__nxTexList = () => Array.from(textures.entries()).map(([id, r]) => ({ id, w: r.w, h: r.h, fmt: r.fmt, dim: r.dim, layers: r.layers, mips: r.mips, full: r.full }));
   function __nxHalfToF32(h) {
@@ -2995,6 +3801,8 @@ struct VsOut { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
     for (const ft of list) {
       const rec = textures.get(ft.id | 0);
       if (!rec) continue;
+      rec.lastUse = presentFrame;
+      if (!ensureTex(rec)) continue;
       const vals = ft.vals || [ft.v || 0];
       let data;
       if (/^r16float/.test(rec.fmt)) { const u = new Uint16Array(vals.length); for (let i = 0; i < vals.length; i++) u[i] = f32ToHalf(vals[i] || 0); data = u; }
@@ -3009,6 +3817,8 @@ struct VsOut { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
   window.__nxStatTex = async (id, mip) => {
     const rec = textures.get(id | 0);
     if (!rec) return 'ERR no texture ' + id;
+    if (!ensureTex(rec)) return 'ERR remat texture ' + id;
+    rec.lastUse = presentFrame;
     mip = mip | 0;
     const fi = texFmtInfo(rec.fmt);
     if (!fi) return 'ERR unsupported format ' + rec.fmt;
@@ -3032,6 +3842,8 @@ struct VsOut { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
   window.__nxTexPng = async (id, mip, opts, layer) => {
     const rec = textures.get(id | 0);
     if (!rec) return { err: 'no texture ' + id };
+    if (!ensureTex(rec)) return { err: 'remat texture ' + id };
+    rec.lastUse = presentFrame;
     mip = mip | 0;
     layer = layer | 0;
     const fi = texFmtInfo(rec.fmt);
@@ -3109,6 +3921,8 @@ struct VsOut { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
     for (const tid of sn.tex) {
       const rec = textures.get(tid | 0);
       if (!rec) { snapState.results[sn.tag + '#' + occ + ':t' + tid] = 'ERR no tex'; continue; }
+      if (!ensureTex(rec)) { snapState.results[sn.tag + '#' + occ + ':t' + tid] = 'ERR remat'; continue; }
+      rec.lastUse = presentFrame;
       const fi = texFmtInfo(rec.fmt);
       if (!fi) { snapState.results[sn.tag + '#' + occ + ':t' + tid] = 'ERR fmt ' + rec.fmt; continue; }
       const bpr = Math.ceil(rec.w * fi.bpp / 256) * 256, size = bpr * rec.h;
@@ -3142,6 +3956,8 @@ struct VsOut { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
   window.__nxTexels = async (id) => {
     const rec = textures.get(id | 0);
     if (!rec) return 'ERR';
+    if (!ensureTex(rec)) return 'ERR remat';
+    rec.lastUse = presentFrame;
     const fi = texFmtInfo(rec.fmt);
     if (!fi) return 'ERR fmt';
     const w = rec.w, h = rec.h, bpr = Math.ceil(w * fi.bpp / 256) * 256, size = bpr * h;
@@ -3199,6 +4015,8 @@ struct VsOut { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
   window.__nxDumpTex = async (id) => {
     const rec = textures.get(id | 0);
     if (!rec) return 'ERR no texture ' + id;
+    if (!ensureTex(rec)) return 'ERR remat texture ' + id;
+    rec.lastUse = presentFrame;
     const fmt = rec.fmt, w = rec.w, h = rec.h;
     if (rec.dim === '3d') return 'ERR unsupported dump dim3d ' + fmt;
     let kind = '', bpp = 4;
@@ -3280,6 +4098,7 @@ struct VsOut { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
         if (d.type === 'batch') enqueue('batch', async () => {
           const slot = arenaSlotIdx;
           arenaSlotIdx = (arenaSlotIdx + 1) & 3;
+          curArenaSlot = slot;
           let scheduled = false;
           try {
             // Four-buffered arenas: wait for the batch that previously used this slot to finish on the GPU, then encode

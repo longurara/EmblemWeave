@@ -490,3 +490,51 @@ whose `bitcast<i32>` yields the bone index, matching NVN's integer fetch). Verif
 3D characters now have white sclera, colored irises, pupils/highlights, lashes, properly shaded skin/hair (the rest
 of the scene is also brighter/correct because normals are no longer zero) at 30 fps cap, `errors=0`, `skipped=0`,
 `pipeErr=0`. Remaining `attrmiss` log lines are only truly unbound location 5 on one rigid mesh (zero weights, unused).
+
+
+## VRAM / FPS pass + web TAAU temporal upscaler (2026-12-30)
+
+- **Texture lifetime / resource-table slot reclamation**: the web NVN backend's 	able_textures map held a strong
+  Ref<Texture> for every texture ever placed in the page resource table, so Texture::~Texture() never ran and
+  the page never received deltex; 
+etiredTableTex in the presenter then kept old table views alive forever.
+  	able_textures is now a non-owning map erased on finalize/eviction, 
+elease_texture_gpu queues the page
+  deltex at NVN finalize (pool entries are only descriptors and do not own the image), and the presenter batches
+  retired table slots (pendingSlotKills -> dummy 1x1 view via one onSubmittedWorkDone + slot update batch)
+  instead of leaking them.  This stops multi-GB growth across scenes (a full prologue run freed >8 GB cumulatively;
+  texture live pool at the 1440p/4K battle map is ~4.9 GB, the rest of the peak is guest/engine allocations).
+- **Web TAAU (DLSS host upscaler)**: ported the runtime's built-in temporal upscaler (extras/taau_shaders.inc,
+  	aau.comp) to WGSL (TAAU_WGSL) and wired it into handleDlss.  Op::EvaluateDlss now also emits the depth,
+  motion-vector and bias-mask regions plus network flags, mv_scale, reset and jitter; the presenter runs a
+  8x8 compute pass with a ping-pong 
+gba16float history and blits the resolved history into the output region,
+  with the previous bilinear path kept as fallback (now with jitter-compensated sampling).  Fixes the sub-pixel
+  jitter shake and alpha-tested foliage (grass) flicker in 3D cutscenes.  A/B against __nxDebug.noTaau showed
+  the compute pass costs only ~0.5-2 ms/frame on the RTX 4070 laptop.
+- **Presenter memory/copy optimizations**:
+  - Render-target mirrors (needed because Dawn's resource table only accepts exact TextureBinding usage) are now
+    copied lazily in lushDirtyMirrors() just before a resource-table draw/dispatch, coalescing repeated cp
+    updates and skipping unsampled targets; whole-texture uniform clears whose value the mirror already holds are
+    skipped, and storage-image writes from both compute and draw passes invalidate the clear state.  	ableTex
+    replay cost dropped from ~5.2 to ~0.3 ms/frame in the battle/intro scenes.
+  - The whole batch blob is uploaded once into a per-arena-slot GPU buffer (prepareBlobBuffer), aligned vertex
+    and index slices bind directly into it (no per-slice JS staging copy); uniform/storage slices keep the
+    compact dynamic-offset arena.  The blob ring shrinks after scene-load spikes (242 MB -> 74 MB at battle map).
+  - TAAU history ping-pong (~59 MB), blob ring, arenas and pending slot kills are reported by __nxMemStats.
+- **Measured (RTX 4070 Laptop 8 GB, desktop Chrome, 1280x720 canvas, internal 1440p/4K)**:
+  - title: 
+vidia-smi 3546 -> ~2113 MiB; live textures 1866 -> 1078 MB, mirrors 1334 -> 338 MB.
+  - dense 3D cutscene: 
+vidia-smi ~4658 -> ~3700 MiB, 30 fps cap in dialogue/2D scenes with TAAU enabled
+    (errors=0, 	aauErr=0, drawsSkipped=0).
+  - battle map tutorial: steady 
+vidia-smi ~7.5 GiB (live sampled pool 4.9 GiB + mirrors 0.37 + depth mirrors
+    0.13 + full RTs 0.42 + history/blob/arena ~0.2 + Chrome/Dawn overhead); js/f 16-33 ms, gpuA/f 35-62 ms.
+    An experimental C++ idle-pool eviction (>300 idle frames, not resident in active pool, re-upload from guest
+    memory on next use) evicted ~3.8 GB at scene switches but the active global pool rescan re-uploaded the whole
+    set, so the experiment was reverted (net zero steady saving, large load churn).
+  - Remaining FPS ceilings identified by A/B toggles (__nxDebug.skipAllDraws/skipAllDispatches/noTaau): on the
+    battle map the worker (guest code + NVN replay) is ~52 ms/frame even with presenter work skipped, and the 323
+    compute dispatches/frame cost ~39 ms GPU (gpuA 58 -> 19 ms when skipped) because each dispatch is currently
+    its own compute pass; presenter JS is ~33 ms/frame.  These are the next optimization targets.
