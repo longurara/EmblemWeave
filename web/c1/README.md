@@ -538,3 +538,56 @@ vidia-smi ~7.5 GiB (live sampled pool 4.9 GiB + mirrors 0.37 + depth mirrors
     battle map the worker (guest code + NVN replay) is ~52 ms/frame even with presenter work skipped, and the 323
     compute dispatches/frame cost ~39 ms GPU (gpuA 58 -> 19 ms when skipped) because each dispatch is currently
     its own compute pass; presenter JS is ~33 ms/frame.  These are the next optimization targets.
+
+
+## VRAM pass 2: pool-upload gating, idle eviction, compute batching/caches (2026-12-30)
+
+Goal: run on a 4 GB VRAM / 16 GB RAM machine. On the 8 GB RTX 4070 Laptop test machine (1280x720 canvas,
+uncompressed ASTC as configured in web.ini), the battle-map peak went from ~6.3-7.5 GiB to ~2.85 GiB.
+
+- **Pool registration no longer uploads every texture**: sync_pools_for_table full scans and pool-change
+  bursts used to call emit_table_texture -> remote_texture_for_use(..., allowUpload=true) for every used
+  pool entry, uploading thousands of preloaded/stale textures (title: 2785 textures in one burst; battle-map
+  load: ~4797 textures / ~3.8 GB allocated and then evicted 6 s later). Entries without live GPU state (g.rtex)
+  are now recorded in pool_skipped and left alone. If the game later binds, renders, writes or re-registers
+  such a texture, remote_texture_for_use clears the flag and emits tableTex on demand; eviction/deltex clear
+  it too. Logs: pool changes: emitted 74 skipped 2711 textures; pool full_scan: skipped 4797 textures.
+- **Idle sampled-texture eviction**: non-full uploaded textures idle for 180 presented frames are evicted
+  (deltex, cpu_dirty=true for re-upload on demand); scanned every 30 frames after frame 120. Full RTs are
+  never evicted here; JS idle eviction still handles idle full targets. At the battle map ~200-240 textures
+  (~0.2-0.3 GB) are evicted shortly after load, leaving ~250-310 live textures.
+- **Persistent storage-buffer slabs**: the page accumulates ~14k small guest SSBOs (gbufs). Read-only small
+  buffers are bump-allocated from 8 MB slabs (gbufAlloc); a buffer first bound writable is promoted to its
+  own buffer (copy recorded before the pass) because WebGPU rejects the same buffer with read-only and
+  read-write storage usage in one dispatch/pass scope.
+- **Compute pass batching + caches + dedupe**: consecutive dispatches share one open compute pass (cpass,
+  closed before draws/copies/submits/slot-kill flushes; battle map 323 dispatches -> ~39 compute passes/frame);
+  cbgCache caches compute bind groups by layout + concrete resources (cap 16k, cleared with bgCache);
+  read-only persistent SSBO uploads and uniform slices are compared byte-for-byte before writeBuffer; the
+  C++ side dedupes identical guest/host blob payloads per batch (add_guest_cat_cached/add_host_cat_cached,
+  buf_use_shadow reuses a tmp buffer); blob direct VB/IB upload is skipped for batches that carry texture
+  uploads (hasUpload), avoiding copying the texel payload into the blob ring (and releasing the slot's old
+  blob buffer).
+- **Stats**: __nxMemStats now reports pending slot kills, read snapshots, dummy targets, TAAU history, gbuf
+  slabs/dedicated buffers and fixed storage-mirror MB; the tracked total is within ~1.1 GB of nvidia-smi at
+  the battle map (remaining gap is Dawn/D3D12 heaps and staging retained by the device and released on
+  navigation, verified with an in-page destroy probe).
+
+**Measured (fresh Chrome, clean embedded config max_seconds=1800, stats_detail=0, astc_quality=uncompressed)**:
+- boot/title autosave: nvidia-smi 1148 MiB, pres=633, errors=0, 30.1 fps; live textures 421.5 MB (137 live
+  textures), mirrors 265.9 MB, depth mirrors 98.5 MB. (Before this pass: 1760-2132 MiB with 2700-2800
+  textures uploaded in the boot burst.)
+- story cutscenes / dialogues: ~1.0-2.1 GiB (previously 2.7-3.5 GiB); character-creator load no longer spikes.
+- battle-map tutorial (including unit info panel/movement range): steady nvidia-smi 2.80-2.86 GiB
+  (vs 4.86-6.79 GiB during load and 4.78 GiB steady with idle eviction alone; 7.5 GiB at the start of the
+  pass). Tracked at steady state: live textures ~1.00 GB (264 textures, full RTs 0.42), RT mirrors 0.34,
+  depth mirrors 0.13, storage mirrors 0.04, read snapshots 0.02, TAAU history 0.06, blob 0.06, arenas 0.05,
+  gbufs 0.03; untracked Dawn/D3D12 heap ~1.1 GB. FPS ~16-19 (js/f 26-30 ms, gpuA/f 27-34 ms); errors=0.
+- Visual checks: autosave, intro movie, story cutscenes, blue/black room dialogues, character creator
+  (Select Body / Type B / confirm), battle-map intro, Victory Conditions, map gameplay and unit selection
+  all render correctly.
+- Rejected: [gfx] astc_quality = fast (CPU BC7 transcode) measured 0.4-0.9 s per 1024x1024 texture, which
+  freezes scene loads; uncompressed stays until a GPU (compute) ASTC/BC7 transcoder exists.
+- Known pre-existing flake: some page reloads crash the game worker during early boot (nxrt guest memory:
+  unmapped guest address 0x14/0x28, before frame 120 / before any eviction); a fresh Chrome launch booted
+  cleanly for the final smoke check.

@@ -564,6 +564,7 @@ struct RTex {
     int32_t srcW = 0, srcH = 0, srcLayers = 0, srcLevels = 0;
     bool srcIs3d = false;
     bool uploadedOnce = false;
+    uint64_t lastUse = 0;      // presents counter at the last use (idle-eviction scan)
     uint32_t w = 0, h = 0, layers = 0, mips = 1;
     std::string format;
 };
@@ -785,6 +786,9 @@ struct GpuState {
     uint32_t smp_next_id = 0;
     std::unordered_map<BatchDedupeKey, std::pair<size_t, uint32_t>, BatchDedupeHash> vb_dedupe;
     std::unordered_map<BatchDedupeKey, IbDedupeVal, BatchDedupeHash> ib_dedupe;
+    std::unordered_map<BatchDedupeKey, std::pair<size_t, uint32_t>, BatchDedupeHash> guest_dedupe;  // per-batch identical guest-memory copies
+    std::unordered_map<BatchDedupeKey, std::pair<size_t, uint32_t>, BatchDedupeHash> host_dedupe;   // per-batch identical host-state copies
+    uint64_t dedupe_saved = 0, dedupe_total = 0;
     uint64_t last_flush_ms = 0;
     double prof_submit = 0, prof_walk = 0, prof_flush_wait = 0, prof_flush = 0, prof_present = 0, prof_blob_bytes = 0;
     double prof_pace = 0, prof_ppost = 0, prof_fw_inflight = 0, prof_fw_ring = 0;
@@ -859,9 +863,11 @@ struct GpuState {
         uint64_t t_uid = 0, t_ver = ~0ull, t_seen = 0, t_seq = ~0ull;
         uint64_t s_uid = 0, s_ver = ~0ull, s_seen = 0, s_seq = ~0ull;
         bool has_tpool = false, has_spool = false;
+        const TexturePool* tp = nullptr;
     };
     std::unordered_map<const void*, PoolSyncState> pool_sync;
     std::unordered_map<uint32_t, Texture*> table_textures;   // textures placed in the page resource table (non-owning: the pool/guest owns them)
+    std::unordered_set<uint32_t> pool_skipped;               // pool textures left un-emitted until they get GPU state again
     std::unordered_set<uint32_t> table_rt_dirty;                  // table textures rendered to since last tableTex
     std::mutex dirty_mu;
     std::vector<Texture*> dirty_queue;
@@ -876,6 +882,7 @@ struct GpuState {
     uint32_t gpu_sync_seen = 0;
     std::unordered_set<uint32_t> depth_target_ids;   // textures ever bound as a depth attachment
     uint32_t next_pipeline = 1;
+    uint64_t nextEvictFrame = 0;
     std::unordered_map<std::string, bool> logged_once;
 
     struct Stats {
@@ -987,6 +994,50 @@ size_t add_guest_cat_pad(GpuState& g, int cat, uint64_t addr, size_t want, size_
     g.batch.cat[cat] += n;
     return off;
 }
+// Compare guest memory with bytes already staged in the batch blob; if identical, the batch can reference the
+// existing payload instead of appending another copy.  Guest bytes are re-read on every call, so a CPU update between
+// draws is still observed (the cache entry is refreshed with a new blob offset).
+bool guest_matches_blob(GpuState& g, uint64_t addr, size_t off, size_t n) {
+    const uint8_t* bp = g.batch.blob.data() + off;
+    alignas(16) uint8_t tmp[256];
+    for (size_t pos = 0; pos < n;) {
+        const size_t c = std::min(n - pos, sizeof tmp);
+        guest_read_fast(addr + pos, tmp, c);
+        if (std::memcmp(tmp, bp + pos, c) != 0) return false;
+        pos += c;
+    }
+    return true;
+}
+size_t add_guest_cat_cached(GpuState& g, int cat, uint64_t addr, size_t want, size_t n) {
+    const bool cacheable = n > 0 && n <= 65536;
+    const BatchDedupeKey key{addr, want, n, 0};
+    g.dedupe_total += n;
+    if (cacheable) {
+        auto it = g.guest_dedupe.find(key);
+        if (it != g.guest_dedupe.end() && it->second.second == n && guest_matches_blob(g, addr, it->second.first, want)) {
+            g.dedupe_saved += n;
+            return it->second.first;
+        }
+    }
+    const size_t off = add_guest_cat_pad(g, cat, addr, want, n);
+    if (cacheable) g.guest_dedupe[key] = {off, static_cast<uint32_t>(n)};
+    return off;
+}
+size_t add_host_cat_cached(GpuState& g, int cat, const void* p, size_t n) {
+    const bool cacheable = p && n > 0 && n <= 65536;
+    const BatchDedupeKey key{reinterpret_cast<uint64_t>(p), n, 0, 0};
+    g.dedupe_total += n;
+    if (cacheable) {
+        auto it = g.host_dedupe.find(key);
+        if (it != g.host_dedupe.end() && it->second.second == n && std::memcmp(g.batch.blob.data() + it->second.first, p, n) == 0) {
+            g.dedupe_saved += n;
+            return it->second.first;
+        }
+    }
+    const size_t off = g.batch.add_cat(cat, p, n);
+    if (cacheable) g.host_dedupe[key] = {off, static_cast<uint32_t>(n)};
+    return off;
+}
 void guest_write_logged(GpuState& g, int line, uint64_t addr, const void* src, size_t n) {
     if (addr < 0x100000000ull) {
         once_log(g, "badwrite:" + std::to_string(line) + ":" + std::to_string(addr),
@@ -1038,35 +1089,45 @@ void poll_gpu_sync(GpuState& g) {
 // shares these NVN buffers with the GPU.  On the web backend the GPU has its own copy, so make each batch start from the
 // guest CPU's current bytes (one small upload per batch), then let the GPU work on that copy across all binds/dispatches in
 // the batch.  This guarantees guest-side clears/updates are always observed by the very next frame.
+bool detail_stats_on();
+
 bool buf_use_shadow(GpuState& g, const std::string& key, uint64_t addr, uint32_t n, bool& usedShadow) {
     usedShadow = false;
     if (n > kGpuSyncMax) {
         if (g.gpu_buf_dirty.count(key)) { usedShadow = true; return false; }
         return true;
     }
-    std::vector<uint8_t> cur(n);
-    if (addr >= 0x100000000ull) GREED(g, addr, cur.data(), n);
-    GpuState::SmallDbg& dbg = g.small_dbg[key];
+    uint8_t* cur = g.tmp_bytes(n);
+    if (addr >= 0x100000000ull) GREED(g, addr, cur, n);
+    const bool dbgOn = detail_stats_on();
     auto it = g.small_shadow.find(key);
     if (!g.buf_batch_used.count(key)) {
         g.buf_batch_used.insert(key);
-        dbg.first++;
-        const bool changedByGuest = (it != g.small_shadow.end() && it->second.size() == cur.size() && it->second != cur);
-        if (changedByGuest) dbg.guestchg++;
-        const uint32_t cur0 = n >= 4 ? *reinterpret_cast<const uint32_t*>(cur.data()) : 0u;
-        const uint32_t prev0 = (it != g.small_shadow.end() && it->second.size() >= 4) ? *reinterpret_cast<const uint32_t*>(it->second.data()) : 0u;
-        if (dbg.first == 1) once_log(g, "syncnew:" + key, "small storage buffer %s: initial upload (%u bytes, first u32=%u)", key.c_str(), n, cur0);
-        else if (changedByGuest) once_log(g, "syncchg:" + key, "small storage buffer %s: guest bytes changed (%u -> %u) -> upload from guest", key.c_str(), prev0, cur0);
-        dbg.prev0 = prev0; dbg.cur0 = cur0;
-        g.small_shadow[key] = cur;
+        const bool hadShadow = it != g.small_shadow.end() && it->second.size() == n;
+        const bool changedByGuest = hadShadow && std::memcmp(it->second.data(), cur, n) != 0;
+        if (dbgOn) {
+            GpuState::SmallDbg& dbg = g.small_dbg[key];
+            dbg.first++;
+            if (changedByGuest) dbg.guestchg++;
+            const uint32_t cur0 = n >= 4 ? *reinterpret_cast<const uint32_t*>(cur) : 0u;
+            const uint32_t prev0 = hadShadow && n >= 4 ? *reinterpret_cast<const uint32_t*>(it->second.data()) : 0u;
+            if (dbg.first == 1) once_log(g, "syncnew:" + key, "small storage buffer %s: initial upload (%u bytes, first u32=%u)", key.c_str(), n, cur0);
+            else if (changedByGuest) once_log(g, "syncchg:" + key, "small storage buffer %s: guest bytes changed (%u -> %u) -> upload from guest", key.c_str(), prev0, cur0);
+            dbg.prev0 = prev0; dbg.cur0 = cur0;
+        }
+        if (hadShadow) std::memcpy(it->second.data(), cur, n);
+        else if (it != g.small_shadow.end()) it->second.assign(cur, cur + n);
+        else g.small_shadow.emplace(key, std::vector<uint8_t>(cur, cur + n));
         g.gpu_buf_dirty.erase(key);
         return true;
     }
-    dbg.reuse++;
-    if (it == g.small_shadow.end() || it->second.size() != cur.size() || it->second != cur) {
+    if (dbgOn) g.small_dbg[key].reuse++;
+    if (it == g.small_shadow.end() || it->second.size() != n || std::memcmp(it->second.data(), cur, n) != 0) {
         // The guest CPU changed the bytes again while this batch was still being recorded: the CPU wins.
-        dbg.midchg++;
-        g.small_shadow[key] = cur;
+        if (dbgOn) g.small_dbg[key].midchg++;
+        if (it != g.small_shadow.end() && it->second.size() == n) std::memcpy(it->second.data(), cur, n);
+        else if (it != g.small_shadow.end()) it->second.assign(cur, cur + n);
+        else g.small_shadow.emplace(key, std::vector<uint8_t>(cur, cur + n));
         g.gpu_buf_dirty.erase(key);
         return true;
     }
@@ -1386,8 +1447,10 @@ RTex* ensure_remote_texture(GpuState& g, Texture* t, bool fullWanted) {
         // Steady-state fast path: same NVN texture description and the GPU texture already has the requested usage.
         if (rt.created && rt.srcFormat == t->b.format && rt.srcW == t->b.width && rt.srcH == t->b.height &&
             rt.srcLayers == t->layers && rt.srcLevels == t->levels &&
-            rt.srcIs3d == (t->b.target == NVN_TEXTURE_TARGET_3D) && (rt.full || !fullWanted))
+            rt.srcIs3d == (t->b.target == NVN_TEXTURE_TARGET_3D) && (rt.full || !fullWanted)) {
+            rt.lastUse = g.presents.load(std::memory_order_relaxed);
             return &rt;
+        }
     }
     const FormatInfo* fi = format_info(t->b.format);
     if (!fi) {
@@ -1420,11 +1483,13 @@ RTex* ensure_remote_texture(GpuState& g, Texture* t, bool fullWanted) {
     rt.srcLayers = t->layers;
     rt.srcLevels = t->levels;
     rt.srcIs3d = is3d;
+    rt.lastUse = g.presents.load(std::memory_order_relaxed);
     return &rt;
 }
 
 void upload_remote_texture(GpuState& g, Texture* t, RTex& rt, bool fullWanted = false) {
     if (rt.depth || rt.failed) return;
+    rt.lastUse = g.presents.load(std::memory_order_relaxed);
     if (!t->mem && !t->vpool) return;
     // Nothing for the CPU to upload (render target in a CPU_NO_ACCESS pool, host-backed texture, ...): the WebGPU texture is
     // already zero-initialised, so keep the GPU image rather than copying guest storage bytes over it on first sample.
@@ -1522,8 +1587,14 @@ void upload_remote_texture(GpuState& g, Texture* t, RTex& rt, bool fullWanted = 
     t->cpu_dirty.store(false, std::memory_order_relaxed);
 }
 
+void emit_table_texture(GpuState& g, Texture* t, bool contentDirty);
+
 RTex* remote_texture_for_use(GpuState& g, Texture* t, bool allowUpload, bool fullWanted = false) {
     if (!t) return nullptr;
+    auto afterUse = [&](RTex* r) -> RTex* {
+        if (r && g.pool_skipped.erase(t->id)) emit_table_texture(g, t, false);
+        return r;
+    };
     auto it = g.rtex.find(t->id);
     if (it != g.rtex.end()) {
         RTex& rt = it->second;
@@ -1531,8 +1602,10 @@ RTex* remote_texture_for_use(GpuState& g, Texture* t, bool allowUpload, bool ful
         if (rt.created && rt.srcFormat == t->b.format && rt.srcW == t->b.width && rt.srcH == t->b.height &&
             rt.srcLayers == t->layers && rt.srcLevels == t->levels &&
             rt.srcIs3d == (t->b.target == NVN_TEXTURE_TARGET_3D) && (rt.full || !fullWanted) &&
-            !t->cpu_dirty.load(std::memory_order_relaxed))
-            return &rt;
+            !t->cpu_dirty.load(std::memory_order_relaxed)) {
+            rt.lastUse = g.presents.load(std::memory_order_relaxed);
+            return afterUse(&rt);
+        }
     }
     if (const FormatInfo* fi = format_info(t->b.format)) {
         if (fi->astc) {
@@ -1542,13 +1615,14 @@ RTex* remote_texture_for_use(GpuState& g, Texture* t, bool allowUpload, bool ful
             RTex& art = g.rtex[t->id];
             if (!art.created || (fullWanted && !art.full) || t->cpu_dirty.load(std::memory_order_relaxed))
                 upload_remote_texture(g, t, art, fullWanted);
-            return art.failed ? nullptr : &art;
+            else art.lastUse = g.presents.load(std::memory_order_relaxed);
+            return afterUse(art.failed ? nullptr : &art);
         }
     }
     RTex* rt = ensure_remote_texture(g, t, fullWanted);
     if (!rt) return nullptr;
     if (allowUpload) upload_remote_texture(g, t, *rt);
-    return rt;
+    return afterUse(rt);
 }
 
 // ---- clear helpers -------------------------------------------------------------------------------------------------
@@ -2106,6 +2180,7 @@ bool program_uses_resource_table(GpuState& g, const Program* prog) {
 
 void emit_table_texture(GpuState& g, Texture* t, bool contentDirty = false) {
     if (!t) return;
+    g.pool_skipped.erase(t->id);
     RTex* rt = remote_texture_for_use(g, t, true, false);
     if (!rt) return;
     const char* dim = "2d";
@@ -2139,6 +2214,7 @@ void sync_pools_for_table(GpuState& g) {
     if (g.tpool) {
         TexturePool* tp = g.tpool.get();
         GpuState::PoolSyncState& ps = g.pool_sync[tp];
+        ps.tp = tp;
         // Fast path: seq is bumped twice (odd/even) around every pool registration; an even unchanged seq means the
         // cached sync is current, so skip the shared_lock/unlock pair that was taken on every resource-table draw.
         const uint64_t seq = tp->seq.load(std::memory_order_acquire);
@@ -2153,10 +2229,18 @@ void sync_pools_for_table(GpuState& g) {
         if (ps.t_ver != tp->version) {
             auto full_scan = [&] {
                 const int n = std::min<int>(tp->count, static_cast<int>(tp->entries.size()));
+                int skipped = 0;
                 for (int i = 0; i < n; ++i) {
                     const TexturePool::Entry& e = tp->entries[i];
-                    if (e.used && e.tex) emit_table_texture(g, e.tex.get());
+                    if (!e.used || !e.tex) continue;
+                    // A full pool rescan used to re-upload every texture ever registered in the pool, including ones
+                    // evicted long ago (multi-GB load spikes). Textures with live GPU state are kept in sync; textures
+                    // without it are uploaded on demand if the game binds or renders them again.
+                    if (g.rtex.find(e.tex->id) == g.rtex.end()) { g.pool_skipped.insert(e.tex->id); ++skipped; continue; }
+                    emit_table_texture(g, e.tex.get());
                 }
+                if (skipped > 64)
+                    NXLOG_I(kTag, "pool full_scan: skipped %d textures without live GPU state", skipped);
             };
             if (ps.t_ver == ~0ull) {
                 full_scan();
@@ -2164,12 +2248,19 @@ void sync_pools_for_table(GpuState& g) {
                 const uint64_t diff = tp->version - ps.t_ver;
                 const uint64_t avail = tp->changes.size() >= ps.t_seen ? tp->changes.size() - ps.t_seen : 0;
                 if (diff == avail && ps.t_seen <= tp->changes.size()) {
+                    int emitted = 0, skipped = 0;
                     for (uint64_t k = ps.t_seen; k < tp->changes.size(); ++k) {
                         const uint32_t id = tp->changes[k];
                         if (id >= static_cast<uint32_t>(tp->count) || id >= tp->entries.size()) continue;
                         const TexturePool::Entry& e = tp->entries[id];
-                        if (e.used && e.tex) emit_table_texture(g, e.tex.get());
+                        if (!e.used || !e.tex) continue;
+                        // Do not upload a texture just because it sits in a pool registration burst: only keep entries that
+                        // already have GPU state in the resource table; unused preloads stay out until something binds,
+                        // renders or rewrites them.
+                        if (g.rtex.find(e.tex->id) == g.rtex.end()) { g.pool_skipped.insert(e.tex->id); ++skipped; continue; }
+                        emit_table_texture(g, e.tex.get()); ++emitted;
                     }
+                    if (emitted > 128 || skipped > 128) NXLOG_I(kTag, "pool changes: emitted %d skipped %d textures", emitted, skipped);
                 } else {
                     full_scan();
                 }
@@ -3482,7 +3573,7 @@ void replay_graphics_draw(GpuState& g, const DrawInput& di) {
             else if (rb && rb->nvn.source == NvnSource::DriverConstants) marker = 2;
             else if (rb && rb->nvn.source == NvnSource::ConstantData) {
                 if (!lb.sh->constants.empty()) {
-                    off = b.add_cat(2, lb.sh->constants.data(), lb.sh->constants.size());
+                    off = add_host_cat_cached(g, 2, lb.sh->constants.data(), lb.sh->constants.size());
                     len = static_cast<uint32_t>(lb.sh->constants.size());
                 } else zero = true;
             } else if (rb && rb->nvn.source == NvnSource::UniformBlock) {
@@ -3490,13 +3581,13 @@ void replay_graphics_draw(GpuState& g, const DrawInput& di) {
                 if (idx >= 0 && idx < 16 && lb.stageId >= 0 && lb.stageId < 6 && g.ubo[lb.stageId][idx].addr &&
                     g.ubo[lb.stageId][idx].size) {
                     const uint32_t n = static_cast<uint32_t>(std::min<uint64_t>(g.ubo[lb.stageId][idx].size, 65536));
-                    off = add_guest_cat(g, 2, g.ubo[lb.stageId][idx].addr, n);
+                    off = add_guest_cat_cached(g, 2, g.ubo[lb.stageId][idx].addr, n, n);
                     len = n;
                 } else zero = true;
             } else if (rb && rb->nvn.source == NvnSource::PushConstants) {
                 const int slot = rb->nvn.index;
                 if (slot >= 0 && slot < 8) {
-                    off = b.add_cat(2, g.push_gfx[slot], 256);
+                    off = add_host_cat_cached(g, 2, g.push_gfx[slot], 256);
                     len = 256;
                 } else zero = true;
             } else zero = true;
@@ -3545,11 +3636,11 @@ void replay_graphics_draw(GpuState& g, const DrawInput& di) {
                     bool usedShadow = false;
                     buf_use_shadow(g, key, addr, n, usedShadow);
                     if (usedShadow) { dirtyAddr = key; dirtySize = n; return; }
-                    off = add_guest_cat_pad(g, 3, addr, static_cast<size_t>(want), n); len = n;
+                    off = add_guest_cat_cached(g, 3, addr, static_cast<size_t>(want), n); len = n;
                     uploadAddr = key; uploadAddrSize = n;
                     return;
                 }
-                off = add_guest_cat_pad(g, 3, addr, static_cast<size_t>(want), n); len = n;
+                off = add_guest_cat_cached(g, 3, addr, static_cast<size_t>(want), n); len = n;
             };
             if (rb && rb->nvn.source == NvnSource::UniformAsStorage && idx >= 0 && idx < 16 && lb.stageId >= 0 && lb.stageId < 6 &&
                 g.ubo[lb.stageId][idx].addr && g.ubo[lb.stageId][idx].size) {
@@ -4955,7 +5046,7 @@ void replay_compute_dispatch(GpuState& g, const P_Dispatch& dp) {
                 const uint32_t grp[3] = {dp.x, dp.y, dp.z};
                 std::memcpy(c0 + 4, grp, sizeof grp);
                 std::memcpy(c0 + 0x10, g.push_cmp, std::min<size_t>(sizeof g.push_cmp, 4096 - 0x10));
-                off = b.add_cat(5, c0, 4096); len = 4096;
+                off = add_host_cat_cached(g, 5, c0, 4096); len = 4096;
                 if (skyDbg && !(mvar.logMask & 1)) {
                     mvar.logMask |= 1;
                     once_log(g, "cdrv:" + baseHash, "compute c0 %s grid=%ux%ux%u fl=[%s]", baseHash.c_str(), dp.x, dp.y, dp.z,
@@ -4963,14 +5054,14 @@ void replay_compute_dispatch(GpuState& g, const P_Dispatch& dp) {
                 }
             } else if (rb && rb->nvn.source == NvnSource::ConstantData) {
                 if (!cs->constants.empty()) {
-                    off = b.add_cat(5, cs->constants.data(), cs->constants.size());
+                    off = add_host_cat_cached(g, 5, cs->constants.data(), cs->constants.size());
                     len = static_cast<uint32_t>(cs->constants.size());
                 } else zero = true;
             } else if (rb && rb->nvn.source == NvnSource::UniformBlock) {
                 const int idx = rb->nvn.index;
                 if (idx >= 0 && idx < 16 && g.ubo[5][idx].addr && g.ubo[5][idx].size) {
                     const uint32_t n = static_cast<uint32_t>(std::min<uint64_t>(g.ubo[5][idx].size, 65536));
-                    off = add_guest_cat(g, 5, g.ubo[5][idx].addr, n); len = n;
+                    off = add_guest_cat_cached(g, 5, g.ubo[5][idx].addr, n, n); len = n;
                     if (!(mvar.logMask & 1)) {
                         mvar.logMask |= 1;
                         once_log(g, "cubo:" + baseHash + ":" + v.name,
@@ -4981,7 +5072,7 @@ void replay_compute_dispatch(GpuState& g, const P_Dispatch& dp) {
                 } else zero = true;
             } else if (rb && rb->nvn.source == NvnSource::PushConstants) {
                 const int slot = rb->nvn.index;
-                if (slot >= 0 && slot < 8) { off = b.add_cat(5, g.push_cmp + slot * 256, 256); len = 256; }
+                if (slot >= 0 && slot < 8) { off = add_host_cat_cached(g, 5, g.push_cmp + slot * 256, 256); len = 256; }
                 else zero = true;
             } else zero = true;
             bool uniConv = false;
@@ -5045,7 +5136,7 @@ void replay_compute_dispatch(GpuState& g, const P_Dispatch& dp) {
                     bool usedShadow = false;
                     const bool needUpload = buf_use_shadow(g, key, addr, n, usedShadow);
                     if (needUpload) {
-                        const size_t off = add_guest_cat_pad(g, 5, addr, static_cast<size_t>(want64), n);
+                        const size_t off = add_guest_cat_cached(g, 5, addr, static_cast<size_t>(want64), n);
                         bf.num("off", static_cast<long long>(off)).num("len", n);
                     }
                     if (rb && rb->written) dirty_after.push_back(key);
@@ -6243,6 +6334,8 @@ void flush_batch(GpuState& g) {
     g.batch.cmds = 0;
     g.vb_dedupe.clear();
     g.ib_dedupe.clear();
+    g.guest_dedupe.clear();
+    g.host_dedupe.clear();
     g.buf_batch_used.clear();
     g.last_flush_ms = mono_ms();
     g.prof_flush += prof_ms() - flush_t0;
@@ -6338,6 +6431,8 @@ void dump_stats(GpuState& g, const char* why) {
     NXLOG_I(kTag, "STATS[%s] prof bytes MB: upload=%.0f ib=%.0f uni=%.0f stg=%.0f vb=%.0f cmp=%.0f wtex=%.0f json=%.0f", why,
             g.prof_cat[0] / 1048576.0, g.prof_cat[1] / 1048576.0, g.prof_cat[2] / 1048576.0, g.prof_cat[3] / 1048576.0,
             g.prof_cat[4] / 1048576.0, g.prof_cat[5] / 1048576.0, g.prof_cat[6] / 1048576.0, g.prof_cat[7] / 1048576.0);
+    NXLOG_I(kTag, "STATS[%s] prof bind dedupe: total=%.0fMB saved=%.0fMB", why,
+            g.dedupe_total / 1048576.0, g.dedupe_saved / 1048576.0);
     NXLOG_I(kTag, "STATS[%s] prof vb uniq: total=%.0fMB unique=%.0fMB frames=%llu", why,
             g.vb_total / 1048576.0, g.vb_unique / 1048576.0, static_cast<unsigned long long>(g.vb_frames));
     NXLOG_I(kTag, "STATS[%s] prof draw ms: n=%llu ib=%.0f vb=%.0f rt=%.0f bind=%.0f pipe=%.0f data=%.0f sync=%.0f json=%.0f", why,
@@ -6378,6 +6473,43 @@ void dump_stats(GpuState& g, const char* why) {
 
 }  // namespace
 
+// Sticky idle eviction for sampled textures: free page-side GPU textures that have not been touched for a while.
+// Texels stay in guest memory; when the game registers or binds the texture again, remote_texture_for_use re-emits
+// tex + upload (cpu_dirty=true). Pool sync caches are left intact so a pool rescan does not immediately reload every
+// evicted texture; only textures the game actively re-registers or binds come back.
+void maybe_evict_idle_textures(GpuState& g) {
+    const uint64_t frame = g.presents.load(std::memory_order_relaxed);
+    if (frame < 120 || frame < g.nextEvictFrame) return;
+    g.nextEvictFrame = frame + 30;
+    std::vector<uint32_t> evict;
+    for (auto& kv : g.table_textures) {
+        const uint32_t id = kv.first;
+        Texture* t = kv.second;
+        if (!t || t->destroyed.load(std::memory_order_relaxed)) continue;
+        auto it = g.rtex.find(id);
+        if (it == g.rtex.end()) continue;
+        const RTex& rt = it->second;
+        if (rt.full || !rt.created || !rt.uploadedOnce) continue;
+        if (rt.lastUse + 180 > frame) continue;
+        if (!t->mem || t->cpu_no_access) continue;
+        evict.push_back(id);
+    }
+    if (evict.empty()) return;
+    for (uint32_t id : evict) {
+        auto tit = g.table_textures.find(id);
+        if (tit == g.table_textures.end() || !tit->second) continue;
+        tit->second->cpu_dirty.store(true, std::memory_order_relaxed);
+        g.pool_skipped.erase(id);
+        g.table_textures.erase(tit);
+        g.table_rt_dirty.erase(id);
+        g.rtex.erase(id);
+        Batch& b = g.batch;
+        b.open("deltex"); b.keyu("id", id); b.close();
+    }
+    g.texGen.fetch_add(1, std::memory_order_relaxed);
+    NXLOG_I(kTag, "evicted %zu idle sampled textures (frame %llu)", evict.size(), static_cast<unsigned long long>(frame));
+}
+
 // ---- boundary implementation -------------------------------------------------------------------------------------
 extern std::mutex g_deltex_mu;
 extern std::vector<uint32_t> g_deltex_ids;
@@ -6401,12 +6533,14 @@ uint64_t submit(const std::vector<Ref<CmdList>>& lists) {
         { std::lock_guard<std::mutex> dl(g_deltex_mu); del.swap(g_deltex_ids); }
         for (uint32_t id : del) {
             g.table_textures.erase(id);
+            g.pool_skipped.erase(id);
             g.table_rt_dirty.erase(id);
             g.rtex.erase(id);
             Batch& b = g.batch;
             b.open("deltex"); b.keyu("id", id); b.close();
         }
     }
+    maybe_evict_idle_textures(g);
     { const double t_dr0 = prof_ms(); drain_dirty_queue(g); g.prof_drain += prof_ms() - t_dr0; }
     const double t_walk0 = prof_ms();
     for (const Ref<CmdList>& l : lists)

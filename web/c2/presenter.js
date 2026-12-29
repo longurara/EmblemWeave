@@ -57,6 +57,11 @@
   let texGen = 0;
   let presentFrame = 0;
   let enc = null, pass = null, passKey = '', passViewKeys = new Set();
+  // Consecutive compute dispatches share one compute pass: every dispatch used to begin/end its own pass, which on the
+  // battle map (323 dispatches/frame) cost tens of ms of GPU pass-transition overhead.  Dawn inserts the necessary UAV
+  // barriers between dispatches, so back-to-back dispatches can stay in one open pass until a render pass, copy, snapshot
+  // or submit needs the encoder.
+  let cpass = null, cpassPipe = null;
   // Last pipeline/bind-group/viewport state in the open render pass (skip redundant state-setting calls on repeated draws).
   let passPipe = null, passBgs = [], passDyns = [], passVp = [-1, -1, -1, -1, 2, -1], passSc = [-1, -1, -1, -1];
   let passSigRt = [], passSigDp = null, passSigRT = false;
@@ -87,6 +92,7 @@
     ];
   }
   const arenaDedupe = new Map();    // per-batch blob slice -> arena allocation (avoids uploading repeated VB/IB data)
+  const uniformDedupe = new Map();  // per-batch blob slice -> uniform arena allocation (C++ dedupes identical payload offsets)
   const blobRing = [null, null, null, null]; // per-batch arena slot -> { buf, cap }: whole batch blob uploaded once; aligned VB/IB slices bind into it directly
   const blobTail4 = new Uint8Array(4);
   let curBlobRec = null;
@@ -102,6 +108,7 @@
   // fixed size) and per-draw uniform/storage slices are passed as dynamic offsets in setBindGroup.  A bind group then
   // only depends on which buffers/textures/samplers are bound, not on per-draw upload offsets, so repeated draws reuse it.
   const bgCache = new Map();       // key -> GPUBindGroup
+  const cbgCache = new Map();      // compute bind group key -> GPUBindGroup (avoids per-dispatch createBindGroup churn/GC)
   const nxDebug = window.__nxDebug = window.__nxDebug || {};   // optional live toggles used from DevTools for profiling
   const snapState = window.__nxSnaps = { done: {}, results: {}, png: {} };   // mid-frame texture snapshots (__nxDebug.midSnaps)
   const objIds = new WeakMap();    // GPU object -> stable numeric id for cache keys
@@ -135,6 +142,7 @@
   }
   function clearBgCache(why) {
     if (bgCache.size > 0) { bgCache.clear(); stats.bgClear = (stats.bgClear || 0) + 1; stats.bgClearWhy = why; }
+    if (cbgCache.size > 0) { cbgCache.clear(); stats.cbgClear = (stats.cbgClear || 0) + 1; }
   }
   function staticBinding(r) {
     const off = r.offset || 0, dyn = r.dyn || 0;
@@ -1003,6 +1011,12 @@ struct VsOut { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
   }
 
   // ---- encoders, passes, clears -------------------------------------------------------------------------
+  function endComputePass() {
+    if (!cpass) return;
+    try { cpass.end(); } catch (e) { reportError('cpass.end: ' + e); }
+    cpass = null; cpassPipe = null;
+    stats.computePasses = (stats.computePasses || 0) + 1;
+  }
   function endPass() {
     if (pass) {
       const dr = passDepth;
@@ -1021,6 +1035,7 @@ struct VsOut { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
     }
   }
   function submitEnc() {
+    endComputePass();
     endPass();
     if (!enc) return;
     let cb;
@@ -1618,6 +1633,7 @@ struct VsOut { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
   async function flushSlotKills() {
     if (!resourceTable || !pendingSlotKills.size) return;
     if (pass) endPass();
+    endComputePass();
     submitEnc();
     try { await device.queue.onSubmittedWorkDone(); } catch (e) { reportError('slot kill wait: ' + e); return; }
     const dummy = getTableDummyView();
@@ -1804,6 +1820,7 @@ struct VsOut { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
   // resource table; clears are flushed first so the copies see up-to-date contents.
   function flushDirtyMirrors() {
     if (!dirtyMirrors.size) return;
+    endComputePass(); // copies cannot be recorded inside an open compute pass
     if (pass) endPass();
     if (pendingClears.size) flushPendingClears();
     for (const id of Array.from(dirtyMirrors)) {
@@ -1917,6 +1934,7 @@ struct VsOut { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
     flushPendingClears(c.src);
     flushPendingClears(c.dst);
     if (pass) endPass();
+    endComputePass();
     ensureEnc();
     try {
       const s3d = srec.dim === '3d', d3d = drec.dim === '3d';
@@ -1942,6 +1960,7 @@ struct VsOut { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
     srec.lastUse = presentFrame; drec.lastUse = presentFrame;
     drec.uniform = null;
     if (pass) endPass();
+    endComputePass();
     ensureEnc();
     const sampler = getSampler(c.linear ? ['linear', 'linear', 'nearest', 'clamp-to-edge', 'clamp-to-edge', 'clamp-to-edge', 0, 32, 1, 'none']
                                         : ['nearest', 'nearest', 'nearest', 'clamp-to-edge', 'clamp-to-edge', 'clamp-to-edge', 0, 32, 1, 'none']);
@@ -2009,6 +2028,7 @@ struct VsOut { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
     flushPendingClears(c.src);
     flushPendingClears(c.dst);
     if (pass) endPass();
+    endComputePass();
     ensureEnc();
     const dimsBuf = makeBuffer(new Uint32Array([smw, smh, dw, dh]), GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST, 16);
     let done = 0;
@@ -2172,6 +2192,7 @@ struct VsOut { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
     flushPendingClears(c.src);
     flushPendingClears(c.dst);
     if (pass) endPass();
+    endComputePass();
     ensureEnc();
     const smip = c.smip | 0, dmip = c.dmip | 0;
     const smw = Math.max(1, srec.w >> smip), smh = Math.max(1, srec.h >> smip);
@@ -2305,6 +2326,7 @@ struct VsOut { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
   function arenaReset(cmds, bin) {
     const est = arenaEstimate(cmds);
     arenaDedupe.clear();
+    uniformDedupe.clear();
     for (const a of arenaCur) { a.used = 0; a.uploaded = 0; }
     if (!arenaEnabled) return;
     for (let ai = 0; ai < arenaCur.length; ai++) {
@@ -2363,11 +2385,18 @@ struct VsOut { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
     const a = arenaCur[ARENA_MAIN];
     if (arenaEnabled) {
       const l2 = Math.min(len, 65536);
+      const dk = off * 65536 + l2;
+      const hit = uniformDedupe.get(dk);
+      if (hit) { stats.arenaDedupeHits = (stats.arenaDedupeHits || 0) + 1; return hit; }
       const reserve = Math.max(16, Math.ceil(l2 / 16) * 16);
       // hasDynamicOffset bindings use a fixed 64 KiB binding range; only the actual struct bytes are allocated/uploaded,
       // the arena always keeps 64 KiB of slack after the last allocation so offset + 64 KiB stays in bounds.
       const ao = arenaAllocFrom(ARENA_MAIN, bin, off, l2, reserve, 65536);
-      if (ao >= 0) return { buffer: a.buf, offset: 0, size: 65536, dyn: ao };
+      if (ao >= 0) {
+        const rec = { buffer: a.buf, offset: 0, size: 65536, dyn: ao };
+        uniformDedupe.set(dk, rec);
+        return rec;
+      }
     }
     const data = binU8(bin, off, Math.min(len, 65536));
     const buf = makeBuffer(data, GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST, 65536);
@@ -2385,30 +2414,92 @@ struct VsOut { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
     return { buffer: buf, offset: 0, size, dyn: 0 };
   }
 
-  function getStorageBuffer(key, size, bin, off, len) {
+  // Persistent guest storage buffers (gbufs). Thousands of tiny SSBOs accumulate over a session; one WebGPU buffer each
+  // costs a driver allocation (D3D12 aligns buffers to 64 KiB), so small read-only ones are bump-allocated from shared
+  // slabs. A buffer ever bound writable gets its own allocation: WebGPU forbids the same buffer being bound with both
+  // read-only and read-write storage usage in one dispatch/pass scope.
+  const GBUF_SLAB_BYTES = 8 << 20;
+  const GBUF_DEDICATED_BYTES = 256 << 10;
+  const gbufSlabs = [];              // { buf, cap, used }
+  function gbufAlloc(size, label, ro) {
+    const usage = GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC;
+    if (!ro || size >= GBUF_DEDICATED_BYTES) {
+      const buf = device.createBuffer({ label, size, usage });
+      stats.gbufDedicated = (stats.gbufDedicated || 0) + 1;
+      return { buf, off: 0, cap: size, dedicated: true };
+    }
+    const cap = Math.ceil(size / 256) * 256;
+    let slab = gbufSlabs.length ? gbufSlabs[gbufSlabs.length - 1] : null;
+    if (!slab || slab.used + cap > slab.cap) {
+      const sc = Math.max(GBUF_SLAB_BYTES, Math.ceil(cap / (1 << 20)) * (1 << 20));
+      const buf = device.createBuffer({ label: 'nvn ssbo ro slab ' + (sc >> 20) + 'MB', size: sc, usage });
+      slab = { buf, cap: sc, used: 0 };
+      gbufSlabs.push(slab);
+      stats.gbufSlabs = (stats.gbufSlabs || 0) + 1;
+    }
+    const off = slab.used; slab.used += cap;
+    return { buf: slab.buf, off, cap: size, dedicated: false };
+  }
+  function getStorageBuffer(key, size, bin, off, len, ro) {
     size = Math.max(16, Math.ceil((size | 0) / 4) * 4);
     let rec = gbufs.get(key);
     if (rec && rec.cap < size) {
       if (pass) endPass();
+      endComputePass();
       ensureEnc();
       const newCap = Math.max(size, rec.cap * 2, 256);
-      const nb = device.createBuffer({ label: 'nvn ssbo grow ' + key, size: newCap, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC });
-      try { enc.copyBufferToBuffer(rec.buf, 0, nb, 0, rec.cap); } catch (e) { reportError('ssbo grow copy ' + key + ': ' + e); }
-      encBuffers.push(rec.buf);
+      const growRo = ro && !rec.dedicated && newCap < GBUF_DEDICATED_BYTES;
+      const na = gbufAlloc(newCap, 'nvn ssbo grow ' + key, growRo);
+      try { enc.copyBufferToBuffer(rec.buf, rec.off, na.buf, na.off, rec.cap); } catch (e) { reportError('ssbo grow copy ' + key + ': ' + e); }
+      if (rec.dedicated) encBuffers.push(rec.buf);
       clearBgCache('ssbo grow');
-      rec = { buf: nb, cap: newCap };
+      rec = { buf: na.buf, off: na.off, cap: na.cap, dedicated: na.dedicated, lastData: null, gpuWrote: true };
       gbufs.set(key, rec);
     }
+    if (rec && !ro && !rec.dedicated) {
+      // First writable binding of a slab-packed read-only buffer: promote to its own buffer before use.
+      if (pass) endPass();
+      endComputePass();
+      ensureEnc();
+      const nb = device.createBuffer({ label: 'nvn ssbo rw ' + key, size: rec.cap,
+        usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC });
+      try { enc.copyBufferToBuffer(rec.buf, rec.off, nb, 0, rec.cap); } catch (e) { reportError('ssbo promote copy ' + key + ': ' + e); }
+      clearBgCache('ssbo promote');
+      rec = { buf: nb, off: 0, cap: rec.cap, dedicated: true, lastData: rec.lastData, gpuWrote: rec.gpuWrote };
+      gbufs.set(key, rec);
+      stats.gbufPromoted = (stats.gbufPromoted || 0) + 1;
+      stats.gbufDedicated = (stats.gbufDedicated || 0) + 1;
+    }
     if (!rec) {
-      const cap = Math.max(size, 256);
-      const buf = device.createBuffer({ label: 'nvn ssbo ' + key, size: cap, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC });
-      rec = { buf, cap };
+      const a = gbufAlloc(Math.max(size, 256), 'nvn ssbo ' + key, ro);
+      rec = { buf: a.buf, off: a.off, cap: a.cap, dedicated: a.dedicated, lastData: null, gpuWrote: false };
       gbufs.set(key, rec);
       stats.gbufs = (stats.gbufs || 0) + 1;
     }
     if (off !== undefined && len > 0) {
       if (off + len > bin.byteLength) { stats.drawsSkipped++; stats.lastDrawError = 'persistent storage upload oob'; return null; }
-      try { device.queue.writeBuffer(rec.buf, 0, binU8(bin, off, len).slice()); } catch (e) { reportError('ssbo upload ' + key + ': ' + e); return null; }
+      const view = binU8(bin, off, len);
+      // A read-only persistent storage buffer that was already uploaded with identical bytes (very common: the same
+      // tile/table buffer is bound by every dispatch/draw and every frame) does not need another writeBuffer copy.
+      let same = false;
+      if (ro && len <= 262144 && !rec.gpuWrote && rec.lastData && rec.lastData.length === len) {
+        const p = rec.lastData;
+        same = true;
+        for (let i = 0; i < len; i++) if (p[i] !== view[i]) { same = false; break; }
+      }
+      if (same) {
+        stats.gbufDedup = (stats.gbufDedup || 0) + 1;
+        stats.gbufDedupBytes = (stats.gbufDedupBytes || 0) + len;
+      } else {
+        try {
+          try { device.queue.writeBuffer(rec.buf, rec.off, view); }
+          catch (e) { device.queue.writeBuffer(rec.buf, rec.off, view.slice()); }
+        } catch (e) { reportError('ssbo upload ' + key + ': ' + e); return null; }
+        rec.lastData = (ro && len <= 262144) ? view.slice() : null;
+        rec.gpuWrote = false;
+        stats.gbufUploads = (stats.gbufUploads || 0) + 1;
+        stats.gbufBytes = (stats.gbufBytes || 0) + len;
+      }
     }
     return rec;
   }
@@ -2609,6 +2700,7 @@ struct VsOut { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
     const trec = textures.get(id);
     if (!trec) return;
     if (pass) endPass();
+    endComputePass();
     ensureEnc();
     const pipe = getMirrorBlitPipeline(trec.fmt);
     if (!pipe) return;
@@ -2676,6 +2768,7 @@ struct VsOut { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
       if (!ensureTex(rec)) continue;
       rec.lastUse = presentFrame;
       if (pass) endPass();
+      endComputePass();
       ensureEnc();
       try {
         enc.copyTextureToTexture({ texture: rec.tex, mipLevel: mip, origin: { x: 0, y: 0, z: layer } },
@@ -2700,7 +2793,7 @@ struct VsOut { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
           label: 'nvn zero-target attachment ' + key, size: { width: W, height: H, depthOrArrayLayers: 1 },
           format: 'rgba8unorm', mipLevelCount: 1, sampleCount: 1, usage: GPUTextureUsage.RENDER_ATTACHMENT,
         });
-        d = { tex, view: tex.createView() };
+        d = { tex, view: tex.createView(), w: W, h: H };
       } catch (e) { reportError('zero-target attachment ' + key + ': ' + e); return null; }
       dummyTargets.set(key, d);
     }
@@ -2744,9 +2837,10 @@ struct VsOut { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
           if (bd.z || (bd.addr === undefined && bd.off === undefined)) resource = { buffer: zeroStorage, offset: 0, size: 65536 };
           else if (bd.addr !== undefined) {
             const size = Math.max(16, Math.ceil((bd.size | 0) / 4) * 4);
-            const rec2 = getStorageBuffer(bd.addr, size, bin, bd.off, bd.len);
+            const rec2 = getStorageBuffer(bd.addr, size, bin, bd.off, bd.len, !!le.ro);
             if (!rec2) return { err: 'storage upload failed' };
-            resource = { buffer: rec2.buf, offset: 0, size };
+            if (!le.ro) rec2.gpuWrote = true;
+            resource = { buffer: rec2.buf, offset: rec2.off || 0, size };
           } else {
             const len = bd.len;
             if (bd.off + len > bin.byteLength) return { err: 'storage oob' };
@@ -2780,12 +2874,32 @@ struct VsOut { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
         entries.push({ binding: bd.b, resource: (le.k === 'u' || le.k === 's') ? staticBinding(resource) : resource });
       }
       if (entries.length !== rec.layout.filter((e) => e.g === g).length) return { err: 'bind count mismatch g=' + g };
-      try {
-        const bg = device.createBindGroup({ label: 'nvn compute group ' + g, layout: rec.layouts[g], entries });
-        bindGroups.push(bg);
-      } catch (e) {
-        return { err: 'createBindGroup g' + g + ': ' + String(e).slice(0, 160) };
+      // Cache the group by layout + concrete resources (same idea as the draw bind-group cache). Buffer bindings are
+      // encoded as buffer id/offset/size; samplers, views and samplers by object id. Transient one-shot buffers (blob
+      // fallbacks etc.) are never cached.
+      let ck = 'L' + objId(rec.layouts[g]) + '|', cacheable = true;
+      for (const e of entries) {
+        const r = e.resource;
+        if (r && r.buffer) {
+          if (transientBufs.has(r.buffer)) cacheable = false;
+          ck += e.binding + ':B' + objId(r.buffer) + ':' + (r.offset || 0) + ':' + (r.size || 0) + ';';
+        } else ck += e.binding + ':V' + objId(r) + ';';
       }
+      let bg = cacheable ? cbgCache.get(ck) : null;
+      if (bg) stats.cbgHit = (stats.cbgHit || 0) + 1;
+      else {
+        try {
+          bg = device.createBindGroup({ label: 'nvn compute group ' + g, layout: rec.layouts[g], entries });
+        } catch (e) {
+          return { err: 'createBindGroup g' + g + ': ' + String(e).slice(0, 160) };
+        }
+        stats.cbgNew = (stats.cbgNew || 0) + 1;
+        if (cacheable) {
+          if (cbgCache.size >= 16000) { cbgCache.clear(); stats.cbgClear = (stats.cbgClear || 0) + 1; }
+          cbgCache.set(ck, bg);
+        }
+      }
+      bindGroups.push(bg);
     }
     return { groups: bindGroups };
   }
@@ -2819,7 +2933,7 @@ struct VsOut { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
         await device.queue.onSubmittedWorkDone();
         rb = device.createBuffer({ size: 1024, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ });
         const e2 = device.createCommandEncoder();
-        e2.copyBufferToBuffer(rec.buf, 0, rb, 0, 1024);
+        e2.copyBufferToBuffer(rec.buf, rec.off || 0, rb, 0, Math.min(1024, rec.cap));
         device.queue.submit([e2.finish()]);
         await rb.mapAsync(GPUMapMode.READ);
         const src = new Uint8Array(rb.getMappedRange());
@@ -2915,23 +3029,26 @@ struct VsOut { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
       return;
     }
     try {
-      let cp;
-      try { cp = enc.beginComputePass(rec.rt && resourceTable ? { resourceTable } : {}); }
-      catch (e) { cp = enc.beginComputePass({}); }
-      // A compute pass needs an explicit setResourceTable call (the beginComputePass descriptor's resourceTable alone
-      // does not satisfy the pipeline's usesResourceTable validation).
-      if (rec.rt && resourceTable && typeof cp.setResourceTable === 'function') {
-        try { cp.setResourceTable(resourceTable); } catch (_) {}
+      if (!cpass) {
+        try { cpass = enc.beginComputePass(resourceTable ? { resourceTable } : {}); }
+        catch (e) { cpass = enc.beginComputePass({}); }
+        // A compute pass needs an explicit setResourceTable call (the beginComputePass descriptor's resourceTable alone
+        // does not satisfy the pipeline's usesResourceTable validation).
+        if (resourceTable && typeof cpass.setResourceTable === 'function') {
+          try { cpass.setResourceTable(resourceTable); } catch (_) {}
+        }
+        cpassPipe = null;
+        stats.computePassStarts = (stats.computePassStarts || 0) + 1;
       }
-      cp.setPipeline(rec.pipe);
-      for (let g = 0; g < br.groups.length; g++) cp.setBindGroup(g, br.groups[g]);
-      cp.dispatchWorkgroups(Math.max(1, c.g[0] | 0), Math.max(1, c.g[1] | 0), Math.max(1, c.g[2] | 0));
-      cp.end();
+      if (cpassPipe !== rec.pipe) { cpass.setPipeline(rec.pipe); cpassPipe = rec.pipe; }
+      for (let g = 0; g < br.groups.length; g++) cpass.setBindGroup(g, br.groups[g]);
+      cpass.dispatchWorkgroups(Math.max(1, c.g[0] | 0), Math.max(1, c.g[1] | 0), Math.max(1, c.g[2] | 0));
       stats.dispatches = (stats.dispatches || 0) + 1;
       stats.dispatchDrawn = (stats.dispatchDrawn || 0) + 1;
       if (stats.dispatches <= 6)
         log('C2 PRESENTER: dispatch #' + stats.dispatches + ' pipe ' + c.pipe + ' g=' + JSON.stringify(c.g) + ' cs=' + String(rec.cs).slice(0, 12) + ' binds=[' + describeBinds(binds) + ']');
     } catch (e) {
+      endComputePass();
       stats.dispSkipped = (stats.dispSkipped || 0) + 1;
       stats.lastDrawError = 'dispatch: ' + e;
       if ((stats.dispSkipped || 0) <= 6) reportError('dispatch pipe ' + c.pipe + ' threw: ' + e);
@@ -2960,6 +3077,7 @@ struct VsOut { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
     while (rt.length && rt[rt.length - 1] === null) rt.pop();
     if (nxDebug.skipTargets && rt.some((t) => t && nxDebug.skipTargets.includes(t.id))) return;
     if (nxDebug.skipNoColor && rt.length === 0) return;
+    endComputePass();  // a draw needs the encoder outside any compute pass
     if (!stats.firstDraw) stats.firstDraw = {};
     if (!stats.firstDraw[d.pipe]) {
       stats.firstDraw[d.pipe] = 1;
@@ -3046,9 +3164,10 @@ struct VsOut { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
           if (bd.z || (bd.addr === undefined && bd.off === undefined)) resource = resZeroS;
           else if (bd.addr !== undefined) {
             const size = Math.max(16, Math.ceil((bd.size | 0) / 4) * 4);
-            const recS = getStorageBuffer(bd.addr, size, bin, bd.off, bd.len);
+            const recS = getStorageBuffer(bd.addr, size, bin, bd.off, bd.len, !!le.ro);
             if (!recS) { stats.drawsSkipped++; stats.lastDrawError = 'persistent storage'; return; }
-            resource = { buffer: recS.buf, offset: 0, size, dyn: 0 };
+            if (!le.ro) recS.gpuWrote = true;
+            resource = { buffer: recS.buf, offset: recS.off || 0, size, dyn: 0 };
           } else {
             const len = bd.len;
             if (bd.off + len > bin.byteLength) { stats.drawsSkipped++; stats.lastDrawError = 'storage oob'; return; }
@@ -3167,6 +3286,7 @@ struct VsOut { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
     }
 
     { const _n = performance.now(); _T.vbi += _n - _ts; _ts = _n; }
+    endComputePass();
     if (prec.rt && dirtyMirrors.size) flushDirtyMirrors();
     // open/reuse render pass
     // Zero-target draws (storage-only fragment shaders) get their own render pass: one draw's storage output is often
@@ -3363,9 +3483,15 @@ struct VsOut { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
       const wm = window.__nxWasmMemory;
       bin = new Uint8Array(wm.buffer, msg.binOff, msg.binLen);
     } else bin = new Uint8Array(0);
-    let hasDrawVb = false;
-    for (const cc of cmds) if (cc.op === 'draw') { hasDrawVb = true; break; }
-    if (hasDrawVb) prepareBlobBuffer(bin); else curBlobRec = null;
+    let hasDrawVb = false, hasUpload = false;
+    for (const cc of cmds) { if (cc.op === 'draw') hasDrawVb = true; else if (cc.op === 'upload' || cc.op === 'writetex') { hasUpload = true; break; } }
+    if (hasDrawVb && !hasUpload) prepareBlobBuffer(bin);
+    else {
+      // A batch carrying texture uploads has a binary payload dominated by texels: copying all of it into a GPU blob
+      // buffer for vertex/index data wastes VRAM and upload bandwidth (the uploads are written separately anyway).
+      curBlobRec = null;
+      if (hasUpload) { const old = blobRing[curArenaSlot]; if (old) { try { old.buf.destroy(); } catch (_) {} blobRing[curArenaSlot] = null; } }
+    }
     arenaReset(cmds, bin);
     const tbArena = performance.now();
     // Register shader modules and kick off all new pipelines of this batch concurrently before running the ordered
@@ -3678,15 +3804,21 @@ struct VsOut { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
     }
     for (const m of mirrors.values()) mirrorBytes += tf(__nxFmtBpp(m.fmt || 'rgba8unorm'), m.w || 1, m.h || 1, m.layers || 1, m.mips || 1);
     for (const m of depthMirrors.values()) depthMirrorBytes += tf(4, m.w || 1, m.h || 1, m.layers || 1, m.mips || 1);
-    for (const m of storageMirrors.values()) { const rec = textures.get(m.id); if (rec) storageMirrorBytes += tf(__nxFmtBpp(m.fmt || 'rgba16float'), rec.w, rec.h, rec.dim === '3d' ? rec.d : rec.layers, rec.mips); }
-    let gbufBytes = 0, gbufN = 0;
+    for (const [id, m] of storageMirrors) { const rec = textures.get(id); if (rec) storageMirrorBytes += tf(__nxFmtBpp(m.fmt || 'rgba16float'), rec.w, rec.h, rec.dim === '3d' ? rec.d : rec.layers, m.mips || rec.mips); }
+    let gbufBytes = 0, gbufN = 0, gbufSlabBytes = 0;
     for (const r of gbufs.values()) { gbufBytes += r.cap; gbufN++; }
+    for (const s of gbufSlabs) gbufSlabBytes += s.cap;
+    let rsBytes = 0; for (const s of readSnapshots.values()) rsBytes += __nxFmtBpp(s.fmt) * s.w * s.h;
+    let dtBytes = 0; for (const d of dummyTargets.values()) dtBytes += (d.w || 0) * (d.h || 0) * 4;
+    let thBytes = 0; for (const st of taauHist.values()) thBytes += st.w * st.h * 8 * 2;
     const MB = (v) => +(v / 1048576).toFixed(1);
     return {
       texCount: textures.size, texLiveCount: Array.from(textures.values()).filter(r => !!r.tex).length, texEvictedCount: Array.from(textures.values()).filter(r => !r.tex).length,
       texLiveMB: MB(texLive), fullLiveMB: MB(fullLive), sampledMipMB: MB(mipBytes), texAllocMB: MB(texAlloc), texEvictedMB: MB(texEvicted),
-      mirrorsLive: mirrors.size, mirrorMB: MB(mirrorBytes), depthMirrorMB: MB(depthMirrorBytes), storageMirrorMB: MB(storageMirrorBytes),
-      gbufN, gbufMB: MB(gbufBytes), tableSlots: tableSlotKeys.size, pendingSlotKills: pendingSlotKills.size, pendingSlotKillMB: MB(pendingSlotKillBytes),
+      mirrorsLive: mirrors.size, mirrorMB: MB(mirrorBytes), depthMirrorMB: MB(depthMirrorBytes), storageMirrorMB: MB(storageMirrorBytes), storageMirrorsLive: storageMirrors.size,
+      readSnapshotMB: MB(rsBytes), readSnapshotCount: readSnapshots.size, dummyTargetMB: MB(dtBytes), dummyTargetCount: dummyTargets.size,
+      taauHistMB: MB(thBytes), taauHistCount: taauHist.size,
+      gbufN, gbufMB: MB(gbufBytes), gbufSlabMB: MB(gbufSlabBytes), gbufSlabs: gbufSlabs.length, gbufDedicated: stats.gbufDedicated || 0, tableSlots: tableSlotKeys.size, pendingSlotKills: pendingSlotKills.size, pendingSlotKillMB: MB(pendingSlotKillBytes),
       blobRingMB: MB(blobRing.reduce((s, r) => s + (r ? r.cap : 0), 0)),
       arenaMB: MB(arenaCur.reduce((s, a) => s + a.cap, 0)),
       slotKills: stats.slotKills || 0, slotKillMB: +(stats.slotKillMB || 0).toFixed(1),
@@ -3986,12 +4118,15 @@ struct VsOut { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
     } catch (e) { return 'ERR ' + e; }
     finally { try { buf?.unmap(); buf?.destroy(); } catch (_) {} }
   };
-  window.__nxBufInfo = () => Array.from(gbufs.entries()).map(([k, v]) => ({ k, cap: v.cap }));
+  window.__nxBufInfo = () => Array.from(gbufs.entries()).map(([k, v]) => ({ k, cap: v.cap, off: v.off || 0, dedicated: !!v.dedicated }));
+  window.__nxResCount = () => ({ textures: textures.size, views: views.size, bg: bgCache.size, cbg: cbgCache.size, gbufs: gbufs.size, gbufSlabs: gbufSlabs.length,
+    pipelines: pipelines.size, modules: modules.size, shaderCode: shaderCode.size, mirrors: mirrors.size, storageMirrors: storageMirrors.size,
+    depthMirrors: depthMirrors.size, readSnapshots: readSnapshots.size, dummyTargets: dummyTargets.size, taauHist: taauHist.size, fallbackViews: fallbackViews.size, samplers: samplers.size });
   window.__nxWriteBufU32 = (key, byteOff, arr) => {
     const rec = gbufs.get(key);
     if (!rec) return 'ERR no buf ' + key;
     try {
-      device.queue.writeBuffer(rec.buf, byteOff | 0, new Uint32Array(arr));
+      device.queue.writeBuffer(rec.buf, (rec.off || 0) + (byteOff | 0), new Uint32Array(arr));
       return 'ok';
     } catch (e) { return 'ERR ' + e; }
   };
@@ -4004,7 +4139,7 @@ struct VsOut { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
       await device.queue.onSubmittedWorkDone();
       rb = device.createBuffer({ size: n, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ });
       const e = device.createCommandEncoder();
-      e.copyBufferToBuffer(rec.buf, 0, rb, 0, n);
+      e.copyBufferToBuffer(rec.buf, rec.off || 0, rb, 0, n);
       device.queue.submit([e.finish()]);
       await rb.mapAsync(GPUMapMode.READ);
       const u = new Uint32Array(rb.getMappedRange()).slice(0, Math.min(n >>> 2, 512));
