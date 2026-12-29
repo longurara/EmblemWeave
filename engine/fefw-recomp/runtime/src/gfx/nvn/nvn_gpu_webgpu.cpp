@@ -522,6 +522,21 @@ VFmt vk_vertex_format(VkFormat f) {
     }
 }
 
+// Vertex attribute formats WebGPU cannot fetch directly get converted in the runtime's per-draw vertex staging copy
+// into a synthetic float32x4 stream:
+//   1 = NVN RGB10A2SN (signed normalized 10_10_10_2) -> float32x4 normalized (normals/tangents)
+//   2/3/4 = R8UI / RG8UI / RGBA8UI -> float32x4 whose component bit patterns are the raw zero-extended bytes (the
+//           lifted vertex shaders read bone indices with bitcast<i32>(component); NVN integer fetch keeps raw bits)
+static int vk_vertex_conv_kind(int nvn_format) {
+    switch (nvn_format) {
+    case NVN_FORMAT_RGB10A2SN: return 1;
+    case NVN_FORMAT_R8UI: return 2;
+    case NVN_FORMAT_RG8UI: return 3;
+    case NVN_FORMAT_RGBA8UI: return 4;
+    default: return 0;
+    }
+}
+
 // ---- state -----------------------------------------------------------------------------------------------------
 struct ClearState {
     bool has = false;
@@ -708,7 +723,8 @@ struct PipeStrCache {
 // Scratch containers reused across replay_graphics_draw calls (cleared each draw, capacity retained) so the per-draw
 // hot path does not allocate/free several small vectors per draw.
 struct DrawVBBComp { int nvnSlot; uint32_t stride; uint32_t off; };
-struct DrawVBB { int nvnSlot; bool dummy; uint32_t stride; bool inst; std::vector<DrawVBBComp> extra; };
+struct DrawVBConv { uint32_t srcOff; uint32_t dstOff; uint8_t kind; };
+struct DrawVBB { int nvnSlot; bool dummy; uint32_t stride; bool inst; std::vector<DrawVBBComp> extra; std::vector<DrawVBConv> conv; uint32_t srcStride = 0; };
 struct DrawVBA { int loc; int slot; uint32_t off; const char* fmt; };
 struct DrawRTarget { uint32_t id = 0, mip = 0, layer = 0; const std::string* fmt = nullptr; };
 struct DrawVBData { int slot; size_t off; uint32_t len; };
@@ -2550,6 +2566,307 @@ static bool hoist_resource_samplers(std::string& code, int& count) {
 
 static std::string wgpu_storage_format(const std::string& actual);
 
+// ---- WGSL fixed-function alpha test -------------------------------------------------------------------------------
+// WebGPU has no alpha-test pipeline state, so a fragment shader that runs with NVN's alpha test enabled gets a wrapped
+// return: every `return <color>` in the fragment entry first tests output location 0's alpha against the referenced value
+// and executes `discard` when the test fails (the same semantics as the native backend's spirv_alpha_test patch).
+// The reference value is embedded as a bitcast constant, so the pipeline key includes the alpha function + reference bits.
+namespace wgsl_alpha {
+
+inline bool identChar(char c) { return std::isalnum(static_cast<unsigned char>(c)) || c == '_'; }
+
+std::string trimRange(const std::string& s, size_t a, size_t b) {
+    while (a < b && std::isspace(static_cast<unsigned char>(s[a]))) ++a;
+    while (b > a && std::isspace(static_cast<unsigned char>(s[b - 1]))) --b;
+    return s.substr(a, b - a);
+}
+std::string trimStr(const std::string& s) { return trimRange(s, 0, s.size()); }
+
+// Skip whitespace and comments starting at p.
+size_t skipWsComments(const std::string& s, size_t p, size_t end) {
+    while (p < end) {
+        if (std::isspace(static_cast<unsigned char>(s[p]))) { ++p; continue; }
+        if (p + 1 < end && s[p] == '/' && s[p + 1] == '/') {
+            p = s.find('\n', p + 2);
+            if (p == std::string::npos || p > end) return end;
+            continue;
+        }
+        if (p + 1 < end && s[p] == '/' && s[p + 1] == '*') {
+            const size_t e = s.find("*/", p + 2);
+            if (e == std::string::npos || e + 2 > end) return end;
+            p = e + 2;
+            continue;
+        }
+        break;
+    }
+    return p;
+}
+
+size_t matchPair(const std::string& s, size_t open, char oc, char cc, size_t end) {
+    int depth = 0;
+    for (size_t i = open; i < end; ++i) {
+        if (s[i] == '/' && i + 1 < end && s[i + 1] == '/') {
+            const size_t e = s.find('\n', i + 2);
+            if (e == std::string::npos || e >= end) return std::string::npos;
+            i = e;
+            continue;
+        }
+        if (s[i] == '/' && i + 1 < end && s[i + 1] == '*') {
+            const size_t e = s.find("*/", i + 2);
+            if (e == std::string::npos || e + 2 > end) return std::string::npos;
+            i = e + 1;
+            continue;
+        }
+        if (s[i] == oc) ++depth;
+        else if (s[i] == cc) { if (--depth == 0) return i; }
+    }
+    return std::string::npos;
+}
+
+std::vector<std::string> splitTop(const std::string& s, char sep) {
+    std::vector<std::string> out;
+    int ang = 0, par = 0, brk = 0;
+    size_t start = 0;
+    for (size_t i = 0; i <= s.size(); ++i) {
+        const char c = i < s.size() ? s[i] : sep;
+        if (i < s.size()) {
+            if (c == '<') ++ang; else if (c == '>') { if (ang) --ang; }
+            else if (c == '(') ++par; else if (c == ')') { if (par) --par; }
+            else if (c == '[') ++brk; else if (c == ']') { if (brk) --brk; }
+        }
+        if (c == sep && i < s.size() && (ang || par || brk)) continue;
+        if (c == sep) {
+            std::string p = trimRange(s, start, i);
+            if (!p.empty()) out.push_back(std::move(p));
+            start = i + 1;
+        }
+    }
+    return out;
+}
+
+// Parse @location(N) value from an attribute list; returns true when N == 0.
+bool hasLocationZero(const std::string& attrs) {
+    size_t p = 0;
+    while ((p = attrs.find("@location", p)) != std::string::npos) {
+        size_t q = p + 9;
+        while (q < attrs.size() && std::isspace(static_cast<unsigned char>(attrs[q]))) ++q;
+        if (q >= attrs.size() || attrs[q] != '(') { p = q; continue; }
+        const size_t e = attrs.find(')', q);
+        if (e == std::string::npos) return false;
+        std::string v = trimStr(attrs.substr(q + 1, e - q - 1));
+        if (v == "0" || v == "0u" || v == "0i" || v == "0U") return true;
+        p = e + 1;
+    }
+    return false;
+}
+
+struct EntryInfo {
+    size_t fnPos = std::string::npos, lparen = std::string::npos, rparen = std::string::npos;
+    size_t braceOpen = std::string::npos, braceClose = std::string::npos;
+    std::string retType, alphaExpr;
+};
+
+// Build the alpha accessor expression for a value called `var` of return type `ret`.
+bool alphaExprForType(const std::string& code, const std::string& ret, const std::string& var, std::string& expr) {
+    const std::string r = trimStr(ret);
+    if (r.empty()) return false;
+    if (!r.empty() && r[0] == '@') {
+        if (!hasLocationZero(r)) return false;
+        if (r.find("vec4<f32>") == std::string::npos) return false;
+        expr = var + ".a";
+        return true;
+    }
+    if (r == "vec4<f32>") { expr = var + ".a"; return true; }
+    // Named output struct (Naga's FragmentOutput / Tint's tint_symbol_N): pick the member at @location(0), or the
+    // first vec4 member when the producer omitted the location attributes.
+    if (r.empty() || !std::isalpha(static_cast<unsigned char>(r[0])) && r[0] != '_') return false;
+    for (char c : r) if (!identChar(c)) return false;
+    size_t p = 0;
+    size_t structBrace = std::string::npos;
+    while ((p = code.find("struct", p)) != std::string::npos) {
+        const bool leftOk = p == 0 || !identChar(code[p - 1]);
+        size_t q = p + 6;
+        if (!leftOk || (q < code.size() && identChar(code[q]))) { p += 6; continue; }
+        q = skipWsComments(code, q, code.size());
+        if (code.compare(q, r.size(), r) == 0) {
+            size_t e = q + r.size();
+            if (e >= code.size() || !identChar(code[e])) {
+                e = skipWsComments(code, e, code.size());
+                if (e < code.size() && code[e] == '{') { structBrace = e; break; }
+            }
+        }
+        p += 6;
+    }
+    if (structBrace == std::string::npos) return false;
+    const size_t structEnd = matchPair(code, structBrace, '{', '}', code.size());
+    if (structEnd == std::string::npos) return false;
+    const std::string body = code.substr(structBrace + 1, structEnd - structBrace - 1);
+    std::string fallback;
+    for (const std::string& field : splitTop(body, ',')) {
+        const size_t colon = field.find(':');
+        if (colon == std::string::npos) continue;
+        const std::string lhs = trimRange(field, 0, colon);
+        const std::string rhs = trimStr(field.substr(colon + 1));
+        if (rhs.find("vec4<f32>") == std::string::npos) continue;
+        // The field name is the last identifier in the left-hand side after any attributes.
+        size_t ne = lhs.size();
+        while (ne > 0 && !identChar(lhs[ne - 1])) --ne;
+        size_t ns = ne;
+        while (ns > 0 && identChar(lhs[ns - 1])) --ns;
+        if (ne == ns) continue;
+        const std::string name = lhs.substr(ns, ne - ns);
+        if (hasLocationZero(lhs)) { expr = var + "." + name + ".a"; return true; }
+        if (fallback.empty()) fallback = var + "." + name + ".a";
+    }
+    if (!fallback.empty()) { expr = fallback; return true; }
+    return false;
+}
+
+bool findEntry(const std::string& code, const char* entry, EntryInfo& info) {
+    const std::string en = entry ? entry : "main";
+    size_t pos = 0;
+    while ((pos = code.find("fn", pos)) != std::string::npos) {
+        bool leftOk = pos == 0 || !identChar(code[pos - 1]);
+        size_t q = pos + 2;
+        bool rightOk = q >= code.size() || !identChar(code[q]);
+        if (!leftOk || !rightOk) { pos += 2; continue; }
+        q = skipWsComments(code, q, code.size());
+        if (code.compare(q, en.size(), en) != 0) { pos += 2; continue; }
+        size_t e = q + en.size();
+        if (e < code.size() && identChar(code[e])) { pos += 2; continue; }
+        // Must be the @fragment entry point: @fragment precedes fn (possibly with whitespace/comments).
+        size_t b = pos;
+        while (b > 0) {
+            const size_t prev = b - 1;
+            if (std::isspace(static_cast<unsigned char>(code[prev]))) { b = prev; continue; }
+            // allow a block comment right before fn
+            if (prev >= 1 && code[prev] == '/' && code[prev - 1] == '*') {
+                const size_t st = code.rfind("/*", prev >= 1 ? prev - 1 : 0);
+                if (st == std::string::npos) break;
+                b = st; continue;
+            }
+            break;
+        }
+        if (b < 9 || code.compare(b - 9, 9, "@fragment") != 0) { pos += 2; continue; }
+        info.fnPos = pos;
+        q = skipWsComments(code, e, code.size());
+        if (q >= code.size() || code[q] != '(') { pos += 2; continue; }
+        info.lparen = q;
+        info.rparen = matchPair(code, q, '(', ')', code.size());
+        if (info.rparen == std::string::npos) { pos += 2; continue; }
+        q = skipWsComments(code, info.rparen + 1, code.size());
+        if (q + 1 >= code.size() || code[q] != '-' || code[q + 1] != '>') { pos += 2; continue; }
+        q = skipWsComments(code, q + 2, code.size());
+        const size_t retStart = q;
+        while (q < code.size() && code[q] != '{') {
+            if (code[q] == '/' && q + 1 < code.size() && (code[q + 1] == '/' || code[q + 1] == '*')) break;
+            ++q;
+        }
+        if (q >= code.size() || code[q] != '{') { pos += 2; continue; }
+        info.braceOpen = q;
+        info.braceClose = matchPair(code, q, '{', '}', code.size());
+        if (info.braceClose == std::string::npos) { pos += 2; continue; }
+        info.retType = trimRange(code, retStart, q);
+        return true;
+    }
+    return false;
+}
+
+// Rewrite a fragment WGSL entry to discard outputs whose location-0 alpha fails func (NVNalphaFunc 1..7).
+bool wrapFragmentAlphaTest(std::string& code, const char* entry, int func, float ref) {
+    if (func < 1 || func > 7) return false;
+    EntryInfo info;
+    if (!findEntry(code, entry, info)) return false;
+    if (!alphaExprForType(code, info.retType, "nxrt_at_r", info.alphaExpr)) return false;
+    static const char* const kOps[] = {"", "", "<", "==", "<=", ">", "!=", ">="};
+    uint32_t refBits = 0;
+    std::memcpy(&refBits, &ref, 4);
+    std::string out;
+    out.reserve(code.size() + 768);
+    out.append(code, 0, info.braceOpen + 1);
+    const size_t end = info.braceClose;
+    size_t i = info.braceOpen + 1;
+    int wrapped = 0;
+    while (i < end) {
+        const char c = code[i];
+        if (c == '/' && i + 1 < end && code[i + 1] == '/') {
+            const size_t e = code.find('\n', i + 2);
+            const size_t stop = (e == std::string::npos || e > end) ? end : e;
+            out.append(code, i, stop - i);
+            i = stop;
+            continue;
+        }
+        if (c == '/' && i + 1 < end && code[i + 1] == '*') {
+            const size_t e = code.find("*/", i + 2);
+            const size_t stop = (e == std::string::npos || e + 2 > end) ? end : e + 2;
+            out.append(code, i, stop - i);
+            i = stop;
+            continue;
+        }
+        if (identChar(c)) {
+            size_t j = i;
+            while (j < end && identChar(code[j])) ++j;
+            if (j - i == 6 && code.compare(i, 6, "return") == 0) {
+                // Find the terminating semicolon of the return expression at top level.
+                size_t e = j;
+                int depth = 0;
+                while (e < end) {
+                    const char d = code[e];
+                    if (d == '/' && e + 1 < end && code[e + 1] == '/') {
+                        const size_t le = code.find('\n', e + 2);
+                        e = (le == std::string::npos || le > end) ? end : le;
+                        continue;
+                    }
+                    if (d == '/' && e + 1 < end && code[e + 1] == '*') {
+                        const size_t le = code.find("*/", e + 2);
+                        e = (le == std::string::npos || le + 2 > end) ? end : le + 2;
+                        continue;
+                    }
+                    if (d == '(' || d == '[' || d == '{') ++depth;
+                    else if (d == ')' || d == ']' || d == '}') { if (depth == 0) break; --depth; }
+                    else if (d == ';' && depth == 0) break;
+                    ++e;
+                }
+                if (e < end && code[e] == ';') {
+                    const std::string expr = trimRange(code, j, e);
+                    if (!expr.empty()) {
+                        out += "{\n    let nxrt_at_r = ";
+                        out += expr;
+                        out += ";\n";
+                        if (func == 1) {
+                            out += "    discard;\n";
+                        } else {
+                            char line[128];
+                            std::snprintf(line, sizeof line, "    let nxrt_at_ref = bitcast<f32>(%uu);\n", refBits);
+                            out += line;
+                            out += "    let nxrt_at_a = ";
+                            out += info.alphaExpr;
+                            out += ";\n    if (!(nxrt_at_a ";
+                            out += kOps[func];
+                            out += " nxrt_at_ref)) { discard; }\n";
+                        }
+                        out += "    return nxrt_at_r;\n  }";
+                        ++wrapped;
+                        i = e + 1;
+                        continue;
+                    }
+                }
+            }
+            out.append(code, i, j - i);
+            i = j;
+            continue;
+        }
+        out.push_back(c);
+        ++i;
+    }
+    if (wrapped == 0) return false;
+    out.append(code, end, code.size() - end);
+    code.swap(out);
+    return true;
+}
+
+}  // namespace wgsl_alpha
+
 std::string specialize_shader_wgsl(const ShaderInfo* si, const std::set<std::pair<uint32_t, uint32_t>>& depthKeys,
                                    const std::vector<DrawIntFloatKey>& intKeys,
                                    const std::vector<DrawSwzKey>& swzKeys,
@@ -2883,6 +3200,8 @@ void replay_graphics_draw(GpuState& g, const DrawInput& di) {
     if (vattrs.capacity() < 16) vattrs.reserve(16);
     int streamSlot[16];
     for (int& s : streamSlot) s = -1;
+    int convSlot[16];
+    for (int& s : convSlot) s = -1;
     bool needDummy = false;
     uint32_t locSeenMask = 0;
     for (const ShaderIo& in : vs->refl.inputs) {
@@ -2892,37 +3211,68 @@ void replay_graphics_draw(GpuState& g, const DrawInput& di) {
             if (loc >= 30) continue;
             if (locSeenMask & (1u << loc)) continue;
             locSeenMask |= (1u << loc);
-            bool ok = false;
+            bool ok = false, convAdded = false;
             VFmt vf{};
             int stream = -1;
             uint32_t off = 0, stride = 0;
             bool inst = false;
             if (loc < g.attr_count && loc < 16) {
                 const AttrState& a = g.attr[loc];
+                const int convKind = vk_vertex_conv_kind(a.format);
                 vf = vk_vertex_format(vertex_format(a.format));
                 stream = a.stream & 15;
                 off = static_cast<uint32_t>(a.offset);
                 const int wantCls = in.type == ScalarType::Uint ? 2 : in.type == ScalarType::Sint ? 1 : 0;
-                if (vf.name && stream >= 0 && stream < 16 && g.vtx[stream].addr && g.vtx[stream].size &&
-                    static_cast<uint32_t>(stream) < g.stream_count) {
+                const bool streamOk = stream >= 0 && stream < 16 && g.vtx[stream].addr && g.vtx[stream].size &&
+                                      static_cast<uint32_t>(stream) < g.stream_count && g.stream[stream].stride > 0;
+                if (convKind && streamOk) {
+                    stride = static_cast<uint32_t>(g.stream[stream].stride);
+                    inst = g.stream[stream].divisor > 0;
+                    int cs = convSlot[stream];
+                    if (cs < 0) {
+                        cs = static_cast<int>(vbs.size());
+                        DrawVBB nb{};
+                        nb.nvnSlot = stream;
+                        nb.dummy = false;
+                        nb.stride = 0;
+                        nb.inst = inst;
+                        nb.srcStride = stride;
+                        vbs.push_back(nb);
+                        convSlot[stream] = cs;
+                    }
+                    const uint32_t dstOff = vbs[cs].stride;
+                    vbs[cs].stride += 16;
+                    vbs[cs].conv.push_back({off, dstOff, static_cast<uint8_t>(convKind)});
+                    vattrs.push_back({static_cast<int>(loc), cs, dstOff, "float32x4"});
+                    convAdded = true;
+                    ok = true;
+                } else if (!convKind && vf.name && streamOk) {
                     stride = static_cast<uint32_t>(g.stream[stream].stride);
                     inst = g.stream[stream].divisor > 0;
                     if (vf.cls != wantCls) {
                         once_log(g, "attrclass:" + std::to_string(loc) + ":" + vs->hash,
                                  "vertex attr loc %u class mismatch for %s (shader type %d, attr class %d); treated missing", loc,
                                  vs->hash.c_str(), wantCls, vf.cls);
-                    } else if (stride > 0) {
+                    } else {
                         ok = true;
                     }
                 }
             }
             if (ok) {
-                if (streamSlot[stream] < 0) {
-                    streamSlot[stream] = static_cast<int>(vbs.size());
-                    vbs.push_back({stream, false, stride, inst});
+                if (!convAdded) {
+                    if (streamSlot[stream] < 0) {
+                        streamSlot[stream] = static_cast<int>(vbs.size());
+                        vbs.push_back({stream, false, stride, inst});
+                    }
+                    vattrs.push_back({static_cast<int>(loc), streamSlot[stream], off, vf.name});
                 }
-                vattrs.push_back({static_cast<int>(loc), streamSlot[stream], off, vf.name});
             } else {
+                {
+                    const int dfmt = loc < g.attr_count ? g.attr[loc].format : -1;
+                    const int dstream = loc < g.attr_count ? g.attr[loc].stream : -1;
+                    once_log(g, "attrmiss:" + std::to_string(loc) + ":" + vs->hash,
+                             "vertex attr loc %u unbound for %s (fmt=%d stream=%d); using zero default", loc, vs->hash.c_str(), dfmt, dstream);
+                }
                 needDummy = true;
                 VBA a;
                 a.loc = static_cast<int>(loc);
@@ -2938,9 +3288,9 @@ void replay_graphics_draw(GpuState& g, const DrawInput& di) {
     while (static_cast<int>(vbs.size()) + (needDummy ? 1 : 0) > 8) {
         int mi = -1, mj = -1;
         for (int i = 0; i < static_cast<int>(vbs.size()) && mi < 0; ++i) {
-            if (vbs[i].dummy) continue;
+            if (vbs[i].dummy || !vbs[i].conv.empty()) continue;
             for (int j = i + 1; j < static_cast<int>(vbs.size()); ++j) {
-                if (vbs[j].dummy || vbs[j].inst != vbs[i].inst) continue;
+                if (vbs[j].dummy || !vbs[j].conv.empty() || vbs[j].inst != vbs[i].inst) continue;
                 if (static_cast<uint64_t>(vbs[i].stride) + vbs[j].stride > 2048) continue;
                 mi = i; mj = j; break;
             }
@@ -3057,6 +3407,16 @@ void replay_graphics_draw(GpuState& g, const DrawInput& di) {
     uint32_t nonNullColors = 0;
     for (uint32_t i = 0; i < rts.size(); ++i) if (rts[i].id) nonNullColors = i + 1;
     const uint32_t targetCount = std::min<uint32_t>(8, std::max(nonNullColors, maxOut));
+    // NVN fixed-function alpha test (fragment output 0 alpha vs SetAlphaRef): WebGPU has no such pipeline state, so the
+    // fragment WGSL gets a per-(function, ref) variant that discards failing fragments (see wgsl_alpha above).
+    const bool alphaTest = fs && nonNullColors > 0 &&
+                           g.color.alpha_test >= NVN_ALPHA_FUNC_NEVER && g.color.alpha_test <= NVN_ALPHA_FUNC_GEQUAL;
+    const int alphaFunc = alphaTest ? g.color.alpha_test : 0;
+    uint32_t alphaRefBits = 0;
+    if (alphaTest && alphaFunc != NVN_ALPHA_FUNC_NEVER) {
+        const float ref = g.alpha_ref;
+        std::memcpy(&alphaRefBits, &ref, 4);
+    }
 
 #if NX_WEB_PROF
     { const double t = prof_ms(); g.prof_d_rt += t - d_mark; d_mark = t; }
@@ -3621,6 +3981,8 @@ void replay_graphics_draw(GpuState& g, const DrawInput& di) {
         for (const VBA& a : vattrs) { h.i32(a.loc); h.i32(a.slot); h.u32(a.off); h.str(a.fmt); }
         h.i32(dummySlot);
         h.u32(usesRT ? 1u : 0u);
+        h.u32(static_cast<uint32_t>(alphaFunc));
+        h.u32(alphaRefBits);
         dpk = {h.a, h.b};
     }
     auto phit = g.draw_pipes.find(dpk);
@@ -3794,10 +4156,11 @@ void replay_graphics_draw(GpuState& g, const DrawInput& di) {
     bool vsVarChanged = false, fsVarChanged = false;
     {
         const bool anySpec = !intFloatKeys.empty() || !swizzleKeys.empty() || !uniConvs.empty() || !stxVarRewrites.empty() ||
-                             bp.hasHoist;
+                             bp.hasHoist || alphaTest;
         if (anySpec) {
             auto resolveVariant = [&](const ShaderInfo* si, int stageId, bool& changedOut) -> const GpuState::SpecEntry* {
                 std::string sk = si->hash;
+                if (stageId == 1 && alphaTest) sk += "|at" + std::to_string(alphaFunc) + ":" + std::to_string(alphaRefBits);
                 for (const auto& rw : stxVarRewrites)
                     if (rw.stageId == stageId) sk += "|x:" + rw.name + ":" + rw.fmt;
                 for (const auto& kv : intFloatKeys) sk += "|i" + std::to_string(kv.g) + ":" + std::to_string(kv.b) + ":" + kv.fmt;
@@ -3830,6 +4193,17 @@ void replay_graphics_draw(GpuState& g, const DrawInput& di) {
                 int hc = 0;
                 hoist_resource_samplers(code, hc);
                 for (const BindUniConv& u : uniConvs) rewrite_uniform_to_storage(code, u.g, u.b);
+                if (stageId == 1 && alphaTest) {
+                    if (wgsl_alpha::wrapFragmentAlphaTest(code, fsEntry.c_str(), alphaFunc, g.alpha_ref)) {
+                        once_log(g, "alpha:" + si->hash + ":" + std::to_string(alphaFunc) + ":" + std::to_string(alphaRefBits),
+                                 "alpha test fragment %s func=%d ref=%.6g (wrapped WGSL)", si->hash.c_str(), alphaFunc,
+                                 static_cast<double>(g.alpha_ref));
+                    } else {
+                        once_log(g, "alphafail:" + si->hash + ":" + std::to_string(alphaFunc),
+                                 "alpha test wrapper failed for fragment %s (func=%d); draw runs without alpha test", si->hash.c_str(),
+                                 alphaFunc);
+                    }
+                }
                 GpuState::SpecEntry ent;
                 const bool changed = code != si->wgsl;
                 if (changed) {
@@ -3975,6 +4349,58 @@ void replay_graphics_draw(GpuState& g, const DrawInput& di) {
         const bool inst = vbs[i].inst;
         const uint64_t rangeStart = inst ? 0ull : vtxStart;
         const uint64_t rangeEnd = inst ? (instUsed > 0 ? instUsed - 1 : 0ull) : vtxEnd;
+        if (!vbs[i].conv.empty()) {
+            // Synthetic stream: read the source NVN stream and repack converted attributes into float32x4 fields.
+            const BufRange& r = g.vtx[vbs[i].nvnSlot];
+            if (!r.addr || !r.size) { skip_draw(g, "vb-unbound"); return; }
+            const uint32_t srcStride = vbs[i].srcStride;
+            const uint64_t elemCount = rangeEnd >= rangeStart ? rangeEnd - rangeStart + 1 : 0;
+            const uint64_t maxElems = (64ull << 20) / vbs[i].stride;
+            const uint64_t elems = std::min<uint64_t>(std::max<uint64_t>(elemCount, 1), std::max<uint64_t>(1, maxElems));
+            const uint32_t newStride = vbs[i].stride;
+            const uint32_t n = static_cast<uint32_t>((elems * newStride + 3) & ~3ull);
+            if (n == 0) { skip_draw(g, "vb-empty"); return; }
+            const uint64_t srcOff = rangeStart * srcStride;
+            if (srcOff >= r.size) { skip_draw(g, "vb-empty"); return; }
+            const uint64_t want64 = std::min<uint64_t>({r.size - srcOff, elems * srcStride, 64ull << 20});
+            std::vector<uint8_t> src(static_cast<size_t>(want64), 0);
+            guest_read_fast(r.addr + srcOff, src.data(), src.size());
+            size_t off = 0;
+            uint8_t* dst = g.batch.add_uninit(n, &off);
+            std::memset(dst, 0, n);
+            const size_t srcBytes = src.size();
+            for (uint64_t k = 0; k < elems; ++k) {
+                const uint64_t so = k * srcStride;
+                if (so + srcStride > srcBytes) break;
+                const uint8_t* sv = src.data() + so;
+                uint8_t* dv = dst + k * newStride;
+                for (const DrawVBConv& c : vbs[i].conv) {
+                    const uint8_t* sp = sv + c.srcOff;
+                    if (c.kind == 1) {
+                        uint32_t w = 0;
+                        std::memcpy(&w, sp, 4);
+                        int cr = static_cast<int>(w & 0x3ffu); if (cr & 0x200) cr -= 1024;
+                        int cg = static_cast<int>((w >> 10) & 0x3ffu); if (cg & 0x200) cg -= 1024;
+                        int cb = static_cast<int>((w >> 20) & 0x3ffu); if (cb & 0x200) cb -= 1024;
+                        int ca = static_cast<int>((w >> 30) & 3u); if (ca & 2) ca -= 4;
+                        float outv[4] = {
+                            std::max(-1.0f, cr / 511.0f), std::max(-1.0f, cg / 511.0f),
+                            std::max(-1.0f, cb / 511.0f), std::max(-1.0f, static_cast<float>(ca))};
+                        std::memcpy(dv + c.dstOff, outv, 16);
+                    } else {
+                        uint32_t bits[4] = {0, 0, 0, 0};
+                        if (c.kind == 2) { bits[0] = sp[0]; }
+                        else if (c.kind == 3) { bits[0] = sp[0]; bits[1] = sp[1]; }
+                        else { bits[0] = sp[0]; bits[1] = sp[1]; bits[2] = sp[2]; bits[3] = sp[3]; }
+                        std::memcpy(dv + c.dstOff, bits, 16);
+                    }
+                }
+            }
+            vbdata.push_back({static_cast<int>(i), off, n});
+            st.drawBytes += n;
+            g.vb_frame_total += n;
+            continue;
+        }
         if (vbs[i].extra.empty()) {
             const BufRange& r = g.vtx[vbs[i].nvnSlot];
             if (!r.addr || !r.size) { skip_draw(g, "vb-unbound"); return; }

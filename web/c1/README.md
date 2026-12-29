@@ -472,3 +472,21 @@ Full-run `prof101` checks: `errors=0`, `skipped=0`, `pipeErr=0`, no crash/JSERR/
 `draws 711032/711032`, `prof101.png` nonblack 1229/2074 sampled pixels (`prof98`: errors=0, sbrk 3207 MB,
 nonblack 1654/2074, draws 698334/698334).  The wasm is 232.44 MB (+1.9 KB vs the 5-shard build); rebuilds are
 deterministic (baseline rebuild reproduced 232441044 bytes, optimized rebuild reproduced 232442920 bytes).
+
+## Vertex attribute formats: black eyes / flat lighting fix (2026-12-29)
+
+In-game 3D characters rendered with black "empty" eye sockets and flat shading (character creator and dialogue).
+Cause: the NVN meshes store normals/tangents as `NVN_FORMAT_RGB10A2SN` (signed normalized 10-10-10-2 packed, 4
+bytes) and bone indices as 8-bit integer attributes (`R8UI`/`RG8UI`/`RGBA8UI`), none of which WebGPU can fetch as a
+vertex format (there is no `snorm10-10-10-2`, and single/2-channel 8-bit integer formats are not float-compatible;
+the lifted SPIR-V inputs are `vec4<f32>` and the shaders read bone indices with `bitcast<i32>(component)`). The web
+backend silently swapped every such attribute for a zero-filled dummy slot: normals became zero and skinned parts
+(eyeballs, which are separate rigid meshes bound to an eye bone) collapsed/were placed wrong or z-fought behind the
+face, so the eye holes showed the dark face-socket texture instead of the eyeball mesh (`*_EYE` ID map + BC4 detail).
+`replay_graphics_draw` now builds a synthetic `float32x4` vertex stream per affected NVN stream for that draw:
+`RGB10A2SN` is decoded to normalized floats (R low 10 bits, G, B, 2-bit A; two's-complement / 511, clamped) and
+`R8UI`/`RG8UI`/`RGBA8UI` bytes are placed as raw zero-extended bit patterns in float components (denormal floats
+whose `bitcast<i32>` yields the bone index, matching NVN's integer fetch). Verified in the opening cutscene:
+3D characters now have white sclera, colored irises, pupils/highlights, lashes, properly shaded skin/hair (the rest
+of the scene is also brighter/correct because normals are no longer zero) at 30 fps cap, `errors=0`, `skipped=0`,
+`pipeErr=0`. Remaining `attrmiss` log lines are only truly unbound location 5 on one rigid mesh (zero weights, unused).
