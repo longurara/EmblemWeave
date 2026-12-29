@@ -60,14 +60,23 @@ def main():
     if not pathlib.Path(emxx).exists():
         print("em++ not found after loading emsdk_env.bat"); return 1
     extra_flags = extra.split() if extra else []
+    # Hot main shards that run on the game's job-worker threads are compiled with an inlined single-chunk guest
+    # memory fast path (-DNX_INLINE_MEM): the worker threads are lock/convoy partners of the main thread, and inlining
+    # these five shards cut worker CPU enough to lift dense frames from ~15.5 to ~19-20 fps and free page/GPU time.
+    inline_names = set()
+    if src.name == "lift-main-sites":
+        shard_list = repo / "web" / "c1" / "inline_mem_shards.txt"
+        if shard_list.exists():
+            inline_names = {x.strip() for x in shard_list.read_text(encoding="utf-8").split() if x.strip()}
 
     def compile_one(f: pathlib.Path):
         o = obj / (f.stem + ".o")
         if o.exists() and o.stat().st_size > 0 and not force:
             return (f.name, 0.0, True, o.stat().st_size, "")
+        shard_flags = ["-DNX_INLINE_MEM"] if f.stem in inline_names else []
         cmd = [
             emxx, "-std=c++20", "-O3", "-msimd128", "-fno-exceptions", "-fno-rtti", "-fno-strict-aliasing", "-ffp-contract=off",
-            "-sMEMORY64=1", "-pthread", "-DNX_GUEST_PAGED", "-DNX_INLINE_INDIRECT", *extra_flags,
+            "-sMEMORY64=1", "-pthread", "-DNX_GUEST_PAGED", "-DNX_INLINE_INDIRECT", *shard_flags, *extra_flags,
             f"-I{inc}", "-c", str(f), "-o", str(o),
         ]
         t0 = time.time()

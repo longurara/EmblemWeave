@@ -227,7 +227,33 @@ static inline void nx_guest_read(uint64_t a, void *dst, size_t n) { memcpy(dst, 
 static inline void nx_guest_write(uint64_t a, const void *src, size_t n) { memcpy(nx_guest_host(a), src, n); }
 #endif
 
-#if defined(NX_GUEST_PAGED)
+#if defined(NX_GUEST_PAGED) && defined(NX_INLINE_MEM)
+#define NX_INL_LD(bits) \
+    static inline uint##bits##_t nx_inl_ld##bits(uint64_t a) { \
+        const uint64_t off = a - NX_GUEST_PAGE_BASE; \
+        if (__builtin_expect(off < (NX_GUEST_PAGE_LIMIT - NX_GUEST_PAGE_BASE) && (off & 0xFFFFu) <= 0x10000u - sizeof(uint##bits##_t), 1)) { \
+            const uint8_t *p = nx_guest_page_table[off >> 16]; \
+            if (__builtin_expect(p != 0, 1)) { uint##bits##_t v; __builtin_memcpy(&v, p + (size_t)(off & 0xFFFFu), sizeof v); return v; } \
+        } \
+        return nx_guest_ld##bits(a); \
+    }
+#define NX_INL_ST(bits) \
+    static inline void nx_inl_st##bits(uint64_t a, uint##bits##_t v) { \
+        const uint64_t off = a - NX_GUEST_PAGE_BASE; \
+        if (__builtin_expect(off < (NX_GUEST_PAGE_LIMIT - NX_GUEST_PAGE_BASE) && (off & 0xFFFFu) <= 0x10000u - sizeof(uint##bits##_t), 1)) { \
+            uint8_t *p = nx_guest_page_table[off >> 16]; \
+            if (__builtin_expect(p != 0, 1)) { __builtin_memcpy(p + (size_t)(off & 0xFFFFu), &v, sizeof v); return; } \
+        } \
+        nx_guest_st##bits(a, v); \
+    }
+NX_INL_LD(8) NX_INL_LD(16) NX_INL_LD(32) NX_INL_LD(64)
+NX_INL_ST(8) NX_INL_ST(16) NX_INL_ST(32) NX_INL_ST(64)
+#undef NX_INL_LD
+#undef NX_INL_ST
+#define NX_DEF_MEM(bits) \
+    static inline uint##bits##_t rd##bits(uint64_t a) { return nx_inl_ld##bits(a); } \
+    static inline void wr##bits(uint64_t a, uint##bits##_t v) { nx_inl_st##bits(a, v); }
+#elif defined(NX_GUEST_PAGED)
 // Under NX_GUEST_PAGED the chunk-aware helpers are out-of-line in platform_web.cpp (declared above): each access becomes one
 // call instead of expanding the page-table lookup and chunk split at every site in the lifted code.
 #define NX_DEF_MEM(bits) \

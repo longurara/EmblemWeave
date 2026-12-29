@@ -431,3 +431,13 @@ targets. After the absolute-table-index fix (`flat_put`), clean capture + probe 
 15.5 / 16.0 / 15.4 / 15.8 fps (`js/f` 38.5 / 38.5 / 39.8 / 34.4 ms), 860-draw rows 19.4-19.8 fps, `errors=0`,
 `skipped=0`, `pipeErr=0`, no crash/JSERR, `sbrk` 3234 MB, 2003/2074 sampled pixels nonblack. Dense fps is still well
 below 30 and pipeline transition stalls are unchanged.
+
+Targeted worker-shard inlining (`web/c1/inline_mem_shards.txt` = `c_005 c_006 c_007 c_008 c_067`, compiled with
+`-DNX_INLINE_MEM` via `compile_lifted.py`; +9.7 MB wasm, 232.4 MB total): these shards contain the job-worker
+functions (`f_710010d0f0`/`f_710010d2b0` thunks, recursive `f_71001375c0`/`f_7100137440`, `f_710017e320`,
+`f_7100190f60`, etc.) that profile W2/W4 showed burning worker CPU while main waited in `arbitrate_lock` /
+`wait_for_address`; the earlier rejected experiment had compiled 15 main-thread-hot shards instead. Clean release +
+probe `prof92`: dense rows **18.9 / 20.5 / 19.5 fps** (`js/f` 14.9 / 13.1 / 12.5 ms, `gpuA/f` ~25 ms), following
+860-draw rows **22.4-22.9 fps**, subsequent 770-draw rows **22-26 fps**, light scenes 30 fps; `errors=0`, `skipped=0`,
+`pipeErr=0`, no crash/JSERR, sbrk 3222 MB, image nonblack 1763/2074 sampled, transition stalls still ~1.6-1.7 s
+(13 pipes / 1.63 s prep; 9 pipes / 1.46 s prep).
