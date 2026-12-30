@@ -52,13 +52,18 @@ try {
     $presenterSrc = Join-Path $repo "web\c2\presenter.js"
     $presenterDst = Join-Path $work "presenter.js"
     $shell = Join-Path $repo "web\c2\boot_shell.html"
+    $linkSources = @($shell, (Join-Path $repo "web\c2\wg_pre.js"), (Join-Path $repo "web\c2\wg_post.js"),
+        (Join-Path $repo "web\c2\save_persist.js"), (Join-Path $repo "web\c1\run_nxrt_lifted_boot.ps1"))
 
     if (-not (Test-Path $work)) { New-Item -ItemType Directory -Force -Path $work | Out-Null }
 
     # --- 1. Build / link artefacts -------------------------------------------------------------
     $needLink = $Rebuild -or -not (Test-Path $html) -or -not (Test-Path $wasm) -or -not (Test-Path $data)
-    if (-not $needLink -and (Test-Path $shell)) {
-        if ((Get-Item $shell).LastWriteTimeUtc -gt (Get-Item $html).LastWriteTimeUtc) { $needLink = $true }
+    if (-not $needLink) {
+        $htmlTime = (Get-Item $html).LastWriteTimeUtc
+        foreach ($src in $linkSources) {
+            if ((Test-Path $src) -and ((Get-Item $src).LastWriteTimeUtc -gt $htmlTime)) { $needLink = $true; break }
+        }
     }
     if (-not $needLink -and (Test-Path $presenterSrc)) {
         if (-not (Test-Path $presenterDst) -or
