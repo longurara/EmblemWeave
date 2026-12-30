@@ -168,7 +168,11 @@ try {
     Write-Host "  - Cắm sạc và bật Windows Power mode = Best performance để giữ 30 fps ổn định."
     Write-Host "  - Lần đầu load wasm hơi lâu (~40-60 giây); trạng thái ở thẻ bên phải sẽ báo 'Sẵn sàng'."
 } catch {
-    Write-Host ""
-    Write-Host ("LỖI: " + $_.Exception.Message) -ForegroundColor Red
+    $msg = "LỖI: " + $_.Exception.Message
+    if ($Host.Name -and -not [Console]::IsOutputRedirected) { Write-Host $msg -ForegroundColor Red }
+    try {
+        Add-Type -AssemblyName System.Windows.Forms
+        [System.Windows.Forms.MessageBox]::Show($msg, 'EmblemWeave', [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Error) | Out-Null
+    } catch {}
     exit 1
 }

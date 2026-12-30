@@ -804,3 +804,24 @@ Plus/Minus, Back/Start became L/R, L3/R3 became D-pad, and D-pad left/right neve
   the pad. End-to-end: with `?autostart=1` and a mocked Xbox pad, pressing A dismissed the "Autosave - A Next" prompt
   and advanced to the `01/05/1450` prologue card (`work/web-c1/gp_e2e_0_title.png` -> `gp_e2e_1_after_a.png`).
   Not tested with physical controller hardware.
+
+## One-click launcher (play.bat)
+
+Double-click `play.bat` in the repo root. It runs `web/c1/play_emblemweave.ps1` hidden (`start "" powershell
+-WindowStyle Hidden ...`) so no console window stays open - clicking a classic console window enters QuickEdit
+"Select" mode and pauses the script, which made the launcher look like it "stopped". The bat returns in <0.5 s and
+the hidden PowerShell script:
+
+- starts the COOP/COEP static server on port 9390 via `pythonw.exe` (detached from the console, survives closing
+  anything) if no server is listening, or reuses an existing one;
+- launches `work/web-c1/nxrt_lifted_boot.html` in Chrome with WebGPU + high-performance GPU flags, dedicated profile
+  `work/web-c1/play-profile`, and raises that profile's Chrome processes to High priority;
+- relinks from existing objects (`run_nxrt_lifted_boot.ps1 -SkipBuild`) if the html/wasm/data are missing or
+  `web/c2/boot_shell.html` is newer, and syncs `presenter.js`;
+- finds the RomFS dump at `..\Fire Emblem Fortune's weave\updates\131072\romfs` (override with `-RomfsDir`).
+
+Options: `play.bat -AutoStart` (skip launcher via `?autostart=1`), `-Port 9390`, `-DebugPort 9942`, `-Chrome <path>`,
+`-ProfileDir <path>`, `-Rebuild`. Errors are shown in a Windows message box instead of a console. The `.ps1` is saved
+as UTF-8 with BOM because Windows PowerShell 5.1 reads scripts with the ANSI codepage by default.
+Verified: double-click flow (no server, no Chrome) -> server + Chrome up, page reports "San sang"; `-AutoStart` gives
+`?autostart=1` with the launcher hidden, HUD visible, input unblocked, `errors=0`.
