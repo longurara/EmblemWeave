@@ -662,14 +662,14 @@ vidia-smi
   pagefile-backed reservation; renderer commit 7.67 GB). A clean 16 GB run without the agent is left for the
   user's machine; nothing here shows physical RAM exhaustion on a clean system.
 
-## Battle-map FPS pass: NVN replay and presenter hot paths (2026-12-30)
+## Battle-map FPS pass: NVN replay, presenter scratch reuse, worker SDK inline (2026-12-30)
 
 Profile-driven reduction of the battle-map main-worker frame time (CDP sampling of the wasm workers, worker STATS
 deltas per presented frame, page presenter profile). Baseline fresh-Chrome battle-map tutorial row (clean config,
 `?r=82`): 16.7-18.1 fps (`win` samples, avg ~17.3), worker STATS delta 16.33 fps, `walk` 24.92 ms per presented frame
 (1306 commands / 738 draws / 323 compute dispatches); the worker profile showed NVN batch replay (`replay_graphics_draw`
 self 906 ms / 7.5 s, `add_guest_cat_cached` 406 ms, `buf_use_shadow` + hash-map lookups ~525 ms), lifted guest code +
-guest memory helpers, and ~16-30% main-thread futex waits on the job workers.
+guest memory helpers, and 16-30% main-thread futex waits on the job workers.
 
 - **NVN batched replay** (`nvn_gpu_webgpu.cpp`):
   - `guest_equals_mem` compares guest bytes directly in the 64 KiB chunks (no scratch copy) and `nx_bytes_eq` compares
@@ -694,28 +694,39 @@ guest memory helpers, and ~16-30% main-thread futex waits on the job workers.
 - **Presenter** (`web/c2/presenter.js`): the blob CPU staging array, the ring-text copy buffer (before `TextDecoder`)
   and read-only persistent storage-buffer lastData snapshots are reused across batches (no per-frame 5 MB + 0.8 MB
   allocations); the persistent-storage dedupe compare checks 4 bytes per iteration via a 32-bit view when aligned.
+- **Worker SDK shard inline** (`web/c1/inline_mem_shards.txt`, `compile_lifted.py`): the battle-map worker jobs spend
+  most of their busy time in SDK-module shards (`sdk:c_003d` f_75002e1900/f_75002dff40/f_75002e32e0, `sdk:c_003b`
+  f_75002cce20/..., `sdk:c_003e`, `sdk:c_003c`, `sdk:c_00a1`; 1.9s+1.3s worker work per 7 s profile window) and the main
+  thread was blocked waiting on them. `compile_lifted.py` now accepts `module:stem` entries in `inline_mem_shards.txt`
+  so those five SDK shards compile with `-DNX_INLINE_MEM` (+1.8 MB wasm, 223.52 MB total) and the same
+  `-mllvm -capture-tracking-max-uses-to-explore=100000`-free flags as the original five main shards. This raised the
+  battle-map steady state from ~20.8 fps to the 30 fps presenter cap.
 - **Rejected / not kept**: V8 `--js-flags` experiments (`--wasm-tiering-budget=20000`; inlining budget/factor/
   ignore-call-counts/max-size) gave no measurable battle-map gain (17.7 / 17.3-17.8 fps, same walk time) and slowed
-  boot for the tiering budget; extending `-DNX_INLINE_MEM` to the battle-map worker-hot SDK shards (`sdk:c_003d`,
-  `sdk:c_003b`, `sdk:c_003e`, `sdk:c_003c`, `sdk:c_00a1`) and main shards `c_030`/`c_014` added +5.3 MB wasm and hung
-  the game at boot (present #10, audio thread still running); reverted. `compile_lifted.py` now understands
-  `module:stem` entries in `inline_mem_shards.txt` for such experiments while the committed list stays the original
-  five main shards.
+  boot for the tiering budget; adding the two large main-worker shards `c_030` and `c_014` to the inline set (together
+  with the SDK shards) added +5.3 MB wasm and hung the game in early boot (present #10, audio thread still running);
+  `c_030`/`c_014` were dropped (only the five SDK shards are added).
 - **Measured (RTX 4070 Laptop 8 GB / 16 GB RAM, clean embedded config max_seconds=1800, stats_detail=0,
   astc_quality=uncompressed, fresh Chrome, same route to the battle-map tutorial)**:
-  - cumulative `walk` per presented frame: 24.92 ms (baseline) -> 20.78 (pass 1+2) -> 15.63 (pass 3) -> 13.07-13.49
-    (SIMD compare, final with the exact scalar alpha clamp); steady battle-map fps: ~17.3 -> 18.2 -> 19.3 ->
-    **20.0-20.8** (two 20 s windows on the final build: avg 19.96 / 20.77 fps, page `js/f` 25.9-26.9 ms, `gpuA/f`
-    35.3-36.7 ms, 1306.4 cmds/frame); worker profile self time fell from `replay_graphics_draw` 906 ms / 7.5 s to
-    393 ms, `add_guest_cat_cached` 406 ms disappeared (folded into the SIMD compares), `nx_guest_read` 218 -> 151 ms,
-    and the main worker wait share rose to ~30% of wall (job workers now dominate the remaining wait).
-  - final build: `nxrt_lifted_boot.wasm` 221.72 MB, sha256 `A3911A11E4E1E9061FB75EEC49288E970C81D2B4F19D1E9A6528BF14808048A9`;
-    `errors=0`, `drawsSkipped=0`, `pipeErrors=0`; screenshots `work/web-c1/fps_060_p2.png`, `fps_070_p4.png`,
-    `fps_080_final.png` show correct battle-map rendering; embedded data still has `max_seconds = 1800` (no 9999),
-    `stats_detail = 0`, `astc_quality = uncompressed` and `presenter.js` matches `web/c2/presenter.js`.
-  - **Still short of 30 fps** (33.3 ms): the remaining battle-map frame is ~48 ms: main worker waits ~30% on job
-    workers (worker hotspots: SDK shards c_003d/c_003b/c_003e/c_003c/c_00a1 and main c_007a/c_0220/c_003a/c_00e0/
-    c_00e1 = sites c_030/c_136/c_014/c_056..., guest-memory helpers ~13% of main self), NVN replay ~13 ms/frame,
-    lifted guest code + guest-memory helpers, plus page ~26 ms and GPU ~35 ms per frame. Next steps: safe
-    worker-shard acceleration (the inline experiment needs root-causing), guest helper inlining/optimization, and
-    trimming page/GPU work toward the 33 ms budget.
+  - `walk` per presented frame: 24.92 ms (baseline) -> 20.78 (pass 1+2) -> 15.63 (pass 3) -> 13.07-13.49 (SIMD
+    compare) -> **8.44-8.56 ms at 30 fps** (SDK inline); steady battle-map fps: ~17.3 -> 18.2 -> 19.3 -> 20.0-20.8 ->
+    **30.0-30.1** (capped by the 30 Hz present pacing, which now sleeps 8.4-10.2 ms per frame).
+  - Battle-map intro dialogue row (1306.4 cmds/frame, 738 draws, 323 dispatches): 21/21 `lastWin` samples 29.9-30.1 fps
+    (avg 30.0), STATS delta 30.11 fps, `walk` 8.44 ms/present, `pace` 8.36 ms/frame, page `js/f` 15.3 ms, `gpuA/f`
+    21.9 ms, nvidia-smi 2334 MiB.
+  - After advancing through the tutorial choice ("I'm ready.") into the tutorial gameplay row (1134.6 cmds/frame):
+    avg 29.7-29.8 fps over 20+ samples (30.0-30.1 in steady samples; one 22.7-23.0 sample at the menu transition),
+    STATS delta 30.11-30.13 fps, `walk` 7.58-7.60 ms/present, `pace` 10.19 ms/frame, page `js/f` 13.2 ms, `gpuA/f`
+    18.2-18.3 ms, `errors=0`, `drawsSkipped=0`, `pipeErrors=0`.
+  - Final worker profile at 30 fps: main worker 7.01 s = 4.42 s work (63%) + 2.59 s wait (37%, including the 30 fps
+    pacing sleep); self time `replay_graphics_draw` 906 -> 325 ms, `walk_list` 176 ms, `guest_read_fast` 149 ms,
+    `nx_guest_ld64` 315 ms, `guest_equals_mem` 81 ms, `buf_use_shadow` 80+64 ms, `flush_batch` 108 ms, no `memcmp`
+    hotspot; job worker W2 dropped to 1.43 s busy (805 ms of it in `block_on_wake` spin) and the other job workers
+    sleep most of the window.
+  - Final build: `nxrt_lifted_boot.wasm` 234,373,897 bytes (223.52 MB), sha256
+    `AE84F465045A048F284A3C70E0628B1BAF2FAB741C63E32B0894908F9FC41533`; embedded data still has
+    `max_seconds = 1800` (no 9999), `stats_detail = 0`, `astc_quality = uncompressed` and `work/web-c1/presenter.js`
+    hash matches `web/c2/presenter.js`; screenshots `work/web-c1/fps_090_sdk.png` (intro dialogue),
+    `fps_091.png` (choice menu), `fps_092.png` / `fps_093.png` (tutorial gameplay) render correctly. Remaining
+    hitches are scene-load/transition frames (pipeline compilation; e.g. one 22.7 fps sample across the menu choice)
+    rather than the steady battle-map frame.
