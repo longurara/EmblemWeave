@@ -740,3 +740,41 @@ guest memory helpers, and 16-30% main-thread futex waits on the job workers.
     6.54 ms/frame, walk 8.23 ms/present, `js/f` 15.5 ms, `gpuA/f` 24.4 ms, `errors=0`). When the same build ran while
     the laptop was throttled on Balanced (~225%) it dropped to 20.4 fps (walk 13.6 ms/present), so use AC power /
     Best performance when measuring or playing on this machine.
+
+
+## Launcher UI, settings and controller bindings (2026-12-30)
+
+The debug probe shell (`web/c2/boot_shell.html`) was redesigned into an emulator-style launcher/home screen while keeping
+the Emscripten `Module` hooks, log buffer, wasm-memory capture and `#canvas` / `#output` / `#status` elements that the
+runtime and test helpers use:
+
+- **Home / launcher** (default URL): the game boots in the background behind a full-screen launcher with a cover-art
+  card, title/description, feature chips, primary `Chơi ngay` (enter game) button, `Cài đặt`, `Phím & tay cầm`,
+  fullscreen button, system status strip (boot text + progress bar, turns green "Sẵn sàng" when the presenter presents
+  its first frame), dynamic quick-key chips, gamepad status and footer. `?autostart=1` (or `?autostart`) skips the
+  launcher and enters the game directly (used by the automated route; all existing query flags like `autoa`/`skipmovie`
+  still work). In game the HUD shows the FPS pill (if enabled) and a `Menu F1` button; the boot cover shows until the
+  first presented frame.
+- **Settings modal** (from home, or `F1` / Menu button in game as the in-game menu; `Esc` closes; input is blocked and
+  zeroed while open): sidebar tabs with icons (Chung / Đồ hoạ & hiển thị / Điều khiển / Giới thiệu). Options: FPS
+  counter, diagnostic log drawer (`#output` log is preserved), fullscreen toggle, Temporal Upscaling (TAAU) toggle
+  (drives `__nxDebug.noTaau`), and a renderer-info card (WebGPU adapter via `requestAdapter`, backend, internal
+  resolution, 30 fps present pacing, texture quality).
+- **Controller bindings** (`Điều khiển`): emulator-style grouped keycap grid (Nút mặt A/B/X/Y, D-Pad, Vai & Trigger
+  L/R/ZL/ZR, Hệ thống +/−/L3/R3, Cần trái/phải) with per-control reset and global "Khôi phục mặc định". Clicking a
+  keycap enters capture ("Nhấn phím…"): the next keydown binds that single key (Esc cancels; F1 is reserved for the
+  in-game menu). Gamepad enable toggle, analog deadzone slider (0.05-0.45, default 0.18) and a live gamepad status card.
+  All settings/bindings persist in `localStorage['emblemweave.config.v1']`; `presenter.js` loads the stored config at
+  startup, exposes `window.__nxInputConfig(cfg)` / `window.__nxClearInput()`, and maps the configured key codes to the
+  16 HID buttons plus left/right stick axes (D-pad keys also drive the left stick like the original WASD + arrows
+  handling; right stick bindings default empty). The standard gamepad mapping uses the configured deadzone and enable
+  flag.
+- **Verified** in Chrome 159 on the RTX 4070 Laptop: launcher home, settings tabs, binding capture/rebind (A->G
+  persisted, reset button restored defaults), TAAU toggle (`__nxDebug.noTaau` true/false), FPS pill, log drawer,
+  in-game F1 menu ("Tiếp tục chơi"), custom binding end-to-end (A->G dismissed the Autosave prompt and entered the
+  Prologue chapter title screen), and a full `?autostart=1` route to the battle-map tutorial with the new shell
+  (`errors=0`, `drawsSkipped=0`, `pipeErrors=0`, clean rendering, `walk` 13.2-13.6 ms/present at ~26 fps while the CPU
+  was thermally limited to ~226% performance; at high boost ~288% the same fixed build holds the 30 fps cap as above).
+  Screenshots in `work/web-c1/`: `ui3_01_home.png` (launcher), `ui3_02_controls.png` (bindings), `ui3_04_ingame_menu.png`
+  (in-game menu), `ui3_06_after_g.png` (A->G binding in game), `ui4_10_gameplay_page.png` / `fps_111_gameplay.png`
+  (battle map with HUD).

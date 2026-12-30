@@ -157,52 +157,125 @@
   try { autoAPeriod = Number(new URLSearchParams(location.search).get('autoa') || 0); } catch (_) {}
   try { autoAStopMovie = new URLSearchParams(location.search).has('autoa_stop_movie'); } catch (_) {}
   try { skipMovie = new URLSearchParams(location.search).has('skipmovie'); } catch (_) {}
-  const KEY_BITS = {
-    Enter: 0, NumpadEnter: 0, Space: 0, KeyZ: 0,
-    KeyX: 1, Backspace: 1, Escape: 1,
-    KeyC: 2, KeyV: 3,
-    KeyL: 4, KeyP: 5, KeyQ: 6, KeyE: 7, KeyR: 8, KeyF: 9,
-    Minus: 11, Equal: 10, NumpadAdd: 10, NumpadSubtract: 11,
-    ArrowLeft: 12, ArrowUp: 13, ArrowRight: 14, ArrowDown: 15,
+  // Keyboard bindings + analog deadzone are configurable from the launcher UI (boot_shell.html):
+  //   localStorage['emblemweave.config.v1'] = { bindings: { A: ['Enter', ...], ... }, deadzone: 0.18, gamepad: true, ... }
+  // The launcher pushes changes through window.__nxInputConfig(cfg); this file also loads the stored config itself so
+  // direct ?autostart=1 launches use the saved bindings without the launcher script.
+  const INPUT_CFG_KEY = 'emblemweave.config.v1';
+  const BIT_CONTROLS = {
+    A: 0, B: 1, X: 2, Y: 3, L3: 4, R3: 5, L: 6, R: 7, ZL: 8, ZR: 9, PLUS: 10, MINUS: 11,
+    DPAD_LEFT: 12, DPAD_UP: 13, DPAD_RIGHT: 14, DPAD_DOWN: 15,
   };
+  const DEFAULT_INPUT_BINDINGS = {
+    A: ['Enter', 'NumpadEnter', 'Space', 'KeyZ'],
+    B: ['KeyX', 'Backspace', 'Escape'],
+    X: ['KeyC'],
+    Y: ['KeyV'],
+    L3: ['KeyL'],
+    R3: ['KeyP'],
+    L: ['KeyQ'],
+    R: ['KeyE'],
+    ZL: ['KeyR'],
+    ZR: ['KeyF'],
+    PLUS: ['Equal', 'NumpadAdd'],
+    MINUS: ['Minus', 'NumpadSubtract'],
+    DPAD_LEFT: ['ArrowLeft'],
+    DPAD_UP: ['ArrowUp'],
+    DPAD_RIGHT: ['ArrowRight'],
+    DPAD_DOWN: ['ArrowDown'],
+    LS_UP: ['KeyW'],
+    LS_DOWN: ['KeyS'],
+    LS_LEFT: ['KeyA'],
+    LS_RIGHT: ['KeyD'],
+    RS_UP: [],
+    RS_DOWN: [],
+    RS_LEFT: [],
+    RS_RIGHT: [],
+  };
+  function defaultInputBindings() {
+    const b = {};
+    for (const k of Object.keys(DEFAULT_INPUT_BINDINGS)) b[k] = DEFAULT_INPUT_BINDINGS[k].slice();
+    return b;
+  }
+  let inputCfg = { bindings: defaultInputBindings(), deadzone: 0.18, gamepad: true };
+  let boundKeyCodes = new Set();
+  function parseInputCfg(raw) {
+    const d = { bindings: defaultInputBindings(), deadzone: 0.18, gamepad: true };
+    try {
+      const c = (typeof raw === 'string') ? (raw ? JSON.parse(raw) : null) : raw;
+      if (c && typeof c === 'object') {
+        if (c.bindings && typeof c.bindings === 'object') {
+          for (const id of Object.keys(d.bindings)) {
+            const v = c.bindings[id];
+            if (Array.isArray(v)) d.bindings[id] = v.filter((x) => typeof x === 'string' && x.length > 0);
+            else if (typeof v === 'string' && v.length > 0) d.bindings[id] = [v];
+          }
+        }
+        if (typeof c.deadzone === 'number' && isFinite(c.deadzone)) d.deadzone = Math.min(0.5, Math.max(0, c.deadzone));
+        if (typeof c.gamepad === 'boolean') d.gamepad = c.gamepad;
+      }
+    } catch (_) {}
+    return d;
+  }
+  function applyInputCfg(raw) {
+    inputCfg = parseInputCfg(raw);
+    boundKeyCodes = new Set();
+    for (const id of Object.keys(inputCfg.bindings)) for (const k of inputCfg.bindings[id]) boundKeyCodes.add(k);
+  }
+  try { applyInputCfg(localStorage.getItem(INPUT_CFG_KEY) || null); } catch (_) { applyInputCfg(null); }
+  window.__nxInputConfig = function (cfg) { applyInputCfg(cfg); };
+  window.__nxClearInput = function () { inputDown.clear(); };
+  function anyKeyDown(id) {
+    const a = inputCfg.bindings[id];
+    if (!a) return false;
+    for (let i = 0; i < a.length; i++) if (inputDown.has(a[i])) return true;
+    return false;
+  }
   function writeInputState() {
     if (!inputAddr) return;
     const wm = window.__nxWasmMemory;
     const inputMem = wm && wm.buffer;
     if (!inputMem) return;
-    let bits = 0;
-    for (const c of inputDown) { if (KEY_BITS[c] !== undefined) bits |= (1 << KEY_BITS[c]); }
-    const keyBit = (c) => (inputDown.has(c) ? 1 : 0);
-    let lx = (keyBit('KeyD') - keyBit('KeyA') + keyBit('ArrowRight') - keyBit('ArrowLeft')) * 30000;
-    let ly = (keyBit('KeyW') - keyBit('KeyS') + keyBit('ArrowUp') - keyBit('ArrowDown')) * 30000;
-    let rx = 0, ry = 0;
-    if (autoAPeriod > 0 && !(autoAStopMovie && movieActive)) {
-      const now = performance.now();
-      if (autoANext === 0) autoANext = now + 1200;
-      if (now >= autoANext) { autoARelease = now + 140; autoANext = now + autoAPeriod * 1000; }
-      if (now < autoARelease) bits |= 1;
-    }
-    if (skipMovie && movieActive) {
-      // taps Plus (+) while the movie plays: Fire Emblem movies are skipped with Start/Plus
-      const now = performance.now();
-      if (autoANext === 0) autoANext = now + 600;
-      if (now >= autoANext) { autoARelease = now + 120; autoANext = now + 1000; }
-      if (now < autoARelease) bits |= (1 << 10);
-    }
-    try {
-      if (navigator.getGamepads) {
-        const gp = Array.from(navigator.getGamepads()).find(g => g && g.connected);
-        if (gp) {
-          const bmap = [0, 1, 2, 3, 8, 9, 11, 10, 6, 7, 13, 15, 12, 14];
-          for (let i = 0; i < bmap.length; i++) if (gp.buttons[i] && gp.buttons[i].pressed) bits |= (1 << bmap[i]);
-          const dz = (v) => Math.abs(v) < 0.18 ? 0 : v;
-          lx = Math.round(dz(gp.axes[0] || 0) * 32767); ly = -Math.round(dz(gp.axes[1] || 0) * 32767);
-          rx = Math.round(dz(gp.axes[2] || 0) * 32767); ry = -Math.round(dz(gp.axes[3] || 0) * 32767);
-          if (ly < -16000) bits |= (1 << 13); if (ly > 16000) bits |= (1 << 15);
-          if (lx < -16000) bits |= (1 << 12); if (lx > 16000) bits |= (1 << 14);
-        }
+    let bits = 0, lx = 0, ly = 0, rx = 0, ry = 0;
+    if (!window.__nxInputBlocked) {
+      for (const id in BIT_CONTROLS) { if (anyKeyDown(id)) bits |= (1 << BIT_CONTROLS[id]); }
+      // Left stick: dedicated stick keys plus the D-pad keys (the board is digital; D-pad also drives the axis like the
+      // original WASD + arrow handling). Right stick comes from its own bindings (empty by default).
+      const sl = (anyKeyDown('LS_RIGHT') || anyKeyDown('DPAD_RIGHT') ? 1 : 0) - (anyKeyDown('LS_LEFT') || anyKeyDown('DPAD_LEFT') ? 1 : 0);
+      const sv = (anyKeyDown('LS_UP') || anyKeyDown('DPAD_UP') ? 1 : 0) - (anyKeyDown('LS_DOWN') || anyKeyDown('DPAD_DOWN') ? 1 : 0);
+      lx = sl * 30000; ly = sv * 30000;
+      const rl = (anyKeyDown('RS_RIGHT') ? 1 : 0) - (anyKeyDown('RS_LEFT') ? 1 : 0);
+      const rv = (anyKeyDown('RS_UP') ? 1 : 0) - (anyKeyDown('RS_DOWN') ? 1 : 0);
+      rx = rl * 30000; ry = rv * 30000;
+      if (autoAPeriod > 0 && !(autoAStopMovie && movieActive)) {
+        const now = performance.now();
+        if (autoANext === 0) autoANext = now + 1200;
+        if (now >= autoANext) { autoARelease = now + 140; autoANext = now + autoAPeriod * 1000; }
+        if (now < autoARelease) bits |= 1;
       }
-    } catch (_) {}
+      if (skipMovie && movieActive) {
+        // taps Plus (+) while the movie plays: Fire Emblem movies are skipped with Start/Plus
+        const now = performance.now();
+        if (autoANext === 0) autoANext = now + 600;
+        if (now >= autoANext) { autoARelease = now + 120; autoANext = now + 1000; }
+        if (now < autoARelease) bits |= (1 << 10);
+      }
+      try {
+        if (inputCfg.gamepad && navigator.getGamepads) {
+          const gp = Array.from(navigator.getGamepads()).find(g => g && g.connected);
+          if (gp) {
+            const bmap = [0, 1, 2, 3, 8, 9, 11, 10, 6, 7, 13, 15, 12, 14];
+            for (let i = 0; i < bmap.length; i++) if (gp.buttons[i] && gp.buttons[i].pressed) bits |= (1 << bmap[i]);
+            const dzv = inputCfg.deadzone;
+            const dz = (v) => Math.abs(v) < dzv ? 0 : v;
+            lx = Math.round(dz(gp.axes[0] || 0) * 32767); ly = -Math.round(dz(gp.axes[1] || 0) * 32767);
+            rx = Math.round(dz(gp.axes[2] || 0) * 32767); ry = -Math.round(dz(gp.axes[3] || 0) * 32767);
+            if (ly < -16000) bits |= (1 << 13); if (ly > 16000) bits |= (1 << 15);
+            if (lx < -16000) bits |= (1 << 12); if (lx > 16000) bits |= (1 << 14);
+          }
+        }
+      } catch (_) {}
+    }
     try {
       const v = new Int32Array(inputMem, inputAddr, 8);
       Atomics.store(v, 0, bits | 0); Atomics.store(v, 1, 0);
@@ -216,15 +289,19 @@
     inputAddr = addr;
     if (inputHooked) return;
     inputHooked = true;
-    const codes = new Set(Object.keys(KEY_BITS).concat(['KeyA', 'KeyD', 'KeyW', 'KeyS']));
     window.addEventListener('keydown', (e) => {
-      if (!codes.has(e.code)) return;
+      if (window.__nxInputBlocked) return;
+      if (!boundKeyCodes.has(e.code)) return;
+      // F1 is the launcher's in-game menu hotkey; never let a stored binding swallow it.
+      if (e.code === 'F1') return;
       if (!e.repeat) inputDown.add(e.code);
       e.preventDefault(); writeInputState();
     });
     window.addEventListener('keyup', (e) => {
-      if (!codes.has(e.code)) return;
-      inputDown.delete(e.code); writeInputState(); e.preventDefault();
+      inputDown.delete(e.code);
+      if (window.__nxInputBlocked) return;
+      if (!boundKeyCodes.has(e.code)) return;
+      writeInputState(); e.preventDefault();
     });
     window.addEventListener('blur', () => { inputDown.clear(); writeInputState(); });
     setInterval(writeInputState, 16);
