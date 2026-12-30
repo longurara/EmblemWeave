@@ -778,3 +778,29 @@ runtime and test helpers use:
   Screenshots in `work/web-c1/`: `ui3_01_home.png` (launcher), `ui3_02_controls.png` (bindings), `ui3_04_ingame_menu.png`
   (in-game menu), `ui3_06_after_g.png` (A->G binding in game), `ui4_10_gameplay_page.png` / `fps_111_gameplay.png`
   (battle map with HUD).
+
+## Gamepad support fix (2026-12-30)
+
+Gamepads were already wired through the W3C Gamepad API in `presenter.js` but the standard-mapping table was wrong
+(standard buttons 4-15 were written to the wrong Switch HID bits: LB/RB became ZL/ZR instead of L/R, LT/RT became
+Plus/Minus, Back/Start became L/R, L3/R3 became D-pad, and D-pad left/right never registered). Fixed:
+
+- Standard W3C mapping -> Switch HID bits in `g_web_input_state[0]` (button order from `hid.cpp`):
+  A/B/X/Y (0-3), L/R (LB/RB), ZL/ZR (LT/RT, `pressed` or `value > 0.5`), Minus/Plus (Back/Start), L3/R3, D-pad
+  up/down/left/right (arrows 12-15).
+- Switch Pro Controller / Joy-Con (`id` matching Nintendo/Switch/Joy-Con/Pro Controller/`057e`) report positional
+  standard indices (bottom=B, right=A, left=Y, top=X); face buttons are swapped so the printed labels match the game's
+  A/B/X/Y prompts. Xbox/PlayStation/generic standard pads keep positional mapping (bottom button = A/confirm).
+- Left/right stick axes with the configured deadzone are rescaled to the full 0-32767 range
+  (`sign(v)*min(1,(|v|-deadzone)/(1-deadzone))`); left stick still drives the D-pad direction bits above 16000 like
+  `hid.cpp`, right stick feeds RX/RY.
+- Enabled only when the launcher "Bat tay cam" option is on (`gamepad` in `emblemweave.config.v1`), ignored while the
+  launcher/settings block input. Shell listens to `gamepadconnected`/`gamepaddisconnected` to refresh status and toast.
+- Shell fix: closing settings with `Esc` now swallows the key (`stopImmediatePropagation`), otherwise the default B
+  binding (`Escape`) would press B in game right after the menu closes.
+- Verified with a mocked standard gamepad in Chrome (RTX 4070): all 16 buttons wrote the expected bits into shared
+  wasm memory (`__nxInputDebug()` + direct Int32Array read matched), axes/deadzone 0.18 and 0.45 behaved, disabled
+  gamepad ignored while keyboard still worked, Switch Pro face swap produced B/A/Y/X for indices 0-3, UI status showed
+  the pad. End-to-end: with `?autostart=1` and a mocked Xbox pad, pressing A dismissed the "Autosave - A Next" prompt
+  and advanced to the `01/05/1450` prologue card (`work/web-c1/gp_e2e_0_title.png` -> `gp_e2e_1_after_a.png`).
+  Not tested with physical controller hardware.
