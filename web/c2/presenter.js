@@ -153,6 +153,7 @@
   let inputAddr = 0;
   const inputDown = new Set();
   let inputHooked = false;
+  const lastInput = { bits: 0, lx: 0, ly: 0, rx: 0, ry: 0 };
   let autoAPeriod = 0, autoANext = 0, autoARelease = 0, autoAStopMovie = false, movieActive = false, skipMovie = false;
   try { autoAPeriod = Number(new URLSearchParams(location.search).get('autoa') || 0); } catch (_) {}
   try { autoAStopMovie = new URLSearchParams(location.search).has('autoa_stop_movie'); } catch (_) {}
@@ -225,6 +226,7 @@
   try { applyInputCfg(localStorage.getItem(INPUT_CFG_KEY) || null); } catch (_) { applyInputCfg(null); }
   window.__nxInputConfig = function (cfg) { applyInputCfg(cfg); };
   window.__nxClearInput = function () { inputDown.clear(); };
+  window.__nxInputDebug = function () { return { addr: inputAddr, bits: lastInput.bits, lx: lastInput.lx, ly: lastInput.ly, rx: lastInput.rx, ry: lastInput.ry }; };
   function anyKeyDown(id) {
     const a = inputCfg.bindings[id];
     if (!a) return false;
@@ -264,18 +266,37 @@
         if (inputCfg.gamepad && navigator.getGamepads) {
           const gp = Array.from(navigator.getGamepads()).find(g => g && g.connected);
           if (gp) {
-            const bmap = [0, 1, 2, 3, 8, 9, 11, 10, 6, 7, 13, 15, 12, 14];
-            for (let i = 0; i < bmap.length; i++) if (gp.buttons[i] && gp.buttons[i].pressed) bits |= (1 << bmap[i]);
+            // W3C "standard" gamepad mapping: 0=A(bottom) 1=B(right) 2=X(left) 3=Y(top), 4=LB 5=RB 6=LT 7=RT,
+            // 8=Back/Select 9=Start, 10=L3 11=R3, 12=D-pad up 13=down 14=left 15=right.
+            // Bits written to g_web_input_state[0] use the Switch HID button order from hid.cpp:
+            // 0 A, 1 B, 2 X, 3 Y, 4 L3, 5 R3, 6 L, 7 R, 8 ZL, 9 ZR, 10 Plus, 11 Minus, 12 Left, 13 Up, 14 Right, 15 Down.
+            // Switch Pro / Joy-Con report positional "standard" indices (bottom=B, right=A, left=Y, top=X):
+            // swap the face buttons so the printed labels match the game's A/B/X/Y prompts.
+            const sw = /nintendo|switch|joy-?con|pro controller|057e/i.test(gp.id || '');
+            const face = sw ? [1, 0, 3, 2] : [0, 1, 2, 3];
+            const bmap = [face[0], face[1], face[2], face[3], 6, 7, 8, 9, 11, 10, 4, 5, 13, 15, 12, 14];
+            const nb = gp.buttons ? gp.buttons.length : 0;
+            for (let i = 0; i < bmap.length && i < nb; i++) {
+              const b = gp.buttons[i];
+              if (b && (b.pressed || (b.value || 0) > 0.5)) bits |= (1 << bmap[i]);
+            }
             const dzv = inputCfg.deadzone;
-            const dz = (v) => Math.abs(v) < dzv ? 0 : v;
-            lx = Math.round(dz(gp.axes[0] || 0) * 32767); ly = -Math.round(dz(gp.axes[1] || 0) * 32767);
-            rx = Math.round(dz(gp.axes[2] || 0) * 32767); ry = -Math.round(dz(gp.axes[3] || 0) * 32767);
+            const axis = (v) => {
+              v = Number(v) || 0;
+              const a = Math.abs(v);
+              if (a <= dzv) return 0;
+              return (v < 0 ? -1 : 1) * Math.min(1, (a - dzv) / (1 - dzv));
+            };
+            const ax = gp.axes || [];
+            lx = Math.round(axis(ax[0]) * 32767); ly = -Math.round(axis(ax[1]) * 32767);
+            rx = Math.round(axis(ax[2]) * 32767); ry = -Math.round(axis(ax[3]) * 32767);
             if (ly < -16000) bits |= (1 << 13); if (ly > 16000) bits |= (1 << 15);
             if (lx < -16000) bits |= (1 << 12); if (lx > 16000) bits |= (1 << 14);
           }
         }
       } catch (_) {}
     }
+    lastInput.bits = bits; lastInput.lx = lx; lastInput.ly = ly; lastInput.rx = rx; lastInput.ry = ry;
     try {
       const v = new Int32Array(inputMem, inputAddr, 8);
       Atomics.store(v, 0, bits | 0); Atomics.store(v, 1, 0);

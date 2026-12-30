@@ -575,7 +575,7 @@
                 <span class="dot" id="nx-pad-dot2"></span>
                 <div class="pad-status-main">
                   <div class="pad-status-title" id="nx-pad-status2">Tay cầm: chưa kết nối</div>
-                  <div class="pad-status-sub">Mapping chuẩn: A/B/X/Y, D-Pad, L/R, ZL/ZR, +/−, L3/R3, cần trái/phải. Có thể dùng song song bàn phím và tay cầm.</div>
+                  <div class="pad-status-sub">Mapping chuẩn W3C: A/B/X/Y, D-Pad, L/R, ZL/ZR, +/−, L3/R3, cần trái/phải. Switch Pro / Joy-Con tự đổi nhãn nút mặt cho đúng A/B/X/Y. Có thể dùng song song bàn phím và tay cầm.</div>
                 </div>
               </div>
             </div>
@@ -1096,12 +1096,15 @@ window.addEventListener('unhandledrejection', function (e) {
     }
     if (e.code === 'F1') {
       e.preventDefault();
+      e.stopImmediatePropagation();
       if (settingsOpen) { closeSettings(); return; }
       if (state === 'playing') openSettings(activeTab);
       return;
     }
     if (e.code === 'Escape' && settingsOpen) {
       e.preventDefault();
+      // Swallow the key so closing the menu with Esc (also bound to B by default) does not press B in game.
+      e.stopImmediatePropagation();
       closeSettings();
     }
   }, true);
@@ -1132,6 +1135,15 @@ window.addEventListener('unhandledrejection', function (e) {
     applyConfig(true);
   });
   $('opt-fullscreen').addEventListener('click', toggleFullscreen);
+  window.addEventListener('gamepadconnected', function (e) {
+    updatePadStatus();
+    var id = (e.gamepad && e.gamepad.id) ? String(e.gamepad.id).replace(/\s*\(.*$/, '') : 'Gamepad';
+    nxToast('Đã kết nối tay cầm: ' + id);
+  });
+  window.addEventListener('gamepaddisconnected', function () {
+    updatePadStatus();
+    nxToast('Đã ngắt kết nối tay cầm');
+  });
 
   window.__nxDebug = window.__nxDebug || {};
   window.__nxDebug.noTaau = !cfg.taau;
