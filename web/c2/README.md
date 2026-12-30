@@ -74,7 +74,7 @@ and leaves the canvas owned by the page:
   game's ClearColor, blits it fullscreen to the canvas and lets Chrome commit the frame.
 
 `web/c1/run_nxrt_lifted_boot.ps1` links the game with `--use-port=emdawnwebgpu`,
-`--pre-js web/c2/wg_pre.js --post-js web/c2/wg_post.js --shell-file web/c2/boot_shell.html` and copies
+`--pre-js web/c2/wg_pre.js --post-js web/c2/wg_post.js --post-js web/c2/save_persist.js --shell-file web/c2/boot_shell.html` and copies
 `presenter.js` into `work/web-c1`. Observed with `-SkipBuild -ProbeTimeoutMs 45000`
 (`work/web-c1/run_webgpu_boot_8.log`):
 
@@ -124,6 +124,6 @@ The direct-worker probe path is verified the same way against `work/web-c2/wg_pr
 4. **Input, video, saves**: browser input to HID, AV1 via WebCodecs, persistent OPFS/IndexedDB saves.
 
 Files: `wg_probe.cpp`, `wg_shell.html`, `run_webgpu_probe.ps1`, `wg_pre.js`, `wg_post.js`,
-`presenter.js`, `boot_shell.html`, `verify_canvas.mjs`, `wg_block_probe.cpp`, `wg_block_shell.html`;
+`save_persist.js`, `presenter.js`, `boot_shell.html`, `verify_canvas.mjs`, `wg_block_probe.cpp`, `wg_block_shell.html`;
 `sources` live in `engine/fefw-recomp/runtime/src/gfx/nvn/nvn_gpu_webgpu.cpp`; outputs in `work/web-c2/` and
 `work/web-c1/`.

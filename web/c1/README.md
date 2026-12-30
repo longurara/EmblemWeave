@@ -281,7 +281,7 @@ links `web/c1/nxrt_lifted_boot.cpp` with `libnxrt.a`, all six wasm64 `NX_GUEST_P
   (`-sSTACK_SIZE=2097152 -sDEFAULT_PTHREAD_STACK_SIZE=2097152`) because the 64 KiB default
   overflowed in deep `svcSendSyncRequest` frames.
 - **C2 foundation**: `web/c2/run_webgpu_probe.ps1` verifies C++ WebGPU (`--use-port=emdawnwebgpu`, wasm64) in the main pthread worker with the page canvas transferred as an `OffscreenCanvas` (`OFFSCREENCANVAS_SUPPORT=1`), clearing and presenting a verified pixel `[25,140,64,255]`; see `web/c2/README.md`.
-- **C2 backend + presenter**: `nvn_gpu_webgpu.cpp` replaces the stub; `run_nxrt_lifted_boot.ps1` now links `--use-port=emdawnwebgpu --pre-js web/c2/wg_pre.js --post-js web/c2/wg_post.js --shell-file web/c2/boot_shell.html` and copies `web/c2/presenter.js`. The backend replays recorded clears and sends present frames to the page presenter (BroadcastChannel) because the blocking wasm main worker cannot commit WebGPU canvas frames; `web/c2/verify_canvas.mjs` confirms an opaque presented canvas pixel `[0,0,0]` (game ClearColor) vs magenta CSS background. Details in `web/c2/README.md`.
+- **C2 backend + presenter**: `nvn_gpu_webgpu.cpp` replaces the stub; `run_nxrt_lifted_boot.ps1` now links `--use-port=emdawnwebgpu --pre-js web/c2/wg_pre.js --post-js web/c2/wg_post.js --post-js web/c2/save_persist.js --shell-file web/c2/boot_shell.html` and copies `web/c2/presenter.js`. The backend replays recorded clears and sends present frames to the page presenter (BroadcastChannel) because the blocking wasm main worker cannot commit WebGPU canvas frames; `web/c2/verify_canvas.mjs` confirms an opaque presented canvas pixel `[0,0,0]` (game ClearColor) vs magenta CSS background. Details in `web/c2/README.md`.
 - **Still missing for playability**: a real WebGPU NVN backend (replay `CmdList` records, translate the
   game's Maxwell shaders/Maxwell-to-SPIR-V cache to WGSL, upload/de-tile textures, present to a
   canvas), a browser window/input layer, video decode (dav1d/libvpx are off; AV1 movies abort),
@@ -825,3 +825,51 @@ Options: `play.bat -AutoStart` (skip launcher via `?autostart=1`), `-Port 9390`,
 as UTF-8 with BOM because Windows PowerShell 5.1 reads scripts with the ANSI codepage by default.
 Verified: double-click flow (no server, no Chrome) -> server + Chrome up, page reports "San sang"; `-AutoStart` gives
 `?autostart=1` with the launcher hidden, HUD visible, input unblocked, `errors=0`.
+
+## Save persistence (2026-12-31)
+
+The web runtime used to keep the game's save tree only in Emscripten MEMFS, so a refresh or closed tab lost all
+progress. `web/c2/save_persist.js` (linked as a second `--post-js` by `web/c1/run_nxrt_lifted_boot.ps1`) now mirrors
+that tree to IndexedDB:
+
+- **Where saves live in the runtime**: `save_dir()` falls back to `.\FortunesWeaveRecompPC\save` (no `APPDATA` in the
+  browser), so in the Emscripten VFS the tree is rooted at the raw single-segment directory
+  `/.\\FortunesWeaveRecompPC\\save` (backslashes are ordinary POSIX filename characters). It contains the runtime's
+  `.meta`, the committed save volume `account/0100000000000000706d635257464546/000/*` (`Auto`, ...), the volume's
+  journal/work siblings during a commit, and any device/cache saves.
+- **Why hooking FS on the page works**: with pthreads every filesystem syscall in a game worker is proxied to the
+  page main thread (`proxyToMainThread` -> `___syscall_openat`, `_fd_write`, `_fd_close`, ...), so the main-thread `FS`
+  is the single place where saves are created/changed. The post-js wraps `FS.open/write/writev/close/mkdir/mkdirTree/
+  rmdir/unlink/rename/ftruncate/truncate/doTruncate/writeFile/createDataFile` and marks the tree dirty only for paths
+  under the save root.
+- **Flush**: writes debounce 300 ms (reset per write); close/rename/unlink/mkdir/truncate shorten it to 25 ms. The
+  flush snapshots the whole save tree (dirs + file bytes, synchronously read from MEMFS) and replaces one IndexedDB
+  record: DB `emblemweave-saves`, store `snapshots`, key `current` (`{v:1, savedAt, dirs, files:[{path,size,data}],
+  bytes}`). `visibilitychange`/`pagehide`/`beforeunload` also flush. Because a snapshot is taken between JS tasks it
+  is a valid crash cut for the runtime's own `.journal/.work/.commit` recovery, which runs when the volume opens.
+- **Restore**: a `Module.preRun` hook adds the `emblem-save-restore` run dependency, reads the IndexedDB record and
+  recreates the directories/files (only paths inside the save tree) before wasm `main()` starts, so the game's
+  `save_dir()` / `open_save` finds the existing `.meta` and committed files. If IndexedDB cannot open or does not
+  answer within 4 s the dependency is released and the game starts with the empty in-memory FS (memory-only session);
+  a late restore is skipped. `window.__nxSave` exposes `state`, `snapshot()`, `flush()` for diagnostics.
+- **Scope**: saves are per origin + browser profile; F5/reopen keeps them, clearing site data removes them. The
+  Drive ZIP / OPFS offline archive only holds game data and is unaffected. Online and offline modes use the same
+  IndexedDB store because `/nxrt_lifted_boot.js` is served by the Worker in both modes.
+
+Files/tests:
+
+- `web/c2/save_persist.js` — the implementation (embedded into `work/web-c1/nxrt_lifted_boot.js`;
+  `nxrt_lifted_boot.wasm` is unchanged: sha256 `EAF1C5CD3812DDC254D34616F5A674A78990F3A1E8E1F430BD214DC3951B25EC`).
+- `web/c2/save_persist_test.mjs` — Node unit test with a minimal Emscripten-FS + IndexedDB mock:
+  `node web\c2\save_persist_test.mjs` -> `SAVE PERSIST TEST PASS` (first boot writes, `Auto` write/close,
+  `Global.tmp -> Global` rename, unlink mirrored to the stored record, reload restores exact bytes and omits the
+  deleted file, out-of-tree stored paths are rejected).
+- Chrome E2E (RTX 4070, local `play.ps1` profile):
+  - runtime boot wrote its real `.meta` (187 bytes) via `std::ofstream` + `rename`; the hook logged
+    `C2 SAVE: saved 1 file(s), 187 byte(s) to IndexedDB`;
+  - after reload the log shows `C2 SAVE: restored 1 file(s), 187 byte(s) from IndexedDB` and the game's own fs log
+    goes straight to `save data opened: account/... (0 files in 000, meta present)` without the
+    `creating the account save data ... the game starts with no progress` line;
+  - a 131072-byte `000/Auto` + 4096-byte `Global` written through `FS.writeFile`/`FS.rename` appeared in the
+    IndexedDB record; `FS.unlink(Global)` removed it from the record; after reload `Auto` read back byte-identical,
+    `Global` was absent, `.meta` was present.
