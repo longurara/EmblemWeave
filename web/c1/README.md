@@ -723,10 +723,20 @@ guest memory helpers, and 16-30% main-thread futex waits on the job workers.
     `nx_guest_ld64` 315 ms, `guest_equals_mem` 81 ms, `buf_use_shadow` 80+64 ms, `flush_batch` 108 ms, no `memcmp`
     hotspot; job worker W2 dropped to 1.43 s busy (805 ms of it in `block_on_wake` spin) and the other job workers
     sleep most of the window.
-  - Final build: `nxrt_lifted_boot.wasm` 234,373,897 bytes (223.52 MB), sha256
-    `AE84F465045A048F284A3C70E0628B1BAF2FAB741C63E32B0894908F9FC41533`; embedded data still has
+  - Vertex-conversion fix (follow-up commit): the attribute-hoisted output for converted 8-bit integer attributes
+    (kinds 3/4: two/four source bytes, each in its own 32-bit lane) was first packed contiguously, corrupting bone
+    indices/weights so skinned meshes exploded into huge polygon wedges (visible in the `fps_090_sdk..fps_093` captures).
+    Restored the original `uint32_t bits[4] = {sp[0], sp[1], ...}` lane layout; `fps_100_fixed.png` (intro dialogue),
+    `fps_101_choice.png` (choice menu) and `fps_102_gameplay.png` (tutorial gameplay) render cleanly.
+  - Final build: `nxrt_lifted_boot.wasm` 234,373,770 bytes (223.52 MB), sha256
+    `EAF1C5CD3812DDC254D34616F5A674A78990F3A1E8E1F430BD214DC3951B25EC`; embedded data still has
     `max_seconds = 1800` (no 9999), `stats_detail = 0`, `astc_quality = uncompressed` and `work/web-c1/presenter.js`
-    hash matches `web/c2/presenter.js`; screenshots `work/web-c1/fps_090_sdk.png` (intro dialogue),
-    `fps_091.png` (choice menu), `fps_092.png` / `fps_093.png` (tutorial gameplay) render correctly. Remaining
-    hitches are scene-load/transition frames (pipeline compilation; e.g. one 22.7 fps sample across the menu choice)
-    rather than the steady battle-map frame.
+    hash matches `web/c2/presenter.js`. Remaining hitches are scene-load/transition frames (pipeline compilation; e.g.
+    one 20.6-23 fps sample across the menu choice) rather than the steady battle-map frame.
+  - CPU power/thermal note: the battle-map frame is CPU-bound on the main worker and sensitive to the Windows power
+    mode / thermals. With the power mode at Best performance (`% Processor Performance` ~288%) the fixed build holds
+    30.0 fps: intro dialogue avg 29.99 fps over 21 samples (STATS delta 30.11, pace sleep 4.89 ms/frame, walk 9.23
+    ms/present, `js/f` 18.0 ms, `gpuA/f` 27.9 ms); tutorial gameplay avg 29.5-30.0 fps (STATS delta 30.0, pace sleep
+    6.54 ms/frame, walk 8.23 ms/present, `js/f` 15.5 ms, `gpuA/f` 24.4 ms, `errors=0`). When the same build ran while
+    the laptop was throttled on Balanced (~225%) it dropped to 20.4 fps (walk 13.6 ms/present), so use AC power /
+    Best performance when measuring or playing on this machine.
