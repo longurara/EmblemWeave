@@ -4759,20 +4759,22 @@ void replay_graphics_draw(GpuState& g, const DrawInput& di) {
                     }
                 } else if (c.kind == 2) {
                     for (uint64_t k = 0; k < doElems; ++k) {
-                        uint8_t outv[16] = {sp[0]};
-                        std::memcpy(dp, outv, 16);
+                        // Each source byte is one 32-bit lane (byte 0 of its word), exactly like the original
+                        // `uint32_t bits[4] = {sp[0]}` form: bone indices/weights live at out-offsets 0, 4, 8, 12.
+                        uint32_t bits[4] = {sp[0], 0, 0, 0};
+                        std::memcpy(dp, bits, 16);
                         sp += srcStride; dp += newStride;
                     }
                 } else if (c.kind == 3) {
                     for (uint64_t k = 0; k < doElems; ++k) {
-                        uint8_t outv[16] = {sp[0], sp[1]};
-                        std::memcpy(dp, outv, 16);
+                        uint32_t bits[4] = {sp[0], sp[1], 0, 0};
+                        std::memcpy(dp, bits, 16);
                         sp += srcStride; dp += newStride;
                     }
                 } else {
                     for (uint64_t k = 0; k < doElems; ++k) {
-                        uint8_t outv[16] = {sp[0], sp[1], sp[2], sp[3]};
-                        std::memcpy(dp, outv, 16);
+                        uint32_t bits[4] = {sp[0], sp[1], sp[2], sp[3]};
+                        std::memcpy(dp, bits, 16);
                         sp += srcStride; dp += newStride;
                     }
                 }
