@@ -2456,6 +2456,7 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
   // Pack only the unique vertex/index byte ranges actually referenced by this batch into the blob ring. The rest of
   // the batch binary (uniform/storage slices and texture uploads) is never copied into GPU vertex/index buffers.
   let pendingBlobRecs = null;
+  let blobCpuBuf = null;
   function prepareBlobBuffer(cmds, bin) {
     curBlobRec = null;
     pendingBlobRecs = null;
@@ -2492,9 +2493,16 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
     }
     try {
       // total is a multiple of 4; zero padding between/after slices stands in for alignment (vertex buffers are read at
-      // their attribute stride, so the tail padding is never sampled).
-      const cpu = new Uint8Array(total);
-      for (const it of list) cpu.set(binU8(bin, it.off, it.len), it.dst);
+      // their attribute stride, so the tail padding is never sampled). Reuse one CPU staging array across frames instead
+      // of allocating (and zero-filling) a fresh multi-megabyte Uint8Array for every batch; only the 0-3 alignment pad
+      // bytes between slices are explicitly zeroed. queue.writeBuffer copies the bytes synchronously.
+      if (!blobCpuBuf || blobCpuBuf.length < total) blobCpuBuf = new Uint8Array(Math.max(total, 8 << 20));
+      const cpu = blobCpuBuf.subarray(0, total);
+      for (const it of list) {
+        cpu.set(binU8(bin, it.off, it.len), it.dst);
+        const padEnd = arenaRound(it.len, 4);
+        if (padEnd > it.len) cpu.fill(0, it.dst + it.len, it.dst + padEnd);
+      }
       device.queue.writeBuffer(rec.buf, 0, cpu);
       const recs = new Array(list.length);
       for (let i = 0; i < list.length; i++) {
@@ -2689,7 +2697,17 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
       if (ro && len <= 262144 && !rec.gpuWrote && rec.lastData && rec.lastData.length === len) {
         const p = rec.lastData;
         same = true;
-        for (let i = 0; i < len; i++) if (p[i] !== view[i]) { same = false; break; }
+        if (len >= 32 && ((view.byteOffset & 3) === 0)) {
+          // Compare four bytes per iteration (the per-byte JS loop over 192-320 byte histogram buffers ran on every
+          // dispatch); tail bytes after the last whole word fall back to the byte loop.
+          const nw = len >>> 2;
+          const pw = new Uint32Array(p.buffer, p.byteOffset, nw);
+          const vw = new Uint32Array(view.buffer, view.byteOffset, nw);
+          for (let i = 0; i < nw; i++) if (pw[i] !== vw[i]) { same = false; break; }
+          if (same) for (let j = nw << 2; j < len; j++) if (p[j] !== view[j]) { same = false; break; }
+        } else {
+          for (let i = 0; i < len; i++) if (p[i] !== view[i]) { same = false; break; }
+        }
       }
       if (same) {
         stats.gbufDedup = (stats.gbufDedup || 0) + 1;
@@ -2699,7 +2717,10 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
           try { device.queue.writeBuffer(rec.buf, rec.off, view); }
           catch (e) { device.queue.writeBuffer(rec.buf, rec.off, view.slice()); }
         } catch (e) { reportError('ssbo upload ' + key + ': ' + e); return null; }
-        rec.lastData = (ro && len <= 262144) ? view.slice() : null;
+        if (ro && len <= 262144) {
+          if (!rec.lastData || rec.lastData.length !== len) rec.lastData = new Uint8Array(len);
+          rec.lastData.set(view);
+        } else rec.lastData = null;
         rec.gpuWrote = false;
         stats.gbufUploads = (stats.gbufUploads || 0) + 1;
         stats.gbufBytes = (stats.gbufBytes || 0) + len;
@@ -3646,13 +3667,16 @@ struct VsOut { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
   }
 
   let batchTd = null;
+  let batchCopyBuf = null;
   function decodeBatchText(msg) {
     if (msg.text) return msg.text;
     if (!msg.textOff || !msg.textLen) return '';
     // Ring-staged UTF-8 JSON: copy out of the shared wasm memory (TextDecoder rejects SharedArrayBuffer views), then decode.
+    // Reuse the staging copy across frames (one ~0.8 MB allocation saved per batch).
     const wm = window.__nxWasmMemory;
     const src = new Uint8Array(wm.buffer, msg.textOff, msg.textLen);
-    const copy = new Uint8Array(src.length);
+    if (!batchCopyBuf || batchCopyBuf.length < src.length) batchCopyBuf = new Uint8Array(Math.max(src.length + 16384, 1 << 20));
+    const copy = batchCopyBuf.subarray(0, src.length);
     copy.set(src);
     if (!batchTd) { try { batchTd = new TextDecoder('utf-8'); } catch (_) { batchTd = null; } }
     if (batchTd) return batchTd.decode(copy);

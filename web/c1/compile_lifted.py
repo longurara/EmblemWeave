@@ -64,10 +64,21 @@ def main():
     # memory fast path (-DNX_INLINE_MEM): the worker threads are lock/convoy partners of the main thread, and inlining
     # these five shards cut worker CPU enough to lift dense frames from ~15.5 to ~19-20 fps and free page/GPU time.
     inline_names = set()
-    if src.name == "lift-main-sites":
-        shard_list = repo / "web" / "c1" / "inline_mem_shards.txt"
-        if shard_list.exists():
-            inline_names = {x.strip() for x in shard_list.read_text(encoding="utf-8").split() if x.strip()}
+    shard_list = repo / "web" / "c1" / "inline_mem_shards.txt"
+    if shard_list.exists():
+        # Entries are shard stems (main merge, used when compiling lift-main-sites) or "module:stem" (e.g. sdk:c_003d)
+        # for the other lifted modules. Job-worker-time shards of both main and sdk get the inline guest-memory fast path.
+        want_module = "lift-main-sites" if src.name == "lift-main-sites" else src.name
+        for x in shard_list.read_text(encoding="utf-8").split():
+            x = x.strip()
+            if not x or x.startswith("#"):
+                continue
+            if ":" in x:
+                mod, stem = x.split(":", 1)
+                if mod == want_module:
+                    inline_names.add(stem)
+            elif src.name == "lift-main-sites":
+                inline_names.add(x)
 
     def compile_one(f: pathlib.Path):
         o = obj / (f.stem + ".o")

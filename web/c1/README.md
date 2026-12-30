@@ -661,3 +661,61 @@ vidia-smi
   it causes; without the agent the game + Chrome use ~4.2 GB WS on a 16 GB machine (the wasm64 commit is a
   pagefile-backed reservation; renderer commit 7.67 GB). A clean 16 GB run without the agent is left for the
   user's machine; nothing here shows physical RAM exhaustion on a clean system.
+
+## Battle-map FPS pass: NVN replay and presenter hot paths (2026-12-30)
+
+Profile-driven reduction of the battle-map main-worker frame time (CDP sampling of the wasm workers, worker STATS
+deltas per presented frame, page presenter profile). Baseline fresh-Chrome battle-map tutorial row (clean config,
+`?r=82`): 16.7-18.1 fps (`win` samples, avg ~17.3), worker STATS delta 16.33 fps, `walk` 24.92 ms per presented frame
+(1306 commands / 738 draws / 323 compute dispatches); the worker profile showed NVN batch replay (`replay_graphics_draw`
+self 906 ms / 7.5 s, `add_guest_cat_cached` 406 ms, `buf_use_shadow` + hash-map lookups ~525 ms), lifted guest code +
+guest memory helpers, and ~16-30% main-thread futex waits on the job workers.
+
+- **NVN batched replay** (`nvn_gpu_webgpu.cpp`):
+  - `guest_equals_mem` compares guest bytes directly in the 64 KiB chunks (no scratch copy) and `nx_bytes_eq` compares
+    with wasm SIMD `i8x16.eq` instead of musl `memcmp` (which took 4.2% of the main-worker wall); used by the per-draw
+    uniform dedupe (`add_guest_cat_cached` / `guest_matches_blob`) and the small-storage shadow checks; both dedupe
+    helpers do a single map lookup on miss; `guest_read_fast` / `guest_write_fast` walk multi-chunk ranges directly
+    through the page table instead of calling `nx_guest_host` per chunk.
+  - small-storage-buffer shadow/dirty/used sets are keyed by a compact integer `BufKey` (address, size) instead of
+    `storage_buf_key` hex/decimal strings; `buf_use_shadow` compares in place (no `GREED` temp copy); the per-batch
+    dedupe maps are reserved once so `clear()` keeps buckets; the per-VB-stream `vb_frame_keys` hash-set insert
+    (stats only) was removed from the draw path.
+  - compute dispatch: the binding layout JSON is collected as compact `CompLayEnt` records and formatted only on a
+    compute pipeline-variant miss (`emit_compute_layout_json`); the temporary `"[" + bindsJson + "]"` copies are gone;
+    `JObj` formats fields into a stack buffer with one `string::append` per object instead of 4-7 `+=` calls per field.
+  - converted vertex streams (~250 streams / ~6.9 MB of synthetic vertex data per battle-map frame: RGB10A2SN normals,
+    8-bit bone attributes) convert one attribute at a time with the kind branch hoisted out of the per-vertex loop; the
+    RGB10A2SN path is wasm SIMD (4 vertices per iteration: sign-extend 10/10/10/2 lanes with shifts, `f32x4.convert`,
+    exact `f32x4.div` by 511, `f32x4.max(-1)`, 4x4 shuffle transpose); the full-destination zero `memset` is skipped
+    when every element is converted; the conversion source scratch buffer is reused across draws.
+  - `flush_batch` writes `[` + JSON + `]` straight into the ring slot's text area instead of building a temporary
+    ~0.8 MB `std::string` per presented frame.
+- **Presenter** (`web/c2/presenter.js`): the blob CPU staging array, the ring-text copy buffer (before `TextDecoder`)
+  and read-only persistent storage-buffer lastData snapshots are reused across batches (no per-frame 5 MB + 0.8 MB
+  allocations); the persistent-storage dedupe compare checks 4 bytes per iteration via a 32-bit view when aligned.
+- **Rejected / not kept**: V8 `--js-flags` experiments (`--wasm-tiering-budget=20000`; inlining budget/factor/
+  ignore-call-counts/max-size) gave no measurable battle-map gain (17.7 / 17.3-17.8 fps, same walk time) and slowed
+  boot for the tiering budget; extending `-DNX_INLINE_MEM` to the battle-map worker-hot SDK shards (`sdk:c_003d`,
+  `sdk:c_003b`, `sdk:c_003e`, `sdk:c_003c`, `sdk:c_00a1`) and main shards `c_030`/`c_014` added +5.3 MB wasm and hung
+  the game at boot (present #10, audio thread still running); reverted. `compile_lifted.py` now understands
+  `module:stem` entries in `inline_mem_shards.txt` for such experiments while the committed list stays the original
+  five main shards.
+- **Measured (RTX 4070 Laptop 8 GB / 16 GB RAM, clean embedded config max_seconds=1800, stats_detail=0,
+  astc_quality=uncompressed, fresh Chrome, same route to the battle-map tutorial)**:
+  - cumulative `walk` per presented frame: 24.92 ms (baseline) -> 20.78 (pass 1+2) -> 15.63 (pass 3) -> 13.07-13.49
+    (SIMD compare, final with the exact scalar alpha clamp); steady battle-map fps: ~17.3 -> 18.2 -> 19.3 ->
+    **20.0-20.8** (two 20 s windows on the final build: avg 19.96 / 20.77 fps, page `js/f` 25.9-26.9 ms, `gpuA/f`
+    35.3-36.7 ms, 1306.4 cmds/frame); worker profile self time fell from `replay_graphics_draw` 906 ms / 7.5 s to
+    393 ms, `add_guest_cat_cached` 406 ms disappeared (folded into the SIMD compares), `nx_guest_read` 218 -> 151 ms,
+    and the main worker wait share rose to ~30% of wall (job workers now dominate the remaining wait).
+  - final build: `nxrt_lifted_boot.wasm` 221.72 MB, sha256 `A3911A11E4E1E9061FB75EEC49288E970C81D2B4F19D1E9A6528BF14808048A9`;
+    `errors=0`, `drawsSkipped=0`, `pipeErrors=0`; screenshots `work/web-c1/fps_060_p2.png`, `fps_070_p4.png`,
+    `fps_080_final.png` show correct battle-map rendering; embedded data still has `max_seconds = 1800` (no 9999),
+    `stats_detail = 0`, `astc_quality = uncompressed` and `presenter.js` matches `web/c2/presenter.js`.
+  - **Still short of 30 fps** (33.3 ms): the remaining battle-map frame is ~48 ms: main worker waits ~30% on job
+    workers (worker hotspots: SDK shards c_003d/c_003b/c_003e/c_003c/c_00a1 and main c_007a/c_0220/c_003a/c_00e0/
+    c_00e1 = sites c_030/c_136/c_014/c_056..., guest-memory helpers ~13% of main self), NVN replay ~13 ms/frame,
+    lifted guest code + guest-memory helpers, plus page ~26 ms and GPU ~35 ms per frame. Next steps: safe
+    worker-shard acceleration (the inline experiment needs root-causing), guest helper inlining/optimization, and
+    trimming page/GPU work toward the 33 ms budget.
