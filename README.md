@@ -4,7 +4,7 @@
 
 <p align="center">
   <strong>A feature-rich recompilation launcher for <em>Fire Emblem: Fortune's Weave</em>, with integrated mod management and in-game enhancements.</strong><br>
-  Recompiled ahead of time, and played natively with no emulator.<br>
+  Recompiled ahead of time and played natively — no emulator required.<br>
   Built by <a href="https://github.com/XiONDiGiTaL">XiØN</a>.
 </p>
 
@@ -38,40 +38,51 @@
 
 ---
 
-EmblemWeave is a feature-rich recompilation launcher for *Fire Emblem: Fortune's
-Weave*. It builds the game ahead of time from your own dump and plays it natively
-on Windows and Linux with no emulator, and it gathers everything around that into one
-application: integrated mod management, save profiles and a save editor,
-an in-game menu, and a recompilation pipeline you can watch run.
+EmblemWeave is a recompilation launcher for *Fire Emblem: Fortune's Weave*. It
+turns your own game dump into a native Windows or Linux executable ahead of time,
+then brings everything around it into one application: mod management, save
+profiles and a save editor, cheats, in-game menus, graphics settings and a
+recompilation pipeline you can watch run.
 
-You supply the game from your own legally obtained copy. EmblemWeave contains no
-game code, no assets and no keys, and it only ever reads your files.
+EmblemWeave contains no game code, assets, firmware or keys. You supply the game
+from your own legally obtained copy, and the launcher only reads the files you
+give it.
 
-> **Development status: EmblemWeave 0.1.48 is in development.** It is the next planned full release, with two
-> official distribution targets: Windows x86-64 and Linux x86-64 through an AppImage. Linux AppImage support was
-> introduced by the historical [0.1.48-beta.1](docs/changelog/0.1.48-beta.1.md) prerelease
-> (`EmblemWeave-v0.1.48-beta.1-x86_64.AppImage` with a backup tarball) and is now part of the ongoing cross-platform
-> release. [0.1.48-beta.2](docs/changelog/0.1.48-beta.2.md) was a later development build, not the planned release
-> target. Neither beta is a stable release, and release verification for 0.1.48 is not complete. See
-> [docs/LINUX_DEPENDENCIES.md](docs/LINUX_DEPENDENCIES.md) and [docs/ROADMAP.md](docs/ROADMAP.md).
+## Highlights
+
+| | |
+| --- | --- |
+| **Play natively** | Build once from your own dump and play on Windows or Linux with no emulator — sound, cutscenes, windowed or full screen. |
+| **One-click build** | Choose your dump, press **Build the game** once, then **Play**. Release packages bundle the runtime and manage the pinned toolchain automatically. |
+| **Mods** | Install RomFS mods from GameBanana links, `.zip` / `.7z` / `.rar` archives or folders, and switch them on or off. Hover cards show GameBanana info for installed mods. |
+| **Saves and save editor** | Keep separate save profiles, import saves from Switch emulators, and edit gold, items, units, stats and more with checksum validation and `.orig` restore. |
+| **In-game menus** | **F10** (or Back + RB) opens EmblemWeave's menu: pause, screenshots, restart, display settings and cheats. **F1** opens the engine overlay for graphics, upscaling, pacing, audio, controls and diagnostics. |
+| **Cheats** | Per-unit cheats, Atmosphere cheat codes and Cheat Engine tables with live, editable values. |
+| **Launcher and diagnostics** | A custom shell with grouped pages, a live game log, diagnostics, a troubleshooter that bundles settings/logs/freeze reports into one zip, and six colour schemes. |
+| **Graphics** | Vulkan rendering, upscalers (including MAKO), HDR and ReShade integration. See [Graphics](docs/GRAPHICS.md). |
+
+## Quick start
+
+1. Download the release for your platform from [Releases](https://github.com/XiONDiGiTaL/EmblemWeave/releases).
+2. Unzip it anywhere. Windows builds are **portable by default**: settings, saves, mods and logs stay in the `data` folder beside the executable.
+3. Run `EmblemWeave.exe` (or the Linux AppImage), open **Game Setup** and point it at your own dump — a `.nup`, `.nx`, plaintext `.nsp` / `.xci`, or an extracted folder.
+4. Press **Build the game** once on **Overview**, then **Play**.
+
+**Requirements at a glance:** Windows 10/11 x86-64 or Linux x86-64 (macOS is unsupported); a GPU with a Vulkan 1.3 driver; an x86-64 CPU with SSE4.2, POPCNT and CMPXCHG16B (FMA3 + AVX gets the faster build); 8 GB RAM minimum (16 GB recommended); about 30 GB for the extracted game data plus build output; and your own legally obtained copy of the game. On Windows, players do not need Visual Studio, the Windows SDK, LLVM, CMake, Ninja or NASM — those are only required for a developer build from a source checkout.
+
+See [Install and play](docs/INSTALL.md), [System requirements](docs/REQUIREMENTS.md) and [Building from source](docs/BUILDING.md) for the full details.
+
+## Release status
+
+> **In development — 0.1.48.** The next planned full release targets Windows x86-64 and the Linux x86-64 AppImage. The historical [0.1.48-beta.1](docs/changelog/0.1.48-beta.1.md) prerelease introduced the AppImage path, and [0.1.48-beta.2](docs/changelog/0.1.48-beta.2.md) was a later development build; neither is the planned release target, and 0.1.48 release verification is not complete. See [Linux dependencies](docs/LINUX_DEPENDENCIES.md) and the [roadmap](docs/ROADMAP.md).
 >
-> **Current release: 0.1.47.** It ships the Windows package and the native Linux package together:
-> [`EmblemWeave-v0.1.47-windows-x64.zip`](https://github.com/XiONDiGiTaL/EmblemWeave/releases/download/v0.1.47/EmblemWeave-v0.1.47-windows-x64.zip) and
-> [`EmblemWeave-v0.1.47-linux-x64.tar.gz`](https://github.com/XiONDiGiTaL/EmblemWeave/releases/download/v0.1.47/EmblemWeave-v0.1.47-linux-x64.tar.gz).
-> The [0.1.47 changelog](docs/changelog/0.1.47.md) covers RecompLauncher build output in `{data}`, the
-> hook-site fix that stopped a code mod being asked for a rebuild it already had (GameBanana 743476),
-> `nxp.host`, and a defined order for two mods at one hook site. On 2026-12-14 the native Linux engine built and
-> ran during validation (first frame at 3.5 s, title scene at 19.8 fps, audio up, no engine errors). Gameplay was
-> verified earlier on both platforms (native Linux on 2026-12-12: cutscenes, character creator, tutorial battle,
-> saves; Windows on 2026-12-09/10: battles, cheats), but not repeated on this revision, so those records stand
-> for the builds that were played. Windows DLL code mods still cannot load into the native Linux runtime; packages
-> can carry a Linux `.so` selected automatically, and Trinity now ships an inspector plus eight Linux source ports,
-> but live gameplay with a ported code mod has not been verified yet. The
-> [validation page](docs/evidence/0.1.47/NATIVE_LINUX_0147_VALIDATION.md) says so line by line. Read
-> [docs/LINUX.md](docs/LINUX.md) before using the Linux build. Field limitations from 0.1.42 for
-> #37, #41, #75, #77, #78 and #79 remain documented in the changelog, and the #117 replay
-> chapter-select back-out is still untested. The 0.1.46 release material remains in
-> [docs/changelog/0.1.46.md](docs/changelog/0.1.46.md).
+> **Current stable release — 0.1.47.** Shipped for Windows and native Linux together: [`EmblemWeave-v0.1.47-windows-x64.zip`](https://github.com/XiONDiGiTaL/EmblemWeave/releases/download/v0.1.47/EmblemWeave-v0.1.47-windows-x64.zip) and [`EmblemWeave-v0.1.47-linux-x64.tar.gz`](https://github.com/XiONDiGiTaL/EmblemWeave/releases/download/v0.1.47/EmblemWeave-v0.1.47-linux-x64.tar.gz). The [0.1.47 changelog](docs/changelog/0.1.47.md) covers RecompLauncher build output in `{data}`, the hook-site fix that stopped a code mod being asked for a rebuild it already had (GameBanana 743476), `nxp.host`, and a defined order for two mods at one hook site. Earlier release notes remain in the [changelog index](docs/changelog/README.md), including the [0.1.46 release material](docs/changelog/0.1.46.md).
+
+**Platform notes and known limits**
+
+- **Windows:** the 0.1.47 package carries the prebuilt runtime; players only need the launcher. Visual Studio C++ Build Tools and the Windows SDK are needed only by developer builds from a source checkout.
+- **Linux:** the 0.1.47 package includes the native Linux engine. The native Linux engine built and ran during validation on 2026-12-14 (first frame at 3.5 s, title scene at 19.8 fps, audio up, no engine errors). Gameplay was verified earlier on both platforms (native Linux on 2026-12-12: cutscenes, character creator, tutorial battle, saves; Windows on 2026-12-09/10: battles, cheats) but was not repeated on that revision, so those records apply to the builds that were played. Windows DLL code mods still cannot load in the native Linux runtime; packages can carry a Linux `.so` selected automatically, and Trinity ships an inspector plus eight Linux source ports, but live gameplay with a ported code mod has not been verified yet. Read [Linux](docs/LINUX.md) and the [native Linux 0.1.47 validation page](docs/evidence/0.1.47/NATIVE_LINUX_0147_VALIDATION.md) before using the Linux build.
+- **Known limits:** field limitations documented for 0.1.42 (#37, #41, #75, #77, #78, #79) still apply, and the #117 replay chapter-select back-out remains untested. See the [0.1.42 changelog](docs/changelog/0.1.42.md), the [current status](docs/STATUS.md#current-status) and the [changelog index](docs/changelog/README.md) for the full record.
 
 ## Documentation
 
@@ -116,9 +127,18 @@ game code, no assets and no keys, and it only ever reads your files.
 | [Privacy](docs/PRIVACY.md) | What stays on your PC and what the report bundle contains. |
 | [Credits](#credits) | The people and projects behind EmblemWeave. |
 
+### Experimental web runtime
+
+This repository also contains an in-progress browser port under [`web/`](web):
+the fefw-recomp runtime compiled to wasm64 with Emscripten and a WebGPU NVN
+backend, presented in Chrome. It is separate from the Windows/Linux desktop
+releases and their support status. See [web/c1/README.md](web/c1/README.md) for
+the platform backend, build and run notes, and [web/c2/README.md](web/c2/README.md)
+for the WebGPU backend and page presenter.
+
 ## Project copies
 
-The canonical repository and releases are on GitHub. The other repositories are source mirrors; the fallback is a static copy of the project site. Releases are published on GitHub.
+The canonical repository and releases are on GitHub. The other repositories are source mirrors; the fallback is a static copy of the project site.
 
 | Where | What it is |
 | --- | --- |
@@ -151,7 +171,7 @@ EmblemWeave contains no game code, no game assets, no firmware and no keys, and 
 | 🤝 **Kudos** | Individuals whose work, preservation efforts, or continued development helped make EmblemWeave possible. |
 | [Goldoire](https://github.com/Goldoire) | Original creator of fefw-recomp. |
 | [Obersteinn](https://github.com/Obersteinn) | Preserved the final original fefw-recomp release and its supporting files. |
-| [metrist38](https://github.com/metrist38/fefw-recomp) | [fefw-recomp](https://github.com/metrist38/fefw-recomp), A continuation of the original source with further improvements. [Trinity](https://github.com/XiONDiGiTaL/Trinity) collaborative partner. |
+| [metrist38](https://github.com/metrist38/fefw-recomp) | [fefw-recomp](https://github.com/metrist38/fefw-recomp), a continuation of the original source with further improvements. [Trinity](https://github.com/XiONDiGiTaL/Trinity) collaborative partner. |
 | [xinthefreefallxai](https://github.com/xinthefreefallxai/ObeliskChamber) | [ObeliskChamber](https://github.com/xinthefreefallxai/ObeliskChamber), based on the same original source with further improvements. [Trinity](https://github.com/XiONDiGiTaL/Trinity) collaborative partner. |
 | [Xarishark](https://github.com/Xarishark) | [RecompLauncher](https://recomplauncher.com/game/emblemweave) integration. |
 | 🧩 **Resources** | Projects, libraries, frameworks and tools that make EmblemWeave possible. |
@@ -168,9 +188,8 @@ EmblemWeave contains no game code, no game assets, no firmware and no keys, and 
 | [zbic](https://github.com/kinnay/zbic) | ZBIC decoding. |
 | [RenHDrum](https://github.com/trzz1214/RenHDrum) | HD Rumble by trzz1214 (Three-Dola). |
 | [ReShade](https://github.com/crosire/reshade) | Post-processing injector. |
-| [MAKO](https://github.com/eugeniosegala/MAKO) | Spatial upscaling algorithm by Eugenio Segala and contributors, adapted as EmblemWeave’s Vulkan compute upscaler. |
+| [MAKO](https://github.com/eugeniosegala/MAKO) | Spatial upscaling algorithm by Eugenio Segala and contributors, adapted as EmblemWeave's Vulkan compute upscaler. |
 | [GameBanana](https://gamebanana.com/mods/games/26274) | Mod discovery and hosting. |
-
 
 Copyright © 2026 [XiØN](https://github.com/XiONDiGiTaL). EmblemWeave is free software under the GNU General Public License,
 version 3 ([LICENSE](LICENSE)). Third-party code
