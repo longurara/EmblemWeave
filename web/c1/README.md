@@ -873,3 +873,58 @@ Files/tests:
   - a 131072-byte `000/Auto` + 4096-byte `Global` written through `FS.writeFile`/`FS.rename` appeared in the
     IndexedDB record; `FS.unlink(Global)` removed it from the record; after reload `Auto` read back byte-identical,
     `Global` was absent, `.meta` was present.
+
+## Long-session VRAM bound + grass flicker fix (2027-01-01)
+
+Reported: on a 4 GB VRAM card playing 30–60 min ends in VRAM climbing until the WebGPU device is lost, and
+the grass dialogue scene (`Hong Hua. What have you seen?`) showed flickering grass. Root causes were spread
+across the C++ NVN backend and `presenter.js`:
+
+- **Persistent storage buffers (`gbufs`) never freed**: every new `{address, size}` key allocated a new GPUBuffer;
+  on the old build `gbufN` went 10 → 5002 entries (2049 dedicated buffers) within 5 minutes. `presenter.js`
+  now allocates gbufs from size-class slabs with a free list and coalescing, releases buffers deferred via
+  `queue.onSubmittedWorkDone`, and C++ sends `delbuf {key}` through `maybe_evict_idle_buffers` after 600 idle
+  frames (`buf_last_use` shadow refreshed by `resolveBuf` and compute binds). `handleDelBuf` drops
+  `small_shadow`/`gpu_buf_dirty`/`buf_batch_used`/`buf_last_use` so a later use re-uploads the data.
+- **Pipelines/shader modules grew unbounded**: 47 at boot → 300 after 5.5 minutes. `presenter.js` now keeps an
+  LRU of at most `PIPE_LRU_MAX = 512` pipelines (`?pipecache=N` overrides for testing), evicts only pipelines
+  that are not referenced by the current/queued work (`pipeIsLive`), prunes unused shader modules, and rebuilds
+  an evicted pipeline from its stored descriptor on the next use.
+- **Grass flicker (C++)**: `maybe_evict_idle_textures` judged texture age from `rt.lastUse`, which was only
+  refreshed when a texture was bound again — not on `TexBindCache` hits or when sampled through a texture table
+  (`resolve_tex_handle`). Active grass textures therefore looked idle and were evicted and recreated each frame.
+  It also erased entries from `pool_skipped` instead of inserting them. Now `rt.lastUse` is refreshed on
+  bind-cache hits and table resolution; idle eviction scans all `rtex` (sampled non-full targets idle > 180
+  frames, full render targets idle > 300 frames), inserts evicted ids into `pool_skipped` (only when the target
+  had a table slot; `owner` is tracked by `ensure_remote_tex_shape`) and sends `deltex`. The sids loop re-emits
+  any texture found in `pool_skipped` via `remote_texture_for_use`, and `ensure_remote_texture` re-emits table
+  textures, so the table slot is always valid when sampled.
+- **Page-side eviction conflict**: `evictIdleTextures` in `presenter.js` freed full render targets that C++ still
+  referenced in `table_textures`, replacing table slots with dummy views. It is disabled unless
+  `window.__nxDebug.jsEvictIdle` is set; C++ idle eviction owns lifecycle now.
+- **Transient BC1 peaks**: BC1 encode used fresh upload `inBuf`/`outBuf`/`pBuf` buffers per upload with async
+  destroy; `presenter.js` reuses persistent `bc1Scratch` buffers instead. The texture arena also shrinks with
+  hysteresis when idle instead of never shrinking.
+
+Metrics/diagnostics: `__nxMemStats` gained `gbufEvicted`, `gbufEvictedMB`, `gbufSlabFreeMB` (computed from the
+free lists); `__nxBufInfo` reports `lastUse`/age; `__nxResCount` gained `pipesLive`, `pipeEvicted`,
+`pipeRebuilt`, `patchedVs`. `?pipecache=N` forces a small pipeline LRU for stress tests.
+
+Verification (local Chrome, RTX 4070 8 GB, new wasm sha256 `7D80A1FD26A8B17E7CB070D659C0AB81F54E92E7A4E238554F4C265846945BE9`,
+234,383,770 bytes):
+
+- Held the grass dialogue (`And so the forces...`, `Hong Hua. What have you seen?`, "Nothing left to save,
+  then. How cruel.") for 40–70 s with auto-advance paused: 0 errors, 0 skipped draws, 0 visual jump events after
+  settle; idle eviction logs only appeared for old loading textures; leaving the scene dropped `liveMB`
+  694 → 391 → 233 → 176 MB and `gpuMiB` settled ~1.6 GB.
+- 25-minute soak (`soak3`, 37,853 presents): `gpuMiB` 1638 steady, `gbufN` bounded (162 steady, 5032 gbuf
+  evictions), 0 errors; gbuf counts/slabs returned to 0 when idle.
+- Pipeline LRU stress (`?pipecache=64`): `pipeEvicted=69`, `pipeRebuilt=8`, 0 skipped draws/errors, 30 fps.
+- Save persistence test (`node web\c2\save_persist_test.mjs`) still passes (`SAVE PERSIST TEST PASS`).
+
+Online deployment note: `web/c2/wasm_parts_pre.js` (linked as a second `--pre-js`, after `wg_pre.js`; see
+`web/c1/run_nxrt_lifted_boot.ps1`) loads the wasm as `/runtime/wasm-<hash16>.partNN` static asset chunks
+listed in `/emblem-pack.json` (`runtime: {sha256, bytes, partBytes, parts, partPrefix, assetDir}`) and
+assembles them in the page. The staged chunks live in `hoilauchay/emblem-worker/public/runtime/` (gitignored,
+staged by `scripts/stage-emblemweave-runtime.mjs`); the offline service worker serves the local
+`<version16>.runtime.wasm` overlay when present.

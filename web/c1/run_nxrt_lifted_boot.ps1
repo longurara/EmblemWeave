@@ -64,7 +64,7 @@ $rsp = Join-Path $work "lifted_objs.rsp"
 $flags = "-std=c++20 -O1 -msimd128 -fwasm-exceptions -DNX_GUEST_PAGED --no-wasm-opt --profiling-funcs -sMEMORY64=1 -sALLOW_MEMORY_GROWTH=1 -sINITIAL_MEMORY=134217728 -sMAXIMUM_MEMORY=6442450944 -sSTACK_SIZE=8388608 -sDEFAULT_PTHREAD_STACK_SIZE=2097152 " +
          "-pthread -sPROXY_TO_PTHREAD=1 -sENVIRONMENT=web -sEXIT_RUNTIME=1 " +
          "--use-port=emdawnwebgpu " +
-         "--pre-js web/c2/wg_pre.js --post-js web/c2/wg_post.js --post-js web/c2/save_persist.js --shell-file web/c2/boot_shell.html " +
+         "--pre-js web/c2/wg_pre.js --pre-js web/c2/wasm_parts_pre.js --post-js web/c2/wg_post.js --post-js web/c2/save_persist.js --shell-file web/c2/boot_shell.html " +
          "-I engine/fefw-recomp/runtime/include -I engine/fefw-recomp/runtime/src/gfx -I engine/fefw-recomp/recomp/include -I work/web-c1 " +
          "-I $workRel/cmake-runtime64/_deps/zstd-src/lib --preload-file work/web-c0/exefs@/exefs --preload-file work/web-c1/romfs_manifest.bin@/romfs_manifest.bin --preload-file work/web-c1/web.ini@/tmp/nxrt-web.ini"
 $libs = "$workRel/cmake-runtime64/libnxrt.a $workRel/cmake-runtime64/libnxrt_zstd.a $workRel/cmake-runtime64/_deps/sdl3-build/libSDL3.a"

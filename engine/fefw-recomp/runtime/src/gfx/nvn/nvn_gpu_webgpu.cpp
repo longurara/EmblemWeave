@@ -565,6 +565,7 @@ struct RTex {
     bool srcIs3d = false;
     bool uploadedOnce = false;
     uint64_t lastUse = 0;      // presents counter at the last use (idle-eviction scan)
+    Texture* owner = nullptr;  // guest texture this GPU allocation belongs to (for idle full-target reclamation)
     uint32_t w = 0, h = 0, layers = 0, mips = 1;
     std::string format;
 };
@@ -926,6 +927,8 @@ struct GpuState {
     std::unordered_set<BufKey, BufKeyHash> gpu_buf_dirty;   // storage buffer ranges the GPU wrote (persistent page-side buffers hold the data)
     std::unordered_map<BufKey, std::vector<uint8_t>, BufKeyHash> small_shadow;   // guest bytes of small persistent storage buffers as last uploaded/synced
     std::unordered_set<BufKey, BufKeyHash> buf_batch_used;   // small coherent storage buffers already bound in the current batch
+    std::unordered_map<BufKey, uint64_t, BufKeyHash> buf_last_use;   // storage buffer ranges bound by draws/dispatches; idle ones are released on the page
+    uint64_t buf_evict_frame = 0;
     struct SmallDbg { uint64_t first = 0, reuse = 0, midchg = 0, guestchg = 0; uint32_t cur0 = 0, prev0 = 0; };
     std::map<std::string, SmallDbg> small_dbg;
     uint64_t gsync_records = 0, gsync_applied = 0, gsync_discarded = 0;
@@ -969,6 +972,7 @@ GpuState& S() {
         s->gpu_buf_dirty.reserve(256);
         s->small_shadow.reserve(64);
         s->buf_batch_used.reserve(64);
+        s->buf_last_use.reserve(512);
         s->draw_pipes.reserve(1024);
         s->pipelines.reserve(512);
     }
@@ -1236,6 +1240,7 @@ static std::string storage_buf_key(uint64_t addr, uint32_t nbytes);
 
 bool buf_use_shadow(GpuState& g, const BufKey& key, uint64_t addr, uint32_t n, bool& usedShadow) {
     usedShadow = false;
+    g.buf_last_use[key] = g.presents.load(std::memory_order_relaxed);
     if (n > kGpuSyncMax) {
         if (g.gpu_buf_dirty.count(key)) { usedShadow = true; return false; }
         return true;
@@ -1537,6 +1542,7 @@ bool wgpu_fmt_compressed(const std::string& f) {
 }
 
 void flush_batch(GpuState& g);
+void emit_table_texture(GpuState& g, Texture* t, bool contentDirty);
 
 bool ensure_remote_tex_shape(GpuState& g, Texture* t, const std::string& fmt, uint32_t w, uint32_t h, uint32_t depthOrLayers,
                              uint32_t mips, bool is3d, bool depth, bool filterable, bool fullWanted) {
@@ -1557,6 +1563,7 @@ bool ensure_remote_tex_shape(GpuState& g, Texture* t, const std::string& fmt, ui
         }
     }
     RTex& rt = g.rtex[t->id];
+    rt.owner = t;
     const bool wantFull = rt.created ? (rt.full || fullWanted) : fullWanted;
     if (rt.created && rt.format == fmt && rt.w == w && rt.h == h && rt.layers == depthOrLayers && rt.mips == mips &&
         rt.full == wantFull)
@@ -1608,6 +1615,7 @@ RTex* ensure_remote_texture(GpuState& g, Texture* t, bool fullWanted) {
             rt.srcLayers == t->layers && rt.srcLevels == t->levels &&
             rt.srcIs3d == (t->b.target == NVN_TEXTURE_TARGET_3D) && (rt.full || !fullWanted)) {
             rt.lastUse = g.presents.load(std::memory_order_relaxed);
+            if (g.pool_skipped.count(t->id)) emit_table_texture(g, t, false);
             return &rt;
         }
     }
@@ -1643,6 +1651,7 @@ RTex* ensure_remote_texture(GpuState& g, Texture* t, bool fullWanted) {
     rt.srcLevels = t->levels;
     rt.srcIs3d = is3d;
     rt.lastUse = g.presents.load(std::memory_order_relaxed);
+    if (g.pool_skipped.count(t->id)) emit_table_texture(g, t, false);
     return &rt;
 }
 
@@ -2200,6 +2209,10 @@ void resolve_tex_handle(GpuState& g, int stageId, const DescriptorBinding& rb, T
                 out.view = e.view;
                 out.has_view = e.has_view;
                 out.has_tex = true;
+                // Mark the sampled texture as used by the current draw/dispatch: table-sampled textures are resolved here
+                // (the nxrt_sids loop / bindable texture path), so idle eviction can tell live pool textures from old ones.
+                auto rit = g.rtex.find(e.tex->id);
+                if (rit != g.rtex.end()) rit->second.lastUse = g.presents.load(std::memory_order_relaxed);
             }
         }
     }
@@ -3799,6 +3812,11 @@ void replay_graphics_draw(GpuState& g, const DrawInput& di) {
                                 (rbk.type == DescriptorType::CombinedImageSampler || rbk.type == DescriptorType::SampledImage)) {
                                 TexHandleRes tr;
                                 resolve_tex_handle(g, lb.stageId, rbk, tr);
+                                // A sampled texture evicted while idle (or skipped by a pool scan) is recreated and re-uploaded
+                                // here, before the draw that needs it; its table registration is re-emitted too.
+                                if (tr.hold && g.pool_skipped.find(tr.hold->id) != g.pool_skipped.end()) {
+                                    remote_texture_for_use(g, tr.hold.get(), true, false);
+                                }
                                 sv[static_cast<size_t>(k) * 4] = tr.sid;
                                 break;
                             }
@@ -3870,6 +3888,7 @@ void replay_graphics_draw(GpuState& g, const DrawInput& di) {
                 const uint32_t n = static_cast<uint32_t>((want + 3) & ~3ull);
                 if (n == 0) { zero = true; return; }
                 const BufKey bkey{addr, n};
+                g.buf_last_use[bkey] = g.presents.load(std::memory_order_relaxed);
                 if (g.gpu_buf_dirty.count(bkey) || (n <= kGpuSyncMax && g.small_shadow.count(bkey))) {
                     bool usedShadow = false;
                     buf_use_shadow(g, bkey, addr, n, usedShadow);
@@ -4079,6 +4098,9 @@ void replay_graphics_draw(GpuState& g, const DrawInput& di) {
                 const TexBindCache& c = lb.txc;
                 if (c.valid && c.handle == thandle && c.tpool == tpoolPtr && c.tpUid == tpUid && c.tpVer == tpVer &&
                     c.texGen == curTexGen) {
+                    // A cached binding still samples this texture every frame: refresh its idle-eviction timestamp.
+                    auto cit = g.rtex.find(c.id);
+                    if (cit != g.rtex.end()) cit->second.lastUse = g.presents.load(std::memory_order_relaxed);
                     DrawBindRec rec;
                     rec.kind = 4; rec.g = lb.g; rec.b = lb.b; rec.vis = lb.vis;
                     rec.flags = static_cast<uint8_t>((c.depthAsFloat ? 1 : 0) | (c.hasSwz ? 2 : 0));
@@ -5416,6 +5438,7 @@ void replay_compute_dispatch(GpuState& g, const P_Dispatch& dp) {
                     const BufKey bkey{addr, n};
                     const std::string key = storage_buf_key(addr, n);
                     bf.str("addr", key.c_str()).num("size", n);
+                    g.buf_last_use[bkey] = g.presents.load(std::memory_order_relaxed);
                     bool usedShadow = false;
                     const bool needUpload = buf_use_shadow(g, bkey, addr, n, usedShadow);
                     if (needUpload) {
@@ -6763,37 +6786,91 @@ void dump_stats(GpuState& g, const char* why) {
 // Texels stay in guest memory; when the game registers or binds the texture again, remote_texture_for_use re-emits
 // tex + upload (cpu_dirty=true). Pool sync caches are left intact so a pool rescan does not immediately reload every
 // evicted texture; only textures the game actively re-registers or binds come back.
+// Page-side GPU texture reclamation.  A texture's rt.lastUse is refreshed whenever it is rendered/cleared/copied,
+// directly bound (including cached bindings) or resolved as a sampled pool texture by a draw/dispatch, so textures that
+// are no longer referenced by the game can be evicted safely: sampled textures idle for ~6 s are released (their guest
+// texels are re-uploaded when they are registered or bound again) and full render targets/depth pools untouched for
+// ~10 s are reclaimed.  Evicted ids are re-emitted (tex/upload/tableTex) on their next use; the texGen bump invalidates
+// the cached texture bindings so that happens on the very next bind/render.
 void maybe_evict_idle_textures(GpuState& g) {
     const uint64_t frame = g.presents.load(std::memory_order_relaxed);
     if (frame < 120 || frame < g.nextEvictFrame) return;
     g.nextEvictFrame = frame + 30;
     std::vector<uint32_t> evict;
-    for (auto& kv : g.table_textures) {
+    std::vector<Texture*> owners;
+    std::vector<bool> wasTable;
+    // Sampled textures (in the resource table or only directly bound): release once idle for ~6 s.  Their guest texels
+    // are re-uploaded when the game binds/registers them again.
+    for (auto& kv : g.rtex) {
         const uint32_t id = kv.first;
-        Texture* t = kv.second;
-        if (!t || t->destroyed.load(std::memory_order_relaxed)) continue;
-        auto it = g.rtex.find(id);
-        if (it == g.rtex.end()) continue;
-        const RTex& rt = it->second;
-        if (rt.full || !rt.created || !rt.uploadedOnce) continue;
+        const RTex& rt = kv.second;
+        if (rt.full || !rt.created || rt.failed || !rt.uploadedOnce || !rt.owner) continue;
+        if (rt.owner->destroyed.load(std::memory_order_relaxed)) continue;
         if (rt.lastUse + 180 > frame) continue;
-        if (!t->mem || t->cpu_no_access) continue;
+        if (!rt.owner->mem || rt.owner->cpu_no_access) continue;
         evict.push_back(id);
+        owners.push_back(rt.owner);
+        wasTable.push_back(g.table_textures.find(id) != g.table_textures.end());
+    }
+    // Full render targets/depth pools: reclaim allocations that have not been referenced for ~10 s.
+    for (auto& kv : g.rtex) {
+        const uint32_t id = kv.first;
+        const RTex& rt = kv.second;
+        if (!rt.full || !rt.created || rt.failed || !rt.owner) continue;
+        if (rt.owner->destroyed.load(std::memory_order_relaxed)) continue;
+        if (rt.lastUse + 300 > frame) continue;
+        if (std::find(evict.begin(), evict.end(), id) != evict.end()) continue;
+        evict.push_back(id);
+        owners.push_back(rt.owner);
+        wasTable.push_back(g.table_textures.find(id) != g.table_textures.end());
     }
     if (evict.empty()) return;
-    for (uint32_t id : evict) {
-        auto tit = g.table_textures.find(id);
-        if (tit == g.table_textures.end() || !tit->second) continue;
-        tit->second->cpu_dirty.store(true, std::memory_order_relaxed);
-        g.pool_skipped.erase(id);
-        g.table_textures.erase(tit);
+    for (size_t i = 0; i < evict.size(); ++i) {
+        const uint32_t id = evict[i];
+        Texture* t = owners[i];
+        if (!t) continue;
+        // Mark the guest texels dirty so a later re-registration re-uploads them (CPU-visible textures only; render
+        // targets are re-rendered by the game when used again).  Only textures that were registered in the page resource
+        // table need their table entry re-emitted on the next use.
+        t->cpu_dirty.store(true, std::memory_order_relaxed);
+        if (wasTable[i]) g.pool_skipped.insert(id);
+        g.table_textures.erase(id);
         g.table_rt_dirty.erase(id);
         g.rtex.erase(id);
         Batch& b = g.batch;
         b.open("deltex"); b.keyu("id", id); b.close();
     }
     g.texGen.fetch_add(1, std::memory_order_relaxed);
-    NXLOG_I(kTag, "evicted %zu idle sampled textures (frame %llu)", evict.size(), static_cast<unsigned long long>(frame));
+    NXLOG_I(kTag, "evicted %zu idle textures (frame %llu)", evict.size(), static_cast<unsigned long long>(frame));
+}
+
+// Idle persistent storage-buffer reclamation: the page keeps one GPU buffer per (guest address, byte size) range it
+// has seen bound; over a long session the guest allocator hands out thousands of transient ranges, so buffers that
+// have not been referenced for a while are released on the page and forgotten here.  The guest bytes stay authoritative
+// for the next use: small coherent shadows are re-uploaded on first bind, large buffers are uploaded from guest memory
+// unless they were GPU-dirty (a dirty buffer idle this long is stale).
+void maybe_evict_idle_buffers(GpuState& g) {
+    const uint64_t frame = g.presents.load(std::memory_order_relaxed);
+    if (frame < 120 || frame < g.buf_evict_frame) return;
+    g.buf_evict_frame = frame + 30;
+    const uint64_t idleFrames = 600;   // ~20 s at 30 fps
+    std::vector<BufKey> stale;
+    for (const auto& kv : g.buf_last_use) {
+        if (kv.second + idleFrames <= frame) stale.push_back(kv.first);
+    }
+    if (stale.empty()) return;
+    Batch& b = g.batch;
+    for (const BufKey& k : stale) {
+        g.buf_last_use.erase(k);
+        g.small_shadow.erase(k);
+        g.gpu_buf_dirty.erase(k);
+        g.buf_batch_used.erase(k);
+        const std::string key = storage_buf_key(k.addr, k.n);
+        b.open("delbuf");
+        b.keys("key", key.c_str());
+        b.close();
+    }
+    NXLOG_I(kTag, "released %zu idle storage buffers (frame %llu)", stale.size(), static_cast<unsigned long long>(frame));
 }
 
 // ---- boundary implementation -------------------------------------------------------------------------------------
@@ -6827,6 +6904,7 @@ uint64_t submit(const std::vector<Ref<CmdList>>& lists) {
         }
     }
     maybe_evict_idle_textures(g);
+    maybe_evict_idle_buffers(g);
     { const double t_dr0 = prof_ms(); drain_dirty_queue(g); g.prof_drain += prof_ms() - t_dr0; }
     const double t_walk0 = prof_ms();
     for (const Ref<CmdList>& l : lists)

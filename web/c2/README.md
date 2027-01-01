@@ -74,7 +74,7 @@ and leaves the canvas owned by the page:
   game's ClearColor, blits it fullscreen to the canvas and lets Chrome commit the frame.
 
 `web/c1/run_nxrt_lifted_boot.ps1` links the game with `--use-port=emdawnwebgpu`,
-`--pre-js web/c2/wg_pre.js --post-js web/c2/wg_post.js --post-js web/c2/save_persist.js --shell-file web/c2/boot_shell.html` and copies
+`--pre-js web/c2/wg_pre.js --pre-js web/c2/wasm_parts_pre.js --post-js web/c2/wg_post.js --post-js web/c2/save_persist.js --shell-file web/c2/boot_shell.html` and copies
 `presenter.js` into `work/web-c1`. Observed with `-SkipBuild -ProbeTimeoutMs 45000`
 (`work/web-c1/run_webgpu_boot_8.log`):
 
@@ -124,6 +124,22 @@ The direct-worker probe path is verified the same way against `work/web-c2/wg_pr
 4. **Input, video, saves**: browser input to HID, AV1 via WebCodecs, persistent OPFS/IndexedDB saves.
 
 Files: `wg_probe.cpp`, `wg_shell.html`, `run_webgpu_probe.ps1`, `wg_pre.js`, `wg_post.js`,
-`save_persist.js`, `presenter.js`, `boot_shell.html`, `verify_canvas.mjs`, `wg_block_probe.cpp`, `wg_block_shell.html`;
+`save_persist.js`, `wasm_parts_pre.js`, `presenter.js`, `boot_shell.html`, `verify_canvas.mjs`, `wg_block_probe.cpp`, `wg_block_shell.html`;
 `sources` live in `engine/fefw-recomp/runtime/src/gfx/nvn/nvn_gpu_webgpu.cpp`; outputs in `work/web-c2/` and
 `work/web-c1/`.
+
+## WebGPU memory boundedness + online wasm loading (2027-01-01)
+
+Long-session VRAM growth (4 GB card device-lost after 30–60 min) and grass-texture flicker in the dialogue
+scene are fixed in `nvn_gpu_webgpu.cpp` + `presenter.js`; details, measurements and the frame-level eviction
+rules are in `web/c1/README.md` ("Long-session VRAM bound + grass flicker fix"). Presenter side: gbuf slab
+free list/coalescing + `delbuf` release, pipeline LRU (`PIPE_LRU_MAX=512`, `?pipecache=N`), shader-module
+pruning, persistent BC1 scratch buffers, arena shrink hysteresis, and page-side `evictIdleTextures` disabled
+unless `__nxDebug.jsEvictIdle`.
+
+`wasm_parts_pre.js` sets `Module.instantiateWasm`: online it fetches the engine wasm as ≤20 MB static asset
+chunks from `/runtime/wasm-<hash16>.partNN` (from `/emblem-pack.json`'s `runtime` manifest) and assembles it in
+memory before `WebAssembly.instantiate`; when a local offline archive (ZIP + runtime overlay, or a pack without
+a runtime manifest) exists in OPFS and `?stream=1` is not set, it fetches `/nxrt_lifted_boot.wasm` through the
+service worker instead. A ZIP-only install tries the staged chunks first and falls back to the archive wasm if
+the network fails.

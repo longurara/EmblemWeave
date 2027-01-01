@@ -33,7 +33,7 @@
   const views = new Map();         // key -> GPUTextureView
   const shaderCode = new Map();    // hash -> WGSL string
   const modules = new Map();       // hash -> GPUShaderModule | null
-  const pipelines = new Map();     // id -> rec | null
+  const pipelines = new Map();     // id -> rec | null | { evicted:true, def } (GPU pipeline evicted from the LRU cache, rebuilt on use)
   const samplers = new Map();      // key -> GPUSampler
   const smpDefs = new Map();       // interned sampler id -> sampler tuple emitted by a `samp` command
   const smpIdCache = new Map();    // (sampler id, nearest-filter override) -> GPUSampler
@@ -249,7 +249,7 @@
       const rl = (anyKeyDown('RS_RIGHT') ? 1 : 0) - (anyKeyDown('RS_LEFT') ? 1 : 0);
       const rv = (anyKeyDown('RS_UP') ? 1 : 0) - (anyKeyDown('RS_DOWN') ? 1 : 0);
       rx = rl * 30000; ry = rv * 30000;
-      if (autoAPeriod > 0 && !(autoAStopMovie && movieActive)) {
+      if (autoAPeriod > 0 && !(autoAStopMovie && movieActive) && !nxDebug.autoAOff) {
         const now = performance.now();
         if (autoANext === 0) autoANext = now + 1200;
         if (now >= autoANext) { autoARelease = now + 140; autoANext = now + autoAPeriod * 1000; }
@@ -1382,8 +1382,54 @@ struct VsOut { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
     return entries;
   }
 
+  // Pipeline cache bound: every unique NVN program/state variant becomes a WebGPU pipeline (compiled shader + PSO) and
+  // C++ only emits its `pipe` command once, so an unbounded cache grows for the whole play session.  Keep the GPU
+  // pipelines of the most recently used ids and rebuild an evicted one from its stored definition when a draw/dispatch
+  // needs it again (shader source strings stay in shaderCode; unused shader modules are released on eviction).
+  let PIPE_LRU_MAX = 512;
+  try { const q = Number(new URLSearchParams(location.search).get('pipecache') || 0); if (q >= 32) PIPE_LRU_MAX = q; } catch (_) {}
+  function pipeIsLive(id) { const r = pipelines.get(id); return !!(r && !r.evicted); }
+  function pruneShaderModules() {
+    const used = new Set();
+    const pairs = new Set();
+    for (const rec of pipelines.values()) {
+      if (!rec || rec.evicted || !rec.def) continue;
+      const d = rec.def;
+      if (d.vs) used.add(d.vs);
+      if (d.fs) used.add(d.fs);
+      if (d.cs) used.add(d.cs);
+      if (d.vs && d.fs) pairs.add(d.vs + '|' + d.fs);
+    }
+    for (const k of Array.from(patchedVsModules.keys())) if (!pairs.has(k)) patchedVsModules.delete(k);
+    for (const h of Array.from(modules.keys())) if (!used.has(h)) modules.delete(h);
+  }
+  function maybeEvictPipelines() {
+    let live = 0;
+    for (const rec of pipelines.values()) if (rec && !rec.evicted) live++;
+    if (live <= PIPE_LRU_MAX) return;
+    const cand = [];
+    for (const [id, rec] of pipelines) if (rec && !rec.evicted) cand.push([id, rec]);
+    cand.sort((a, b) => ((a[1].lastUse || 0) - (b[1].lastUse || 0)) || (a[0] - b[0]));
+    const drop = live - Math.floor(PIPE_LRU_MAX * 0.8);
+    let evicted = 0;
+    for (let i = 0; i < drop && i < cand.length; i++) {
+      const [id, rec] = cand[i];
+      // Keep only the lightweight definition for a later rebuild; drop every GPU object reference.
+      pipelines.set(id, { id, evicted: true, def: rec.def, compute: !!rec.compute, vs: rec.vs, fs: rec.fs, lastUse: rec.lastUse || 0 });
+      rec.pipe = null; rec.layouts = null; rec.pipelineLayout = null; rec.layoutDyn = null; rec.dummy = null;
+      rec.vbs = null; rec.targets = null; rec.dynSet = null; rec.groupPlan = null; rec.emptyGroups = null;
+      evicted++;
+    }
+    if (!evicted) return;
+    stats.pipeEvicted = (stats.pipeEvicted || 0) + evicted;
+    clearBgCache('pipe evict');
+    pruneShaderModules();
+  }
+
   async function buildPipeline(c) {
-    if (pipelines.has(c.id)) { stats.pipeDup = (stats.pipeDup || 0) + 1; return; }
+    const prev = pipelines.get(c.id);
+    if (prev && !prev.evicted) { stats.pipeDup = (stats.pipeDup || 0) + 1; return; }
+    if (prev && prev.evicted) stats.pipeRebuilt = (stats.pipeRebuilt || 0) + 1;
     stats.pipes++;
     if (c.kind === 'compute') {
       let csMod = getModule(c.cs);
@@ -1444,7 +1490,7 @@ struct VsOut { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
         pipelines.set(c.id, null);
         return;
       }
-      pipelines.set(c.id, { id: c.id, pipe, layouts, layout: effLayout, compute: true, rt: !!c.rt, rtRemap, cs: c.cs });
+      pipelines.set(c.id, { id: c.id, pipe, layouts, layout: effLayout, compute: true, rt: !!c.rt, rtRemap, cs: c.cs, def: c, lastUse: presentFrame });
       if (stats.pipes <= 12 || stats.pipes % 25 === 0)
         log('C2 PRESENTER: built cpipe ' + c.id + ' ' + c.cs.slice(0, 12) + ' layout=' + JSON.stringify(c.layout.map(e => e.k + ':' + e.g + ':' + e.b + (e.st ? ':' + e.st : '') + (e.fmt ? ':' + e.fmt + ':' + e.acc : ''))));
       return;
@@ -1554,7 +1600,7 @@ struct VsOut { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
     }
     pipelines.set(c.id, {
       id: c.id, pipe, layouts, layout: c.layout, layoutDyn, dummy: c.dummy, vbs, targets, dynSet, groupPlan,
-      vs: c.vs, fs: c.fs, rt: !!c.rt, emptyGroups: new Map(),
+      vs: c.vs, fs: c.fs, rt: !!c.rt, emptyGroups: new Map(), def: c, lastUse: presentFrame,
     });
     if (stats.pipes <= 200) log('C2 PRESENTER: built pipe ' + c.id + ' ' + c.vs.slice(0, 6) + '/' + c.fs.slice(0, 6) + ' topo=' + c.topo + ' cull=' + c.cull +
         ' front=' + c.front + ' targets=' + JSON.stringify(c.targets) + ' depth=' + (c.depth ? (c.depth.fmt + ' dw=' + c.depth.dw + ' dc=' + c.depth.dc) : 'none') +
@@ -1793,6 +1839,18 @@ struct VsOut { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
     if (!rec.full && slotKey === rec.tkey) retireSlotTexture(id, rec.tkey, rec.tex, rec, false); else destroyTexLater(rec.tex);
     clearBgCache('deltex');
     stats.deltex = (stats.deltex || 0) + 1;
+  }
+  // The C++ side released an idle persistent storage buffer: free its GPU storage (dedicated buffer or slab range).
+  function handleDelBuf(c) {
+    const key = typeof c.key === 'string' ? c.key : null;
+    if (!key) return;
+    const rec = gbufs.get(key);
+    if (!rec) return;
+    gbufs.delete(key);
+    stats.gbufEvicted = (stats.gbufEvicted || 0) + 1;
+    stats.gbufEvictedMB = (stats.gbufEvictedMB || 0) + (rec.cap || 0) / 1048576;
+    gbufRelease(rec);
+    clearBgCache('delbuf');
   }
 
   // A GPUResourceTable slot becomes reusable only after the commands that referenced its previous content have
@@ -2103,6 +2161,10 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
     } catch (e) { reportError('bc1 pipeline: ' + e); bc1Pipe = null; }
     return bc1Pipe;
   }
+  // One persistent scratch pair for BC1 encode uploads.  Reusing it keeps at most one RGBA8 input + BC1 output
+  // allocation in VRAM and preserves queue order between consecutive uploads (writeBuffer is ordered after earlier
+  // submits), instead of creating/freeing a buffer per uploaded mip that all stay alive until the GPU drains.
+  const bc1Scratch = { inBuf: null, inCap: 0, outBuf: null, outCap: 0, pBuf: null };
   function encodeBc1Upload(rec, c, data) {
     const pipe = getBc1Pipeline();
     if (!pipe) return false;
@@ -2113,13 +2175,28 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
     }
     const bx = (w + 3) >> 2, by = (h + 3) >> 2;
     const strideBytes = Math.ceil((bx * 8) / 256) * 256;
+    const inSize = Math.max(16, c.len), outSize = Math.max(16, strideBytes * by);
     submitEnc();   // flush already-recorded commands so the upload keeps its place in the queue
     let inBuf = null, outBuf = null, pBuf = null;
     try {
-      inBuf = device.createBuffer({ size: Math.max(16, c.len), usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
-      outBuf = device.createBuffer({ size: Math.max(16, strideBytes * by), usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC });
-      pBuf = device.createBuffer({ size: 16, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
-      device.queue.writeBuffer(inBuf, 0, data);
+      if (!bc1Scratch.inBuf || bc1Scratch.inCap < inSize) {
+        const old = bc1Scratch.inBuf;
+        const cap = Math.max(inSize, 1 << 20);
+        inBuf = device.createBuffer({ label: 'nvn bc1 scratch in', size: cap, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
+        bc1Scratch.inBuf = inBuf; bc1Scratch.inCap = cap;
+        if (old) destroyTexLater(old);
+      } else inBuf = bc1Scratch.inBuf;
+      if (!bc1Scratch.outBuf || bc1Scratch.outCap < outSize) {
+        const old = bc1Scratch.outBuf;
+        const cap = Math.max(outSize, 256 << 10);
+        outBuf = device.createBuffer({ label: 'nvn bc1 scratch out', size: cap, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC });
+        bc1Scratch.outBuf = outBuf; bc1Scratch.outCap = cap;
+        if (old) destroyTexLater(old);
+      } else outBuf = bc1Scratch.outBuf;
+      if (!bc1Scratch.pBuf) bc1Scratch.pBuf = device.createBuffer({ size: 16, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+      pBuf = bc1Scratch.pBuf;
+      try { device.queue.writeBuffer(inBuf, 0, data); }
+      catch (e) { device.queue.writeBuffer(inBuf, 0, data.slice()); }
       device.queue.writeBuffer(pBuf, 0, new Uint32Array([w, h, strideBytes >> 2, 0]));
       const bg = device.createBindGroup({ layout: bc1BglLayout, entries: [
         { binding: 0, resource: { buffer: pBuf } },
@@ -2137,11 +2214,9 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
       device.queue.submit([e.finish()]);
       stats.bc1Encodes = (stats.bc1Encodes || 0) + 1;
       stats.bc1Bytes = (stats.bc1Bytes || 0) + bx * by * 8;
-      const bufs = [inBuf, outBuf, pBuf];
-      device.queue.onSubmittedWorkDone().then(() => { for (const b of bufs) { try { b.destroy(); } catch (_) {} } }, () => {});
+      stats.bc1ScratchMB = +(((bc1Scratch.inCap || 0) + (bc1Scratch.outCap || 0)) / 1048576).toFixed(1);
       return true;
     } catch (e) {
-      for (const b of [inBuf, outBuf, pBuf]) { try { b && b.destroy(); } catch (_) {} }
       reportError('bc1 encode ' + c.id + ' mip ' + c.mip + ': ' + e);
       return false;
     }
@@ -2154,9 +2229,9 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
     if (!ensureTex(rec)) return;
     flushPendingClears(c.id);
     if (c.off + c.len > bin.byteLength) { reportError('upload out of bounds for texture ' + c.id); return; }
-    const data = binU8(bin, c.off, c.len).slice();
+    const raw = binU8(bin, c.off, c.len);
     if (c.bc1 && /^bc1-/.test(rec.fmt)) {
-      if (encodeBc1Upload(rec, c, data)) {
+      if (encodeBc1Upload(rec, c, raw)) {
         rec.uniform = null;
         stats.uploads++;
         stats.uploadBytes += c.len;
@@ -2164,6 +2239,7 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
       }
       return;
     }
+    const data = raw.slice();
     const depthOrArrayLayers = Math.max(1, c.d * c.layers);
     const layout = { offset: 0, bytesPerRow: c.bpr, rowsPerImage: c.rpi };
     let cw = c.w, ch = c.h;
@@ -2642,7 +2718,23 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
     for (let ai = 0; ai < arenaCur.length; ai++) {
       const a = arenaCur[ai];
       const want = (ai === ARENA_VB ? est.vb : est.main) + 65536;
-      if (want <= a.cap) continue;
+      if (want <= a.cap) {
+        // Shrink a slot that grew for an unusually large batch and is now mostly unused (quadratic hysteresis avoids
+        // reallocating on normal frame-to-frame swings).
+        const target = Math.max(4 << 20, arenaRound(want + (4 << 20), 1 << 20));
+        if (a.cap > (8 << 20) && a.cap > target * 2) {
+          let sb = null;
+          try { sb = device.createBuffer({ label: 'nvn batch arena ' + a.name + ' ' + (target >> 20) + 'MB', size: target, usage: a.usage }); }
+          catch (e) { sb = null; }
+          if (sb) {
+            if (a.buf) encBuffers.push(a.buf);
+            a.buf = sb; a.cap = target; a.cpu = new Uint8Array(target);
+            stats.arenaShrinks = (stats.arenaShrinks || 0) + 1;
+            clearBgCache('arena shrink');
+          }
+        }
+        continue;
+      }
       const cap = Math.max(4 << 20, arenaRound(want, 1 << 20));
       let nb;
       try {
@@ -2725,30 +2817,88 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
   }
 
   // Persistent guest storage buffers (gbufs). Thousands of tiny SSBOs accumulate over a session; one WebGPU buffer each
-  // costs a driver allocation (D3D12 aligns buffers to 64 KiB), so small read-only ones are bump-allocated from shared
-  // slabs. A buffer ever bound writable gets its own allocation: WebGPU forbids the same buffer being bound with both
-  // read-only and read-write storage usage in one dispatch/pass scope.
-  const GBUF_SLAB_BYTES = 8 << 20;
+  // costs a driver allocation (D3D12 aligns buffers to 64 KiB), so small read-only ones are bump/free-list allocated from
+  // shared slabs. A buffer ever bound writable gets its own allocation: WebGPU forbids the same buffer being bound with
+  // both read-only and read-write storage usage in one dispatch/pass scope.
+  // Ranges are recycled: the C++ side emits delbuf for idle ranges, a freed slab range is reused by the next small
+  // read-only buffer and a slab with no live ranges is destroyed, so the map stays bounded over a long play session.
+  const GBUF_SLAB_MIN = 1 << 20;
   const GBUF_DEDICATED_BYTES = 256 << 10;
-  const gbufSlabs = [];              // { buf, cap, used }
+  const gbufSlabs = [];              // { buf, cap, bump, free: [{off, cap}], liveBytes }
+  function gbufSlabAcquire(cap) {
+    for (const slab of gbufSlabs) {
+      if (!slab.free.length) continue;
+      for (let i = 0; i < slab.free.length; i++) {
+        const r = slab.free[i];
+        if (r.cap < cap) continue;
+        const off = r.off;
+        if (r.cap === cap) slab.free.splice(i, 1);
+        else { r.off += cap; r.cap -= cap; }
+        slab.liveBytes += cap;
+        return { slab, off };
+      }
+    }
+    for (let i = gbufSlabs.length - 1; i >= 0; i--) {
+      const slab = gbufSlabs[i];
+      if (slab.bump + cap <= slab.cap) {
+        const off = slab.bump;
+        slab.bump += cap;
+        slab.liveBytes += cap;
+        return { slab, off };
+      }
+    }
+    const sc = Math.max(GBUF_SLAB_MIN, Math.ceil(cap / (1 << 20)) * (1 << 20));
+    const usage = GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC;
+    let buf;
+    try { buf = device.createBuffer({ label: 'nvn ssbo ro slab ' + (sc >> 20) + 'MB', size: sc, usage }); }
+    catch (e) { reportError('ssbo slab ' + sc + ': ' + e); return null; }
+    const slab = { buf, cap: sc, bump: 0, free: [], liveBytes: 0 };
+    const off = slab.bump;
+    slab.bump += cap;
+    slab.liveBytes += cap;
+    gbufSlabs.push(slab);
+    stats.gbufSlabs = (stats.gbufSlabs || 0) + 1;
+    return { slab, off };
+  }
+  function gbufFreeSlabRange(slab, off, cap) {
+    const idx = gbufSlabs.indexOf(slab);
+    if (idx < 0) return;
+    slab.liveBytes = Math.max(0, slab.liveBytes - cap);
+    if (slab.liveBytes === 0) {
+      // Nothing in this slab is live any more: drop it entirely (ranges in its free list die with it).
+      gbufSlabs.splice(idx, 1);
+      try { slab.buf.destroy(); } catch (_) {}
+      return;
+    }
+    slab.free.push({ off, cap });
+    // Coalesce adjacent free ranges so a large buffer can reuse a merged range later.
+    slab.free.sort((a, b) => a.off - b.off);
+    for (let i = slab.free.length - 1; i > 0; i--) {
+      const a = slab.free[i - 1], b = slab.free[i];
+      if (a.off + a.cap === b.off) { a.cap += b.cap; slab.free.splice(i, 1); }
+    }
+  }
   function gbufAlloc(size, label, ro) {
     const usage = GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC;
     if (!ro || size >= GBUF_DEDICATED_BYTES) {
       const buf = device.createBuffer({ label, size, usage });
       stats.gbufDedicated = (stats.gbufDedicated || 0) + 1;
-      return { buf, off: 0, cap: size, dedicated: true };
+      return { buf, off: 0, cap: size, dedicated: true, slab: null, slot: 0 };
     }
     const cap = Math.ceil(size / 256) * 256;
-    let slab = gbufSlabs.length ? gbufSlabs[gbufSlabs.length - 1] : null;
-    if (!slab || slab.used + cap > slab.cap) {
-      const sc = Math.max(GBUF_SLAB_BYTES, Math.ceil(cap / (1 << 20)) * (1 << 20));
-      const buf = device.createBuffer({ label: 'nvn ssbo ro slab ' + (sc >> 20) + 'MB', size: sc, usage });
-      slab = { buf, cap: sc, used: 0 };
-      gbufSlabs.push(slab);
-      stats.gbufSlabs = (stats.gbufSlabs || 0) + 1;
-    }
-    const off = slab.used; slab.used += cap;
-    return { buf: slab.buf, off, cap: size, dedicated: false };
+    const got = gbufSlabAcquire(cap);
+    if (!got) return null;
+    return { buf: got.slab.buf, off: got.off, cap: size, dedicated: false, slab: got.slab, slot: cap };
+  }
+  // Release a persistent storage buffer's GPU storage.  Slab ranges are recycled only after the submitted work that may
+  // still reference the old bytes has completed, so a rapid grow/evict cannot alias a recorded copy.
+  function gbufRelease(rec) {
+    if (!rec) return;
+    if (rec.dedicated) { if (rec.buf) destroyTexLater(rec.buf); return; }
+    const slab = rec.slab, off = rec.off, slot = rec.slot;
+    if (!slab || !(slot > 0)) return;
+    const finish = () => { try { gbufFreeSlabRange(slab, off, slot); } catch (_) {} };
+    try { device.queue.onSubmittedWorkDone().then(finish, finish); } catch (_) { finish(); }
   }
   function getStorageBuffer(key, size, bin, off, len, ro) {
     size = Math.max(16, Math.ceil((size | 0) / 4) * 4);
@@ -2760,10 +2910,11 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
       const newCap = Math.max(size, rec.cap * 2, 256);
       const growRo = ro && !rec.dedicated && newCap < GBUF_DEDICATED_BYTES;
       const na = gbufAlloc(newCap, 'nvn ssbo grow ' + key, growRo);
+      if (!na) return null;
       try { enc.copyBufferToBuffer(rec.buf, rec.off, na.buf, na.off, rec.cap); } catch (e) { reportError('ssbo grow copy ' + key + ': ' + e); }
-      if (rec.dedicated) encBuffers.push(rec.buf);
+      gbufRelease(rec);
       clearBgCache('ssbo grow');
-      rec = { buf: na.buf, off: na.off, cap: na.cap, dedicated: na.dedicated, lastData: null, gpuWrote: true };
+      rec = { buf: na.buf, off: na.off, cap: na.cap, dedicated: na.dedicated, slab: na.slab, slot: na.slot, lastData: null, gpuWrote: true, lastUse: presentFrame };
       gbufs.set(key, rec);
     }
     if (rec && !ro && !rec.dedicated) {
@@ -2774,18 +2925,22 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
       const nb = device.createBuffer({ label: 'nvn ssbo rw ' + key, size: rec.cap,
         usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC });
       try { enc.copyBufferToBuffer(rec.buf, rec.off, nb, 0, rec.cap); } catch (e) { reportError('ssbo promote copy ' + key + ': ' + e); }
+      const oldRec = rec;
       clearBgCache('ssbo promote');
-      rec = { buf: nb, off: 0, cap: rec.cap, dedicated: true, lastData: rec.lastData, gpuWrote: rec.gpuWrote };
+      rec = { buf: nb, off: 0, cap: oldRec.cap, dedicated: true, slab: null, slot: 0, lastData: oldRec.lastData, gpuWrote: oldRec.gpuWrote, lastUse: presentFrame };
       gbufs.set(key, rec);
+      gbufRelease(oldRec);
       stats.gbufPromoted = (stats.gbufPromoted || 0) + 1;
       stats.gbufDedicated = (stats.gbufDedicated || 0) + 1;
     }
     if (!rec) {
       const a = gbufAlloc(Math.max(size, 256), 'nvn ssbo ' + key, ro);
-      rec = { buf: a.buf, off: a.off, cap: a.cap, dedicated: a.dedicated, lastData: null, gpuWrote: false };
+      if (!a) return null;
+      rec = { buf: a.buf, off: a.off, cap: a.cap, dedicated: a.dedicated, slab: a.slab, slot: a.slot, lastData: null, gpuWrote: false, lastUse: presentFrame };
       gbufs.set(key, rec);
       stats.gbufs = (stats.gbufs || 0) + 1;
     }
+    if (rec) rec.lastUse = presentFrame;
     if (off !== undefined && len > 0) {
       if (off + len > bin.byteLength) { stats.drawsSkipped++; stats.lastDrawError = 'persistent storage upload oob'; return null; }
       const view = binU8(bin, off, len);
@@ -3277,7 +3432,8 @@ struct VsOut { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
     if (nxDebug.trace) { stats.traceBuf = stats.traceBuf || []; stats.traceBuf.push('disp' + c.pipe); }
     if (nxDebug.skipAllDispatches) return;
     const rec = pipelines.get(c.pipe);
-    if (!rec || !rec.compute) { stats.dispSkipped = (stats.dispSkipped || 0) + 1; return; }
+    if (!rec || rec.evicted || !rec.compute) { stats.dispSkipped = (stats.dispSkipped || 0) + 1; return; }
+    rec.lastUse = presentFrame;
     let binds = c.binds || [];
     if (nxDebug.watchDispatch && nxDebug.watchDispatch.includes(c.pipe) && bin) {
       stats.wdN = stats.wdN || {};
@@ -3380,7 +3536,7 @@ struct VsOut { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
 
   function handleDraw(d, bin) {
     const prec = pipelines.get(d.pipe);
-    if (!prec) {
+    if (!prec || prec.evicted) {
       stats.drawsSkipped++;
       if (!stats.missPipe) stats.missPipe = new Map();
       stats.missPipe.set(d.pipe, (stats.missPipe.get(d.pipe) || 0) + 1);
@@ -3391,6 +3547,7 @@ struct VsOut { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
       stats.computeDrawMismatch = (stats.computeDrawMismatch || 0) + 1;
       return;
     }
+    prec.lastUse = presentFrame;
     if (nxDebug.skipAllDraws) return;
     if (nxDebug.skipPipe && nxDebug.skipPipe.includes(d.pipe)) return;
     if (nxDebug.skipShaders && (nxDebug.skipShaders.includes(prec.vs.slice(0, 6)) || nxDebug.skipShaders.includes(prec.fs.slice(0, 6)))) return;
@@ -3824,19 +3981,33 @@ struct VsOut { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
       let needPipe = false;
       for (const c of cmds) {
         if (c.op === 'shader') handleShader(c);
-        else if (c.op === 'pipe' && !pipelines.has(c.id)) needPipe = true;
+        else if (c.op === 'pipe' && !pipeIsLive(c.id)) needPipe = true;
+        else if ((c.op === 'draw' || c.op === 'dispatch') && typeof c.pipe === 'number') {
+          const rec = pipelines.get(c.pipe);
+          if (rec && rec.evicted) needPipe = true;
+        }
       }
       if (needPipe) {
         const started = new Set();
         const jobs = [];
-        for (const c of cmds) {
-          if (c.op !== 'pipe' || pipelines.has(c.id) || started.has(c.id)) continue;
-          started.add(c.id);
-          jobs.push(buildPipeline(c).catch((e) => {
+        const queueBuild = (def, id) => {
+          if (!def || started.has(id)) return;
+          started.add(id);
+          jobs.push(buildPipeline(def).catch((e) => {
             stats.pipeErrors++;
-            reportError('pipeline ' + c.id + ' build: ' + ((e && e.stack) || e));
-            pipelines.set(c.id, null);
+            reportError('pipeline ' + id + ' build: ' + ((e && e.stack) || e));
+            pipelines.set(id, null);
           }));
+        };
+        for (const c of cmds) {
+          if (c.op === 'pipe') {
+            if (!pipeIsLive(c.id)) queueBuild(c, c.id);
+          } else if (c.op === 'draw' || c.op === 'dispatch') {
+            const id = c.pipe;
+            if (typeof id !== 'number' || started.has(id)) continue;
+            const rec = pipelines.get(id);
+            if (rec && rec.evicted) queueBuild(rec.def, id);
+          }
         }
         prepN = jobs.length;
         if (jobs.length) await Promise.all(jobs);
@@ -3858,6 +4029,7 @@ struct VsOut { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
           case 'samp': handleSamp(c); break;
           case 'tex': handleTex(c); break;
           case 'deltex': handleDelTex(c); break;
+          case 'delbuf': handleDelBuf(c); break;
           case 'upload': handleUpload(c, bin); break;
           case 'clearc': handleColClear(c); break;
           case 'cleard': handleDepthClear(c); break;
@@ -3868,7 +4040,7 @@ struct VsOut { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
           case 'writetex': handleWriteTex(c, bin); break;
           case 'tableTex': if (!tableTexQuick(c)) await handleTableTex(c); break;
           case 'tableSmp': await handleTableSmp(c); break;
-          case 'pipe': stats.pipeCmds = (stats.pipeCmds || 0) + 1; if (!stats.pipeCmdIds) stats.pipeCmdIds = []; if (stats.pipeCmdIds.length < 60) stats.pipeCmdIds.push(c.id + (c.kind === 'compute' ? 'c' : 'g')); if (!pipelines.has(c.id)) await buildPipeline(c); break;
+          case 'pipe': stats.pipeCmds = (stats.pipeCmds || 0) + 1; if (!stats.pipeCmdIds) stats.pipeCmdIds = []; if (stats.pipeCmdIds.length < 60) stats.pipeCmdIds.push(c.id + (c.kind === 'compute' ? 'c' : 'g')); if (!pipeIsLive(c.id)) await buildPipeline(c); break;
           case 'draw': handleDraw(c, bin); break;
           case 'dispatch': handleDispatch(c, bin); break;
           default: reportError('unknown cmd ' + c.op); break;
@@ -3883,6 +4055,8 @@ struct VsOut { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
     lastBatchTiming.loop = performance.now() - tbLoop0;
     // Reclaim deleted textures whose resource-table slots still point at them, in one batched GPU wait.
     if (pendingSlotKills.size >= 96 || pendingSlotKillBytes >= 128 * 1048576) await flushSlotKills();
+    // Trim the GPU pipeline cache down to its LRU bound after every batch so long sessions cannot accumulate PSOs.
+    maybeEvictPipelines();
   }
 
   // ---- present / blit -----------------------------------------------------------------------------------
@@ -3908,7 +4082,10 @@ struct VsOut { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
     presentFrame++;
     if (msg.syncAddr) syncBlockAddr = msg.syncAddr >>> 0;
     applyForceTexels();
-    if ((presentFrame % 30) === 0) evictIdleTextures();
+    // Texture idle eviction is driven by the C++ side (maybe_evict_idle_textures): it knows which textures are still in
+    // the live texture pool and emits deltex, so the page never frees a resource-table target the game can still sample.
+    // (nxDebug.jsEvictIdle keeps the old page-side scan available for debugging only.)
+    if (nxDebug.jsEvictIdle && (presentFrame % 30) === 0) evictIdleTextures();
     if (stats.traceBuf && stats.traceBuf.length) {
       const runs = [];
       for (const sig of stats.traceBuf) {
@@ -4127,7 +4304,8 @@ struct VsOut { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
     for (const [id, m] of storageMirrors) { const rec = textures.get(id); if (rec) storageMirrorBytes += tf(__nxFmtBpp(m.fmt || 'rgba16float'), rec.w, rec.h, rec.dim === '3d' ? rec.d : rec.layers, m.mips || rec.mips); }
     let gbufBytes = 0, gbufN = 0, gbufSlabBytes = 0;
     for (const r of gbufs.values()) { gbufBytes += r.cap; gbufN++; }
-    for (const s of gbufSlabs) gbufSlabBytes += s.cap;
+    let gbufFreeBytes = 0;
+    for (const s of gbufSlabs) { gbufSlabBytes += s.cap; for (const fr of s.free) gbufFreeBytes += fr.cap; }
     let rsBytes = 0; for (const s of readSnapshots.values()) rsBytes += __nxFmtBpp(s.fmt) * s.w * s.h;
     let dtBytes = 0; for (const d of dummyTargets.values()) dtBytes += (d.w || 0) * (d.h || 0) * 4;
     let thBytes = 0; for (const st of taauHist.values()) thBytes += st.w * st.h * 8 * 2;
@@ -4138,7 +4316,8 @@ struct VsOut { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
       mirrorsLive: mirrors.size, mirrorMB: MB(mirrorBytes), depthMirrorMB: MB(depthMirrorBytes), storageMirrorMB: MB(storageMirrorBytes), storageMirrorsLive: storageMirrors.size,
       readSnapshotMB: MB(rsBytes), readSnapshotCount: readSnapshots.size, dummyTargetMB: MB(dtBytes), dummyTargetCount: dummyTargets.size,
       taauHistMB: MB(thBytes), taauHistCount: taauHist.size,
-      gbufN, gbufMB: MB(gbufBytes), gbufSlabMB: MB(gbufSlabBytes), gbufSlabs: gbufSlabs.length, gbufDedicated: stats.gbufDedicated || 0, tableSlots: tableSlotKeys.size, pendingSlotKills: pendingSlotKills.size, pendingSlotKillMB: MB(pendingSlotKillBytes),
+      gbufN, gbufMB: MB(gbufBytes), gbufSlabMB: MB(gbufSlabBytes), gbufSlabs: gbufSlabs.length, gbufDedicated: stats.gbufDedicated || 0, gbufSlabFreeMB: MB(gbufFreeBytes),
+      gbufEvicted: stats.gbufEvicted || 0, gbufEvictedMB: +(stats.gbufEvictedMB || 0).toFixed(1), tableSlots: tableSlotKeys.size, pendingSlotKills: pendingSlotKills.size, pendingSlotKillMB: MB(pendingSlotKillBytes),
       blobRingMB: MB(blobRing.reduce((s, r) => s + (r ? r.cap : 0), 0)),
       arenaMB: MB(arenaCur.reduce((s, a) => s + a.cap, 0)),
       slotKills: stats.slotKills || 0, slotKillMB: +(stats.slotKillMB || 0).toFixed(1),
@@ -4438,10 +4617,11 @@ struct VsOut { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
     } catch (e) { return 'ERR ' + e; }
     finally { try { buf?.unmap(); buf?.destroy(); } catch (_) {} }
   };
-  window.__nxBufInfo = () => Array.from(gbufs.entries()).map(([k, v]) => ({ k, cap: v.cap, off: v.off || 0, dedicated: !!v.dedicated }));
+  window.__nxBufInfo = () => Array.from(gbufs.entries()).map(([k, v]) => ({ k, cap: v.cap, off: v.off || 0, dedicated: !!v.dedicated, lastUse: v.lastUse || 0, age: presentFrame - (v.lastUse || 0) }));
   window.__nxResCount = () => ({ textures: textures.size, views: views.size, bg: bgCache.size, cbg: cbgCache.size, gbufs: gbufs.size, gbufSlabs: gbufSlabs.length,
-    pipelines: pipelines.size, modules: modules.size, shaderCode: shaderCode.size, mirrors: mirrors.size, storageMirrors: storageMirrors.size,
-    depthMirrors: depthMirrors.size, readSnapshots: readSnapshots.size, dummyTargets: dummyTargets.size, taauHist: taauHist.size, fallbackViews: fallbackViews.size, samplers: samplers.size });
+    pipelines: pipelines.size, pipesLive: Array.from(pipelines.values()).filter(r => r && !r.evicted).length, pipeEvicted: stats.pipeEvicted || 0, pipeRebuilt: stats.pipeRebuilt || 0,
+    modules: modules.size, shaderCode: shaderCode.size, mirrors: mirrors.size, storageMirrors: storageMirrors.size,
+    depthMirrors: depthMirrors.size, readSnapshots: readSnapshots.size, dummyTargets: dummyTargets.size, taauHist: taauHist.size, fallbackViews: fallbackViews.size, samplers: samplers.size, patchedVs: patchedVsModules.size });
   window.__nxWriteBufU32 = (key, byteOff, arr) => {
     const rec = gbufs.get(key);
     if (!rec) return 'ERR no buf ' + key;
